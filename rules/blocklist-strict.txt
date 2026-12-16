@@ -1,0 +1,35 @@
+# PineShield DNS - Strict Blocklist (Extra Telemetry, Attribution & Crash Trackers)
+# Combined with blocklist-standard.txt when Strict mode is selected.
+
+# TikTok / ByteDance Telemetry & Experimentation Hosts
+log.byteoversea.com
+log-va.tiktokv.com
+log-sg.tiktokv.com
+log16-normal-useast1a.tiktokv.com
+log16-normal-alisg.tiktokv.com
+mon.byteoversea.com
+mon-va.tiktokv.com
+mon-sg.tiktokv.com
+mcs-va.tiktokv.com
+mcs-sg.tiktokv.com
+abtest-va-tiktok.byteoversea.com
+abtest-sg-tiktok.byteoversea.com
+rtlog.byteoversea.com
+
+# Attribution, Product Analytics & Engagement SDKs
+adjust.com
+appsflyer.com
+appsflyersdk.com
+branch.io
+singular.net
+kochava.com
+mixpanel.com
+amplitude.com
+segment.io
+braze.com
+onesignal.com
+
+# Crash & Logging Trackers
+bugsnag.com
+crashlytics.com
+firebaselogging-pa.googleapis.com

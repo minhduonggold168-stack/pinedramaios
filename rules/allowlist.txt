@@ -1,0 +1,27 @@
+# PineShield DNS - Protected Core Domains (Allowlist)
+# Core video, auth, CDN, Apple system, and encrypted DNS endpoints.
+# Allowlist always wins over blocklist at equal or longer suffix match.
+
+# PineDrama & TikTok Core Video / Auth / CDN
+pinedrama.com
+tiktok.com
+tiktokv.com
+tiktokv.us
+tiktokcdn.com
+tiktokcdn-us.com
+tiktokcdn-eu.com
+byteoversea.com
+ibyteimg.com
+muscdn.com
+bytedance.com
+
+# Apple System Services (App Store, iCloud, Push, Media)
+apple.com
+icloud.com
+mzstatic.com
+
+# Encrypted DNS Upstream Providers
+cloudflare-dns.com
+dns.google
+dns.adguard-dns.com
+adblock.dns.mullvad.net

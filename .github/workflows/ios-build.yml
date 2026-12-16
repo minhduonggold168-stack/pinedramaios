@@ -1,0 +1,201 @@
+name: Build iOS App
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - "ios/**"
+      - "rules/**"
+      - "docs/ota/manifest.template.plist"
+      - ".github/workflows/ios-build.yml"
+  workflow_dispatch:
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify generated assets are in sync
+        run: python3 scripts/build_assets.py --check
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Check signing secrets
+        id: signing
+        env:
+          P12_B64: ${{ secrets.IOS_P12_BASE64 }}
+          P12_PASS: ${{ secrets.IOS_P12_PASSWORD }}
+          APP_PROF_B64: ${{ secrets.IOS_APP_PROFILE_BASE64 }}
+          EXT_PROF_B64: ${{ secrets.IOS_EXT_PROFILE_BASE64 }}
+        run: |
+          if [ -n "$P12_B64" ] && [ -n "$P12_PASS" ] && [ -n "$APP_PROF_B64" ] && [ -n "$EXT_PROF_B64" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "### Unsigned Build Mode" >> "$GITHUB_STEP_SUMMARY"
+            echo 'Signing secrets (`IOS_P12_BASE64`, `IOS_P12_PASSWORD`, `IOS_APP_PROFILE_BASE64`, `IOS_EXT_PROFILE_BASE64`) are not configured. Building `PineShield-unsigned.ipa`.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Prepare signing keychain and profiles
+        id: prep_sign
+        if: steps.signing.outputs.enabled == 'true'
+        env:
+          P12_B64: ${{ secrets.IOS_P12_BASE64 }}
+          P12_PASS: ${{ secrets.IOS_P12_PASSWORD }}
+          APP_PROF_B64: ${{ secrets.IOS_APP_PROFILE_BASE64 }}
+          EXT_PROF_B64: ${{ secrets.IOS_EXT_PROFILE_BASE64 }}
+          KEYCHAIN_PASS: pineshield-temp-keychain
+        run: |
+          mkdir -p "$RUNNER_TEMP/signing"
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+
+          echo "$P12_B64" | base64 --decode > "$RUNNER_TEMP/signing/cert.p12"
+          echo "$APP_PROF_B64" | base64 --decode > "$RUNNER_TEMP/signing/app.mobileprovision"
+          echo "$EXT_PROF_B64" | base64 --decode > "$RUNNER_TEMP/signing/ext.mobileprovision"
+
+          security cms -D -i "$RUNNER_TEMP/signing/app.mobileprovision" > "$RUNNER_TEMP/signing/app.plist"
+          security cms -D -i "$RUNNER_TEMP/signing/ext.mobileprovision" > "$RUNNER_TEMP/signing/ext.plist"
+
+          APP_UUID=$(/usr/libexec/PlistBuddy -c "Print :UUID" "$RUNNER_TEMP/signing/app.plist")
+          APP_NAME=$(/usr/libexec/PlistBuddy -c "Print :Name" "$RUNNER_TEMP/signing/app.plist")
+          TEAM_ID=$(/usr/libexec/PlistBuddy -c "Print :TeamIdentifier:0" "$RUNNER_TEMP/signing/app.plist")
+          EXT_UUID=$(/usr/libexec/PlistBuddy -c "Print :UUID" "$RUNNER_TEMP/signing/ext.plist")
+          EXT_NAME=$(/usr/libexec/PlistBuddy -c "Print :Name" "$RUNNER_TEMP/signing/ext.plist")
+
+          cp "$RUNNER_TEMP/signing/app.mobileprovision" "$HOME/Library/MobileDevice/Provisioning Profiles/${APP_UUID}.mobileprovision"
+          cp "$RUNNER_TEMP/signing/ext.mobileprovision" "$HOME/Library/MobileDevice/Provisioning Profiles/${EXT_UUID}.mobileprovision"
+
+          KEYCHAIN_PATH="$RUNNER_TEMP/signing/build.keychain-db"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$RUNNER_TEMP/signing/cert.p12" -P "$P12_PASS" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+
+          export TEAM_ID
+          export APP_PROFILE_NAME="$APP_NAME"
+          export EXT_PROFILE_NAME="$EXT_NAME"
+
+          {
+            echo "TEAM_ID=$TEAM_ID"
+            echo "APP_PROFILE_NAME=$APP_PROFILE_NAME"
+            echo "EXT_PROFILE_NAME=$EXT_PROFILE_NAME"
+          } >> "$GITHUB_ENV"
+
+          python3 - << 'PY'
+          import pathlib, os
+          yml_path = pathlib.Path("ios/project.yml")
+          text = yml_path.read_text(encoding="utf-8")
+          team = os.environ["TEAM_ID"]
+          app_prof = os.environ["APP_PROFILE_NAME"]
+          ext_prof = os.environ["EXT_PROFILE_NAME"]
+          text = text.replace(
+              "PRODUCT_BUNDLE_IDENTIFIER: com.pineshield.dns\n",
+              f"PRODUCT_BUNDLE_IDENTIFIER: com.pineshield.dns\n        CODE_SIGN_STYLE: Manual\n        DEVELOPMENT_TEAM: {team}\n        PROVISIONING_PROFILE_SPECIFIER: \"{app_prof}\"\n"
+          )
+          text = text.replace(
+              "PRODUCT_BUNDLE_IDENTIFIER: com.pineshield.dns.tunnel\n",
+              f"PRODUCT_BUNDLE_IDENTIFIER: com.pineshield.dns.tunnel\n        CODE_SIGN_STYLE: Manual\n        DEVELOPMENT_TEAM: {team}\n        PROVISIONING_PROFILE_SPECIFIER: \"{ext_prof}\"\n"
+          )
+          yml_path.write_text(text, encoding="utf-8")
+          PY
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Build unsigned IPA
+        if: steps.signing.outputs.enabled != 'true'
+        working-directory: ios
+        run: |
+          xcodebuild \
+            -project PineShield.xcodeproj \
+            -scheme PineShield \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath "$RUNNER_TEMP/PineShield.xcarchive" \
+            archive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+          mkdir -p "$RUNNER_TEMP/ipa_stage/Payload"
+          cp -R "$RUNNER_TEMP/PineShield.xcarchive/Products/Applications/PineShield.app" "$RUNNER_TEMP/ipa_stage/Payload/"
+          mkdir -p "$RUNNER_TEMP/output"
+          (cd "$RUNNER_TEMP/ipa_stage" && zip -r -q "$RUNNER_TEMP/output/PineShield-unsigned.ipa" Payload)
+
+      - name: Build and export signed IPA
+        if: steps.signing.outputs.enabled == 'true'
+        working-directory: ios
+        env:
+          EXPORT_METHOD: ${{ secrets.IOS_EXPORT_METHOD || 'enterprise' }}
+          OTA_IPA_URL: ${{ secrets.OTA_IPA_URL }}
+        run: |
+          xcodebuild \
+            -project PineShield.xcodeproj \
+            -scheme PineShield \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath "$RUNNER_TEMP/PineShield.xcarchive" \
+            archive
+
+          cat > "$RUNNER_TEMP/signing/ExportOptions.plist" << PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>${EXPORT_METHOD}</string>
+            <key>signingStyle</key>
+            <string>manual</string>
+            <key>teamID</key>
+            <string>${TEAM_ID}</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>com.pineshield.dns</key>
+              <string>${APP_PROFILE_NAME}</string>
+              <key>com.pineshield.dns.tunnel</key>
+              <string>${EXT_PROFILE_NAME}</string>
+            </dict>
+          </dict>
+          </plist>
+          PLIST
+
+          mkdir -p "$RUNNER_TEMP/output"
+          xcodebuild \
+            -exportArchive \
+            -archivePath "$RUNNER_TEMP/PineShield.xcarchive" \
+            -exportPath "$RUNNER_TEMP/output" \
+            -exportOptionsPlist "$RUNNER_TEMP/signing/ExportOptions.plist"
+
+          if [ -n "$OTA_IPA_URL" ]; then
+            python3 - << 'PY'
+          import os, pathlib
+          from xml.sax.saxutils import escape
+          tpl = pathlib.Path("../docs/ota/manifest.template.plist").read_text(encoding="utf-8")
+          rendered = (
+              tpl.replace("__IPA_URL__", escape(os.environ["OTA_IPA_URL"]))
+              .replace("__BUNDLE_ID__", "com.pineshield.dns")
+              .replace("__APP_VERSION__", "1.0.0")
+              .replace("__APP_TITLE__", "PineShield")
+          )
+          out_path = pathlib.Path(os.environ["RUNNER_TEMP"]) / "output" / "manifest.plist"
+          out_path.write_text(rendered, encoding="utf-8")
+          PY
+            plutil -lint "$RUNNER_TEMP/output/manifest.plist"
+          fi
+
+      - name: Cleanup temporary keychain
+        if: always() && steps.signing.outputs.enabled == 'true'
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing/build.keychain-db" || true
+
+      - name: Upload IPA build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pineshield-ios-build
+          path: ${{ runner.temp }}/output/*

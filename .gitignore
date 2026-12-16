@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+
+# macOS / Xcode / iOS Signing
+.DS_Store
+*.xcodeproj/
+*.xcworkspace/
+!*.xcworkspace/contents.xcworkspacedata
+build/
+DerivedData/
+*.ipa
+*.xcarchive
+*.p12
+*.mobileprovision
+*.cer
+
+# Cloudflare Wrangler / Node
+.wrangler/
+node_modules/
+.dev.vars
+
+# Local IDE
+.vscode/
+.idea/

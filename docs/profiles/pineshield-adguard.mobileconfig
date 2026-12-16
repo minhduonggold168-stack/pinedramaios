@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>PayloadContent</key>
+	<array>
+		<dict>
+			<key>DNSSettings</key>
+			<dict>
+				<key>AllowFailover</key>
+				<true/>
+				<key>DNSProtocol</key>
+				<string>HTTPS</string>
+				<key>ServerAddresses</key>
+				<array>
+					<string>94.140.14.14</string>
+					<string>94.140.15.15</string>
+					<string>2a10:50c0::ad1:ff</string>
+					<string>2a10:50c0::ad2:ff</string>
+				</array>
+				<key>ServerURL</key>
+				<string>https://dns.adguard-dns.com/dns-query</string>
+			</dict>
+			<key>PayloadDescription</key>
+			<string>Chặn quảng cáo &amp; tracker qua DNS-over-HTTPS (AdGuard DNS)</string>
+			<key>PayloadDisplayName</key>
+			<string>PineShield AdGuard DoH</string>
+			<key>PayloadIdentifier</key>
+			<string>com.pineshield.dns.managed.adguard</string>
+			<key>PayloadType</key>
+			<string>com.apple.dnsSettings.managed</string>
+			<key>PayloadUUID</key>
+			<string>6D8987C3-E9BE-52E0-91FF-B92C587687E7</string>
+			<key>PayloadVersion</key>
+			<integer>1</integer>
+		</dict>
+	</array>
+	<key>PayloadDescription</key>
+	<string>Cấu hình Encrypted DNS (DoH) sử dụng AdGuard DNS giúp chặn mạng quảng cáo và tracker trên iOS 18–27 mà không cần cài ứng dụng.</string>
+	<key>PayloadDisplayName</key>
+	<string>PineShield DNS (AdGuard - Khuyên dùng)</string>
+	<key>PayloadIdentifier</key>
+	<string>com.pineshield.dns.profile.adguard</string>
+	<key>PayloadOrganization</key>
+	<string>PineShield DNS</string>
+	<key>PayloadRemovalDisallowed</key>
+	<false/>
+	<key>PayloadType</key>
+	<string>Configuration</string>
+	<key>PayloadUUID</key>
+	<string>AE039645-D828-572B-BABE-C7D421E0D543</string>
+	<key>PayloadVersion</key>
+	<integer>1</integer>
+</dict>
+</plist>

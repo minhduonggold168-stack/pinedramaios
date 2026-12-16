@@ -1,0 +1,7 @@
+name = "pineshield-doh"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+UPSTREAM_DOH = "https://1.1.1.1/dns-query"
+FALLBACK_DOH = "https://dns.google/dns-query"

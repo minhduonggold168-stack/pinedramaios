@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>PayloadContent</key>
+	<array>
+		<dict>
+			<key>DNSSettings</key>
+			<dict>
+				<key>AllowFailover</key>
+				<true/>
+				<key>DNSProtocol</key>
+				<string>HTTPS</string>
+				<key>ServerAddresses</key>
+				<array>
+					<string>194.242.2.3</string>
+					<string>2a07:e340::3</string>
+				</array>
+				<key>ServerURL</key>
+				<string>https://adblock.dns.mullvad.net/dns-query</string>
+			</dict>
+			<key>PayloadDescription</key>
+			<string>Chặn quảng cáo &amp; tracker qua DNS-over-HTTPS (Mullvad DNS)</string>
+			<key>PayloadDisplayName</key>
+			<string>PineShield Mullvad DoH</string>
+			<key>PayloadIdentifier</key>
+			<string>com.pineshield.dns.managed.mullvad</string>
+			<key>PayloadType</key>
+			<string>com.apple.dnsSettings.managed</string>
+			<key>PayloadUUID</key>
+			<string>5929CCBD-7331-550C-BB52-0DF7E0FD7FEA</string>
+			<key>PayloadVersion</key>
+			<integer>1</integer>
+		</dict>
+	</array>
+	<key>PayloadDescription</key>
+	<string>Cấu hình Encrypted DNS (DoH) sử dụng Mullvad AdBlock DNS cho iOS 18–27, ưu tiên quyền riêng tư và không lưu nhật ký.</string>
+	<key>PayloadDisplayName</key>
+	<string>PineShield DNS (Mullvad AdBlock - Dự phòng)</string>
+	<key>PayloadIdentifier</key>
+	<string>com.pineshield.dns.profile.mullvad</string>
+	<key>PayloadOrganization</key>
+	<string>PineShield DNS</string>
+	<key>PayloadRemovalDisallowed</key>
+	<false/>
+	<key>PayloadType</key>
+	<string>Configuration</string>
+	<key>PayloadUUID</key>
+	<string>6419D054-BD77-519B-A98A-7FF82580F67A</string>
+	<key>PayloadVersion</key>
+	<integer>1</integer>
+</dict>
+</plist>

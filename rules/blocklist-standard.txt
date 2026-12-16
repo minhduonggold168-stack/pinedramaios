@@ -1,0 +1,76 @@
+# PineShield DNS - Standard Blocklist (Ad SDKs & Dedicated Ad Servers)
+# Safe default: excludes apex video/CDN domains so normal video playback works.
+
+# ByteDance / Pangle / TikTok Dedicated Ad & Analytics Hosts
+pangolin-sdk-toutiao.com
+pangolin-sdk-toutiao-b.com
+pangolin-sdk-toutiao1.com
+pangolin16.sgsnssdk.com
+pangle-global.io
+pglstatp-toutiao.com
+i18n-pglstatp.com
+ads.tiktok.com
+ads-api.tiktok.com
+ads-sg.tiktok.com
+analytics.tiktok.com
+analytics-sg.tiktok.com
+business-api.tiktok.com
+ad.byteoversea.com
+ads.byteoversea.com
+ad-mediation.byteoversea.com
+
+# Google Ads / AdMob
+doubleclick.net
+googleadservices.com
+googlesyndication.com
+adservice.google.com
+app-measurement.com
+fundingchoicesmessages.google.com
+
+# AppLovin / MAX
+applovin.com
+applvn.com
+
+# Unity Ads
+unityads.unity3d.com
+ads.unity3d.com
+
+# Vungle / Liftoff
+vungle.com
+liftoff.io
+
+# IronSource / Supersonic
+ironsrc.com
+supersonicads.com
+
+# Mintegral / Mobvista
+mintegral.com
+rayjump.com
+mobvista.com
+mtgglobals.com
+
+# Other Mobile Ad Networks
+inmobi.com
+inmobicdn.net
+chartboost.com
+an.facebook.com
+tapjoy.com
+tapjoyads.com
+fyber.com
+inner-active.mobi
+bigo.sg
+appodeal.com
+smaato.net
+moloco.com
+startappservice.com
+startappexchange.com
+adcolony.com
+criteo.com
+criteo.net
+pubmatic.com
+openx.net
+rubiconproject.com
+taboola.com
+outbrain.com
+amazon-adsystem.com
+mopub.com

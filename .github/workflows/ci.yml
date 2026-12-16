@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify generated assets are in sync
+        run: python3 scripts/build_assets.py --check
+
+      - name: Check Python script syntax
+        run: python3 -m py_compile scripts/build_assets.py scripts/dev_server.py tests/test_pineshield.py
+
+      - name: Run Python test suite
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Check JavaScript syntax
+        run: |
+          node --check worker/src/index.js
+          node --check worker/src/dns.js
+          node --check worker/src/mobileconfig.js
+          node --check worker/src/ui.js
+          node --check worker/src/rules-generated.js
+          node --check docs/app.js
