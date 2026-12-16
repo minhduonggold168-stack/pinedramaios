@@ -10,6 +10,9 @@ on:
       - ".github/workflows/ios-build.yml"
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-ios:
     runs-on: macos-latest
@@ -199,3 +202,22 @@ jobs:
         with:
           name: pineshield-ios-build
           path: ${{ runner.temp }}/output/*
+
+      - name: Publish IPA and profiles to GitHub Release
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp docs/profiles/pineshield-adguard.mobileconfig "$RUNNER_TEMP/output/"
+          cp docs/profiles/pineshield-mullvad.mobileconfig "$RUNNER_TEMP/output/"
+          RELEASE_NOTES="Auto-built from commit ${GITHUB_SHA} on macOS runner (PineShield DNS iOS 18-27)."
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest "$RUNNER_TEMP"/output/* --clobber
+            gh release edit latest --latest --notes "$RELEASE_NOTES"
+          else
+            gh release create latest "$RUNNER_TEMP"/output/* \
+              --latest \
+              --target "$GITHUB_SHA" \
+              --title "PineShield DNS (Latest)" \
+              --notes "$RELEASE_NOTES"
+          fi

@@ -1,6 +1,11 @@
 (function () {
   "use strict";
 
+  const GITHUB_RELEASES_API =
+    "https://api.github.com/repos/minhduonggold168-stack/pinedramaios/releases/latest";
+  const GITHUB_RELEASES_PAGE =
+    "https://github.com/minhduonggold168-stack/pinedramaios/releases/latest";
+
   const STATE = {
     allowlist: new Set(),
     standard: new Set(),
@@ -87,7 +92,8 @@
       linksBox.classList.add("hidden");
       const trimmed = rawValue.trim();
       if (!trimmed) {
-        errEl.textContent = "Vui lòng nhập URL Worker (ví dụ: https://pineshield-doh.ten-ban.workers.dev).";
+        errEl.textContent =
+          "Vui lòng nhập URL Worker (ví dụ: https://pineshield-doh.ten-ban.workers.dev).";
         errEl.classList.remove("hidden");
         return;
       }
@@ -209,30 +215,114 @@
     });
   }
 
-  async function setupOtaAvailability() {
-    const otaReady = document.getElementById("otaReady");
-    const otaNotSigned = document.getElementById("otaNotSigned");
-    const otaLink = document.getElementById("otaInstallLink");
-    if (!otaReady || !otaNotSigned || !otaLink) return;
+  function formatMegabytes(bytes) {
+    if (typeof bytes !== "number" || bytes <= 0) return "";
+    return (bytes / (1024 * 1024)).toFixed(2) + " MB";
+  }
 
+  function formatViDate(isoText) {
+    if (!isoText) return "";
+    const parsed = new Date(isoText);
+    if (Number.isNaN(parsed.getTime())) return "";
+    return parsed.toLocaleDateString("vi-VN");
+  }
+
+  async function checkLocalOtaManifest() {
     try {
       const manifestUrl = new URL("./ota/manifest.plist", window.location.href);
+      if (manifestUrl.protocol !== "https:") return null;
       const res = await fetch(manifestUrl.href, { cache: "no-store" });
-      if (!res.ok) return;
+      if (!res.ok) return null;
       const body = await res.text();
       if (!body.includes("<plist") || body.includes("__IPA_URL__")) {
-        return;
+        return null;
       }
-      if (manifestUrl.protocol !== "https:") {
-        return;
-      }
+      return manifestUrl.href;
+    } catch {
+      return null;
+    }
+  }
+
+  async function setupReleaseStorefront() {
+    const metaBadge = document.getElementById("ipaMetaBadge");
+    const signedBox = document.getElementById("ipaSignedOtaBox");
+    const otaLink = document.getElementById("otaInstallLink");
+    const ipaLink = document.getElementById("ipaDownloadLink");
+    const ipaLabel = document.getElementById("ipaDownloadLabel");
+    const ipaSub = document.getElementById("ipaDownloadSub");
+    const noticeText = document.getElementById("ipaNoticeText");
+
+    if (!metaBadge || !ipaLink || !ipaLabel || !ipaSub) return;
+
+    const localManifestUrl = await checkLocalOtaManifest();
+    if (localManifestUrl && signedBox && otaLink) {
       otaLink.href =
         "itms-services://?action=download-manifest&url=" +
-        encodeURIComponent(manifestUrl.href);
-      otaReady.classList.remove("hidden");
-      otaNotSigned.classList.add("hidden");
+        encodeURIComponent(localManifestUrl);
+      signedBox.classList.remove("hidden");
+    }
+
+    try {
+      const res = await fetch(GITHUB_RELEASES_API, {
+        headers: { Accept: "application/vnd.github+json" },
+        cache: "no-store",
+      });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      const release = await res.json();
+      const assets = Array.isArray(release.assets) ? release.assets : [];
+
+      const signedIpa = assets.find((a) => a.name === "PineShield.ipa");
+      const unsignedIpa = assets.find((a) => a.name === "PineShield-unsigned.ipa");
+      const releaseManifest = assets.find((a) => a.name === "manifest.plist");
+      const dateStr = formatViDate(release.published_at || release.created_at);
+
+      if (signedIpa) {
+        const sizeStr = formatMegabytes(signedIpa.size);
+        metaBadge.className = "pill pill-green";
+        metaBadge.textContent = "Đã ký" + (sizeStr ? " · " + sizeStr : "");
+
+        ipaLink.href = signedIpa.browser_download_url;
+        ipaLink.removeAttribute("target");
+        ipaLabel.textContent = "Tải file App PineShield.ipa (Đã ký)";
+        ipaSub.textContent =
+          [sizeStr, dateStr ? "Build " + dateStr : ""].filter(Boolean).join(" · ") ||
+          "Sẵn sàng cài đặt";
+
+        if (signedBox && otaLink && !localManifestUrl && releaseManifest) {
+          otaLink.href =
+            "itms-services://?action=download-manifest&url=" +
+            encodeURIComponent(releaseManifest.browser_download_url);
+          signedBox.classList.remove("hidden");
+        }
+        return;
+      }
+
+      if (unsignedIpa) {
+        const sizeStr = formatMegabytes(unsignedIpa.size);
+        metaBadge.className = "pill pill-warn";
+        metaBadge.textContent = "Chưa ký" + (sizeStr ? " · " + sizeStr : "");
+
+        ipaLink.href = unsignedIpa.browser_download_url;
+        ipaLink.removeAttribute("target");
+        ipaLabel.textContent = "Tải App PineShield-unsigned.ipa";
+        ipaSub.textContent =
+          [sizeStr, dateStr ? "Build " + dateStr : ""].filter(Boolean).join(" · ") ||
+          "File biên dịch tự động từ GitHub Actions";
+
+        if (noticeText) {
+          noticeText.innerHTML =
+            "Bản build <code>PineShield-unsigned.ipa</code> đã được đẩy lên GitHub Releases. " +
+            "Do file chưa có chữ ký Apple Developer nên không thể bấm cài trực tiếp trên Safari mà cần ký/sideload thủ công; " +
+            "để cài ngay với <strong>1 chạm</strong> không cần chứng chỉ, hãy dùng <strong>mục 1 ở trên</strong>.";
+        }
+        return;
+      }
+
+      metaBadge.textContent = "GitHub Releases";
+      ipaLink.href = GITHUB_RELEASES_PAGE;
     } catch {
-      // Signed OTA manifest not present; keep default friendly message.
+      metaBadge.textContent = "GitHub Releases";
+      ipaLink.href = GITHUB_RELEASES_PAGE;
     }
   }
 
@@ -241,6 +331,6 @@
     setupWorkerConnector();
     setupDomainChecker();
     loadRules();
-    setupOtaAvailability();
+    setupReleaseStorefront();
   });
 })();

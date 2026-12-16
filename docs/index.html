@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#0b1020" />
-  <title>PineShield DNS — Lọc quảng cáo cho iOS 18–27 (1 chạm từ Safari)</title>
+  <title>PineShield DNS — Tải App iOS &amp; Cài Lọc Quảng Cáo (iOS 18–27)</title>
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
@@ -12,7 +12,7 @@
     <div id="safariBanner" class="banner hidden" role="alert">
       <div class="banner-title">Hãy mở trang này bằng Safari để cài đặt với 1 chạm</div>
       <p class="banner-text">
-        Bạn đang dùng trình duyệt nhúng (Zalo, Facebook, Messenger, TikTok hoặc Chrome). iOS 18–27 chỉ cho phép tải và cài đặt hồ sơ DNS khi mở trực tiếp bằng <strong>Safari</strong>.
+        Bạn đang dùng trình duyệt nhúng (Zalo, Facebook, Messenger, TikTok hoặc Chrome). iOS 18–27 chỉ cho phép tải và cài đặt trực tiếp khi mở bằng <strong>Safari</strong>.
       </p>
       <button id="copyPageUrlBtn" class="btn btn-warning" type="button">
         Sao chép link để mở bằng Safari
@@ -22,27 +22,27 @@
     <header class="hero card">
       <div class="pill-row">
         <span class="pill">iOS 18 / iOS 26 / iOS 27</span>
-        <span class="pill pill-green">Không cần chứng chỉ Apple</span>
+        <span class="pill pill-green">Cài qua Safari</span>
         <span id="rulesVersionBadge" class="pill pill-muted">Đang tải rule...</span>
       </div>
       <h1>PineShield DNS</h1>
       <p class="subtitle">
-        Cài đặt cấu hình <strong>Encrypted DNS (DoH)</strong> chính thống của Apple ngay trên Safari chỉ với 1 chạm để chặn mạng quảng cáo &amp; theo dõi khi xem video trên iPhone.
+        Trung tâm tải <strong>Hồ sơ Encrypted DNS (DoH)</strong> dùng ngay không cần chứng chỉ và bản build <strong>App PineShield (.ipa)</strong> tự động từ GitHub Actions.
       </p>
     </header>
 
-    <section class="card">
+    <section class="card card-highlight">
       <div class="section-head">
-        <h2>1. Cài đặt ngay (Miễn phí · Không cần chứng chỉ)</h2>
+        <h2>1. Cài đặt 1 chạm trên Safari (Dùng ngay không cần ký)</h2>
         <span class="tag-rec">Khuyên dùng</span>
       </div>
       <p class="muted">
-        Chọn một hồ sơ dưới đây trên Safari, bấm <strong>Cho phép</strong> rồi vào <em>Cài đặt → Đã tải về hồ sơ → Cài đặt</em>. Không bị thu hồi sau 7 ngày.
+        Không cần máy Mac hay chứng chỉ Apple. Bấm nút bên dưới trên <strong>Safari</strong> → <strong>Cho phép</strong> → vào <em>Cài đặt → Đã tải về hồ sơ → Cài đặt</em> là dùng được ngay, không lo thu hồi chứng chỉ.
       </p>
       <div class="btn-stack">
         <a class="btn btn-primary" href="./profiles/pineshield-adguard.mobileconfig">
           <span>Cài đặt ngay cho iOS 18–27 — 1 chạm, miễn phí</span>
-          <small>AdGuard DNS DoH · Chặn quảng cáo &amp; tracker phổ biến</small>
+          <small>AdGuard DNS DoH · Chặn mạng quảng cáo &amp; tracker</small>
         </a>
         <a class="btn btn-secondary" href="./profiles/pineshield-mullvad.mobileconfig">
           <span>Hồ sơ dự phòng Mullvad AdBlock DNS</span>
@@ -52,22 +52,56 @@
     </section>
 
     <section class="card">
-      <h2>2. Hướng dẫn 3 bước trên iPhone</h2>
+      <div class="section-head">
+        <h2>2. Tải App iOS (PineShield.ipa) từ GitHub Releases</h2>
+        <span id="ipaMetaBadge" class="pill pill-muted">Đang kiểm tra bản build...</span>
+      </div>
+      <p id="ipaSummaryText" class="muted">
+        Ứng dụng SwiftUI + <code>NEPacketTunnelProvider</code> được GitHub Actions biên dịch tự động và phát hành trực tiếp lên GitHub Releases.
+      </p>
+
+      <div id="ipaSignedOtaBox" class="btn-stack hidden" style="margin-bottom: 10px;">
+        <a id="otaInstallLink" class="btn btn-primary" href="#">
+          <span>Cài App PineShield trực tiếp (1 chạm OTA)</span>
+          <small>Bấm Cho phép → vào Cài đặt → Quản lý thiết bị → Tin cậy</small>
+        </a>
+      </div>
+
+      <div class="btn-stack">
+        <a
+          id="ipaDownloadLink"
+          class="btn btn-accent"
+          href="https://github.com/minhduonggold168-stack/pinedramaios/releases/latest"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          <span id="ipaDownloadLabel">Tải file App (.ipa) từ GitHub Releases</span>
+          <small id="ipaDownloadSub">Mở bản phát hành mới nhất (PineShield.ipa / hồ sơ cài đặt)</small>
+        </a>
+      </div>
+
+      <p id="ipaNoticeText" class="muted small-note" style="margin-top: 12px; margin-bottom: 0;">
+        Lưu ý: Apple bắt buộc <code>.ipa</code> phải được ký bằng chứng chỉ Apple Developer (Enterprise hoặc Ad-Hoc theo UDID) mới cài thẳng được từ Safari và cấp quyền <code>NetworkExtension</code>. Nếu bản build hiện tại ở dạng chưa ký (<code>PineShield-unsigned.ipa</code>), hãy dùng <strong>mục 1 ở trên</strong> để chặn quảng cáo ngay với 1 chạm mà không cần chứng chỉ.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>3. Hướng dẫn 3 bước cài trên iPhone</h2>
       <ol class="steps">
         <li>
-          <strong>Bước 1 — Tải hồ sơ:</strong> Mở trang này bằng <strong>Safari</strong>, bấm nút tải ở mục 1 và chọn <strong>Cho phép (Allow)</strong>.
+          <strong>Bước 1 — Tải xuống:</strong> Mở trang này bằng <strong>Safari</strong>, bấm nút tải ở mục 1 (hoặc nút cài OTA nếu có chứng chỉ) và chọn <strong>Cho phép (Allow)</strong>.
         </li>
         <li>
-          <strong>Bước 2 — Tin cậy &amp; cài đặt:</strong> Mở app <strong>Cài đặt (Settings)</strong>, bấm vào dòng <strong>Đã tải về hồ sơ</strong> ngay trên đầu (hoặc <em>Cài đặt chung → VPN, DNS &amp; Quản lý thiết bị</em>).
+          <strong>Bước 2 — Tin cậy &amp; cài đặt:</strong> Mở app <strong>Cài đặt (Settings)</strong> → chọn <strong>Đã tải về hồ sơ</strong> (hoặc vào <em>Cài đặt chung → VPN, DNS &amp; Quản lý thiết bị</em>).
         </li>
         <li>
-          <strong>Bước 3 — Hoàn tất:</strong> Bấm <strong>Cài đặt (Install)</strong> → nhập mật mã iPhone → xong. Có thể bật/tắt hoặc gỡ bất kỳ lúc nào tại <em>Cài đặt chung → VPN, DNS &amp; Quản lý thiết bị → DNS</em>.
+          <strong>Bước 3 — Hoàn tất:</strong> Bấm <strong>Cài đặt (Install)</strong> → nhập mật mã iPhone → xong. Bật/tắt bất kỳ lúc nào tại <em>Cài đặt chung → VPN, DNS &amp; Quản lý thiết bị → DNS</em>.
         </li>
       </ol>
     </section>
 
     <section class="card">
-      <h2>3. Kết nối Cloudflare Worker riêng (Tùy chọn tối ưu PineDrama)</h2>
+      <h2>4. Kết nối Cloudflare Worker riêng (Tùy chọn tối ưu PineDrama)</h2>
       <p class="muted">
         Nếu bạn đã deploy <code>worker/</code> lên Cloudflare Workers (miễn phí 100.000 truy vấn/ngày), hãy dán URL Worker (<code>https://...workers.dev</code>) vào đây để tải hồ sơ dùng bộ rule chuyên biệt cho PineDrama.
       </p>
@@ -95,7 +129,7 @@
     </section>
 
     <section class="card">
-      <h2>4. Kiểm tra bộ lọc tên miền</h2>
+      <h2>5. Kiểm tra bộ lọc tên miền</h2>
       <p class="muted">
         Kiểm tra nhanh bộ rule PineShield xử lý tên miền nào bị chặn và tên miền phát video nào được bảo vệ (Allowlist luôn thắng ở mức khớp dài bằng/hơn).
       </p>
@@ -121,25 +155,6 @@
         <button class="chip" type="button" data-domain="v16.tiktokcdn.com">v16.tiktokcdn.com</button>
       </div>
       <div id="checkOutput" class="check-output hidden"></div>
-    </section>
-
-    <section class="card">
-      <h2>5. Cài App iOS Native (.ipa OTA) — Khi có chứng chỉ Apple</h2>
-      <div id="otaReady" class="hidden">
-        <p class="muted">
-          Bản build app <strong>PineShield</strong> đã ký sẵn sàng cài qua mạng. Bấm nút dưới đây trên Safari, sau đó vào <em>Cài đặt → Cài đặt chung → VPN &amp; Quản lý thiết bị → Tin cậy</em>.
-        </p>
-        <a id="otaInstallLink" class="btn btn-primary" href="#">
-          <span>Tải &amp; Cài App PineShield (.ipa OTA)</span>
-          <small>Dành cho thiết bị nằm trong hồ sơ cấp phép đã ký</small>
-        </a>
-      </div>
-      <div id="otaNotSigned">
-        <p class="muted" style="margin-bottom: 0;">
-          Hiện chưa có file <code>ota/manifest.plist</code> đã ký vì Apple bắt buộc phải ký <code>.ipa</code> bằng chứng chỉ Apple Developer trả phí (Enterprise hoặc Ad-Hoc theo UDID) mới cho cài trực tiếp từ web và bật quyền <code>NetworkExtension</code>.
-          Hãy dùng <strong>mục 1 ở trên</strong> để cài ngay miễn phí chỉ với 1 chạm mà không cần chứng chỉ!
-        </p>
-      </div>
     </section>
 
     <footer class="card notice-card">

@@ -244,6 +244,8 @@ class LiveDevServerIntegrationTests(unittest.TestCase):
         html = body.decode("utf-8")
         self.assertIn("PineShield DNS", html)
         self.assertIn("Safari", html)
+        self.assertIn("ipaDownloadLink", html)
+        self.assertIn("releases/latest", html)
 
         status, headers, mc = self._get("/profiles/pineshield-adguard.mobileconfig")
         self.assertEqual(status, 200)
@@ -344,6 +346,14 @@ class RepositoryConsistencyTests(unittest.TestCase):
             wf = REPO_ROOT / ".github" / "workflows" / name
             self.assertTrue(wf.is_file(), msg=f"Missing workflow: {name}")
             self.assertIn("jobs:", wf.read_text(encoding="utf-8"))
+
+        ios_wf = (REPO_ROOT / ".github" / "workflows" / "ios-build.yml").read_text(encoding="utf-8")
+        self.assertIn("contents: write", ios_wf)
+        self.assertIn("gh release", ios_wf)
+
+        app_js = (REPO_ROOT / "docs" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("releases/latest", app_js)
+        self.assertIn("ipaDownloadLink", app_js)
 
     def test_js_files_have_balanced_delimiters(self) -> None:
         js_files = list((REPO_ROOT / "worker" / "src").glob("*.js")) + [REPO_ROOT / "docs" / "app.js"]

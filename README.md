@@ -20,8 +20,9 @@
    git push -u origin main
    ```
 3. Trên GitHub, mở [Settings → Pages](https://github.com/minhduonggold168-stack/pinedramaios/settings/pages) → tại mục **Build and deployment → Source** chọn **GitHub Actions**.
-4. Chờ workflow **Deploy GitHub Pages** chạy xong (khoảng 30 giây), trang web cài 1 chạm của bạn sẽ hoạt động tại:
-   `https://minhduonggold168-stack.github.io/pinedramaios/`
+4. Chờ workflow **Deploy GitHub Pages** chạy xong (khoảng 30 giây), trang web tải app & cài 1 chạm của bạn sẽ hoạt động tại:
+   - Trang web cài 1 chạm: `https://minhduonggold168-stack.github.io/pinedramaios/`
+   - Kho tải trực tiếp file `.ipa` & `.mobileconfig` mới nhất: `https://github.com/minhduonggold168-stack/pinedramaios/releases/latest`
 
 ### Bước 2: Mở link trên iPhone và cài chỉ với 1 chạm
 1. Mở đúng đường link trên bằng **Safari** trên iPhone (không dùng trình duyệt trong Zalo/Messenger/TikTok).
