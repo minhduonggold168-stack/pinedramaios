@@ -46,3 +46,23 @@ targets:
         GENERATE_INFOPLIST_FILE: NO
         SKIP_INSTALL: YES
         APPLICATION_EXTENSION_API_ONLY: YES
+
+  PinePlayLite:
+    type: application
+    platform: iOS
+    sources:
+      - path: PinePlayLite
+      - path: PineShield
+        excludes:
+          - PineShieldApp.swift
+          - ContentView.swift
+          - DNSView.swift
+          - TunnelController.swift
+          - Info.plist
+          - PineShield.entitlements
+    info:
+      path: PinePlayLite/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.pineshield.lite
+        GENERATE_INFOPLIST_FILE: NO

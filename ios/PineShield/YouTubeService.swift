@@ -8,6 +8,13 @@ struct YouTubeVideoItem: Codable, Identifiable, Equatable, Sendable {
     let publishedAt: String
 }
 
+struct YouTubePlaylist: Codable, Identifiable, Equatable, Sendable {
+    let id: String
+    var name: String
+    var items: [YouTubeVideoItem]
+    let createdAt: Date
+}
+
 private struct YouTubeSearchAPIResponse: Codable {
     struct Item: Codable {
         struct VideoID: Codable {
@@ -39,6 +46,8 @@ final class YouTubeService: ObservableObject {
         static let apiKey = "pineshield.youtube.apiKey"
         static let favorites = "pineshield.youtube.favorites"
         static let history = "pineshield.youtube.history"
+        static let playlists = "pineshield.youtube.playlists"
+        static let watchQueue = "pineshield.youtube.watchQueue"
     }
 
     @Published var apiKey: String {
@@ -49,6 +58,8 @@ final class YouTubeService: ObservableObject {
     @Published var searchResults: [YouTubeVideoItem] = []
     @Published var favorites: [YouTubeVideoItem] = []
     @Published var history: [YouTubeVideoItem] = []
+    @Published var playlists: [YouTubePlaylist] = []
+    @Published var watchQueue: [YouTubeVideoItem] = []
     @Published var isSearching = false
     @Published var errorMessage: String?
 
@@ -56,8 +67,10 @@ final class YouTubeService: ObservableObject {
 
     init() {
         self.apiKey = UserDefaults.standard.string(forKey: Keys.apiKey) ?? ""
-        self.favorites = Self.loadStoredList(forKey: Keys.favorites)
-        self.history = Self.loadStoredList(forKey: Keys.history)
+        self.favorites = Self.loadStoredValue([YouTubeVideoItem].self, forKey: Keys.favorites) ?? []
+        self.history = Self.loadStoredValue([YouTubeVideoItem].self, forKey: Keys.history) ?? []
+        self.playlists = Self.loadStoredValue([YouTubePlaylist].self, forKey: Keys.playlists) ?? []
+        self.watchQueue = Self.loadStoredValue([YouTubeVideoItem].self, forKey: Keys.watchQueue) ?? []
     }
 
     static func isValidVideoID(_ id: String) -> Bool {
@@ -202,7 +215,7 @@ final class YouTubeService: ObservableObject {
             updated = Array(updated.prefix(30))
         }
         history = updated
-        Self.saveStoredList(updated, forKey: Keys.history)
+        Self.saveStoredValue(updated, forKey: Keys.history)
     }
 
     func isFavorite(_ item: YouTubeVideoItem) -> Bool {
@@ -217,12 +230,86 @@ final class YouTubeService: ObservableObject {
             updated.insert(item, at: 0)
         }
         favorites = updated
-        Self.saveStoredList(updated, forKey: Keys.favorites)
+        Self.saveStoredValue(updated, forKey: Keys.favorites)
     }
 
     func clearHistory() {
         history = []
         UserDefaults.standard.removeObject(forKey: Keys.history)
+    }
+
+    @discardableResult
+    func createPlaylist(name: String) -> YouTubePlaylist? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let created = YouTubePlaylist(
+            id: UUID().uuidString,
+            name: trimmed,
+            items: [],
+            createdAt: Date()
+        )
+        playlists.insert(created, at: 0)
+        Self.saveStoredValue(playlists, forKey: Keys.playlists)
+        return created
+    }
+
+    func deletePlaylist(id: String) {
+        playlists.removeAll { $0.id == id }
+        Self.saveStoredValue(playlists, forKey: Keys.playlists)
+    }
+
+    func add(_ video: YouTubeVideoItem, toPlaylist playlistID: String) {
+        guard let idx = playlists.firstIndex(where: { $0.id == playlistID }) else { return }
+        if !playlists[idx].items.contains(where: { $0.id == video.id }) {
+            playlists[idx].items.append(video)
+            Self.saveStoredValue(playlists, forKey: Keys.playlists)
+        }
+    }
+
+    func remove(videoID: String, fromPlaylist playlistID: String) {
+        guard let idx = playlists.firstIndex(where: { $0.id == playlistID }) else { return }
+        playlists[idx].items.removeAll { $0.id == videoID }
+        Self.saveStoredValue(playlists, forKey: Keys.playlists)
+    }
+
+    func enqueue(_ video: YouTubeVideoItem) {
+        guard !watchQueue.contains(where: { $0.id == video.id }) else { return }
+        watchQueue.append(video)
+        Self.saveStoredValue(watchQueue, forKey: Keys.watchQueue)
+    }
+
+    func playNextInQueue(_ video: YouTubeVideoItem) {
+        watchQueue.removeAll { $0.id == video.id }
+        watchQueue.insert(video, at: 0)
+        Self.saveStoredValue(watchQueue, forKey: Keys.watchQueue)
+    }
+
+    func popNextFromQueue() -> YouTubeVideoItem? {
+        guard !watchQueue.isEmpty else { return nil }
+        let next = watchQueue.removeFirst()
+        Self.saveStoredValue(watchQueue, forKey: Keys.watchQueue)
+        return next
+    }
+
+    func removeFromQueue(at offsets: IndexSet) {
+        for idx in offsets.sorted(by: >) {
+            if watchQueue.indices.contains(idx) {
+                watchQueue.remove(at: idx)
+            }
+        }
+        Self.saveStoredValue(watchQueue, forKey: Keys.watchQueue)
+    }
+
+    func clearQueue() {
+        watchQueue = []
+        UserDefaults.standard.removeObject(forKey: Keys.watchQueue)
+    }
+
+    func loadPlaylistIntoQueue(_ playlist: YouTubePlaylist) -> YouTubeVideoItem? {
+        guard let first = playlist.items.first else { return nil }
+        watchQueue = Array(playlist.items.dropFirst())
+        Self.saveStoredValue(watchQueue, forKey: Keys.watchQueue)
+        return first
     }
 
     private static func decodeHTMLEntities(_ text: String) -> String {
@@ -235,16 +322,15 @@ final class YouTubeService: ObservableObject {
             .replacingOccurrences(of: "&gt;", with: ">")
     }
 
-    private static func loadStoredList(forKey key: String) -> [YouTubeVideoItem] {
-        guard let data = UserDefaults.standard.data(forKey: key),
-              let decoded = try? JSONDecoder().decode([YouTubeVideoItem].self, from: data) else {
-            return []
+    private static func loadStoredValue<T: Decodable>(_ type: T.Type, forKey key: String) -> T? {
+        guard let data = UserDefaults.standard.data(forKey: key) else {
+            return nil
         }
-        return decoded
+        return try? JSONDecoder().decode(T.self, from: data)
     }
 
-    private static func saveStoredList(_ items: [YouTubeVideoItem], forKey key: String) {
-        if let encoded = try? JSONEncoder().encode(items) {
+    private static func saveStoredValue<T: Encodable>(_ value: T, forKey key: String) {
+        if let encoded = try? JSONEncoder().encode(value) {
             UserDefaults.standard.set(encoded, forKey: key)
         }
     }

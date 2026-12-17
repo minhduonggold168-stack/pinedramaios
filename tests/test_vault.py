@@ -656,27 +656,64 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
             "ios/PineShield/VaultService.swift",
             "ios/PineShield/VaultView.swift",
             "ios/PineShield/HardwareVideoPlayerView.swift",
+            "ios/PineShield/OfflineVideoStore.swift",
+            "ios/PineShield/VaultPlaybackManager.swift",
             "ios/PineShield/YouTubeService.swift",
             "ios/PineShield/YouTubeEmbedPlayerView.swift",
             "ios/PineShield/YouTubeLiteView.swift",
+            "ios/PinePlayLite/PinePlayLiteApp.swift",
         ]
         for rel in expected_ios:
             path = REPO_ROOT / rel
             self.assertTrue(path.is_file(), msg=f"Missing Swift file: {rel}")
-            self.assertNotIn(r"\$", path.read_text(encoding="utf-8"), msg=f"Invalid Swift escape in {rel}")
+
+        # Every Swift file across ios/ must avoid invalid `\$` string escapes.
+        swift_files = list((REPO_ROOT / "ios").rglob("*.swift"))
+        self.assertGreaterEqual(len(swift_files), 15)
+        for swift_path in swift_files:
+            self.assertNotIn(r"\$", swift_path.read_text(encoding="utf-8"), msg=f"Invalid Swift escape in {swift_path}")
 
         vault_svc = (REPO_ROOT / "ios" / "PineShield" / "VaultService.swift").read_text(encoding="utf-8")
         self.assertIn("ASWebAuthenticationSession", vault_svc)
         self.assertIn("KeychainTokenStore", vault_svc)
 
-        info_plist = plistlib.loads((REPO_ROOT / "ios" / "PineShield" / "Info.plist").read_bytes())
-        self.assertIn("audio", info_plist.get("UIBackgroundModes", []))
-        url_schemes = [
-            scheme
-            for entry in info_plist.get("CFBundleURLTypes", [])
-            for scheme in entry.get("CFBundleURLSchemes", [])
-        ]
-        self.assertIn("pineshield", url_schemes)
+        playback_mgr = (REPO_ROOT / "ios" / "PineShield" / "VaultPlaybackManager.swift").read_text(encoding="utf-8")
+        for sym in ("MPNowPlayingInfoCenter", "MPRemoteCommandCenter", "AVAudioSession", "playImmediately(atRate:"):
+            self.assertIn(sym, playback_mgr)
+
+        offline_store = (REPO_ROOT / "ios" / "PineShield" / "OfflineVideoStore.swift").read_text(encoding="utf-8")
+        self.assertIn("OfflineVideos", offline_store)
+        self.assertIn("SHA256", offline_store)
+
+        yt_svc = (REPO_ROOT / "ios" / "PineShield" / "YouTubeService.swift").read_text(encoding="utf-8")
+        self.assertIn("YouTubePlaylist", yt_svc)
+        self.assertIn("watchQueue", yt_svc)
+
+        yt_embed = (REPO_ROOT / "ios" / "PineShield" / "YouTubeEmbedPlayerView.swift").read_text(encoding="utf-8")
+        self.assertIn("iframe_api", yt_embed)
+        self.assertIn("WeakScriptMessageHandler", yt_embed)
+
+        for plist_rel in ("ios/PineShield/Info.plist", "ios/PinePlayLite/Info.plist"):
+            info_plist = plistlib.loads((REPO_ROOT / plist_rel).read_bytes())
+            self.assertIn("audio", info_plist.get("UIBackgroundModes", []))
+            url_schemes = [
+                scheme
+                for entry in info_plist.get("CFBundleURLTypes", [])
+                for scheme in entry.get("CFBundleURLSchemes", [])
+            ]
+            self.assertIn("pineshield", url_schemes)
+
+        project_yml = (REPO_ROOT / "ios" / "project.yml").read_text(encoding="utf-8")
+        self.assertIn("PinePlayLite:", project_yml)
+        self.assertIn("com.pineshield.lite", project_yml)
+        self.assertIn("excludes:", project_yml)
+
+        ios_workflow = (REPO_ROOT / ".github" / "workflows" / "ios-build.yml").read_text(encoding="utf-8")
+        self.assertIn("PinePlay-Lite-unsigned.ipa", ios_workflow)
+        self.assertIn("ASC_KEY_ID", ios_workflow)
+        self.assertIn("xcrun altool", ios_workflow)
+
+        scan_js_delimiters(REPO_ROOT / "docs" / "app.js")
 
         deploy_vault = (REPO_ROOT / ".github" / "workflows" / "deploy-vault.yml").read_text(encoding="utf-8")
         self.assertIn("d1 migrations apply", deploy_vault)

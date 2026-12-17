@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#0b1020" />
-  <title>PineShield DNS — Tải App iOS &amp; Cài Lọc Quảng Cáo (iOS 18–27)</title>
+  <title>PineShield DNS &amp; PinePlay Lite — Tải App iOS &amp; Cài Lọc Quảng Cáo (iOS 18–27)</title>
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
@@ -25,9 +25,9 @@
         <span class="pill pill-green">Cài qua Safari</span>
         <span id="rulesVersionBadge" class="pill pill-muted">Đang tải rule...</span>
       </div>
-      <h1>PineShield DNS</h1>
+      <h1>PineShield DNS &amp; PinePlay Lite</h1>
       <p class="subtitle">
-        Trung tâm tải <strong>Hồ sơ Encrypted DNS (DoH)</strong> dùng ngay không cần chứng chỉ và bản build <strong>App PineShield (.ipa)</strong> tự động từ GitHub Actions.
+        Trung tâm tải <strong>Hồ sơ Encrypted DNS (DoH)</strong> dùng ngay không cần chứng chỉ và 2 bản build iOS tự động từ GitHub Actions: <strong>PinePlay Lite (.ipa)</strong> (dễ sideload bằng Apple ID miễn phí) và <strong>PineShield Full (.ipa)</strong>.
       </p>
     </header>
 
@@ -53,11 +53,12 @@
 
     <section class="card">
       <div class="section-head">
-        <h2>2. Tải App iOS (PineShield.ipa) từ GitHub Releases</h2>
+        <h2>2. Tải App iOS (.ipa) từ GitHub Releases</h2>
         <span id="ipaMetaBadge" class="pill pill-muted">Đang kiểm tra bản build...</span>
       </div>
       <p id="ipaSummaryText" class="muted">
-        Ứng dụng iOS 3 trong 1 tích hợp: <strong>Tab 1: Kho Video Free 10 GB/Gmail</strong> (đăng nhập Gmail OTP hoặc Google 1 chạm, tải lên Cloudflare R2 &amp; phát bằng <code>AVPlayer</code> phần cứng, PiP, lướt dọc 0% QC), <strong>Tab 2: YouTube Lite</strong> (giao diện SwiftUI nhẹ + <code>youtube-nocookie.com</code> giảm nóng máy), và <strong>Tab 3: Lọc DNS</strong> (<code>NEPacketTunnelProvider</code>).
+        <strong>PinePlay Lite:</strong> App 2 Tab tối ưu để cài qua AltStore / SideStore / Sideloadly chỉ với <strong>Apple ID miễn phí</strong> (Kho 10 GB Free/Gmail với <strong>nghe nền tắt màn hình như Spotify</strong>, điều khiển Màn hình khóa/AirPods, Mini-Player, hẹn giờ ngủ, tốc độ 0.5x–2.0x, lưu Offline &amp; YouTube Lite hỗ trợ Playlist + Hàng đợi).<br />
+        <strong>PineShield Full:</strong> Bản 3 Tab đầy đủ kèm <code>NEPacketTunnelProvider</code> (cần tài khoản Apple Developer trả phí để ký quyền NetworkExtension).
       </p>
 
       <div id="ipaSignedOtaBox" class="btn-stack hidden" style="margin-bottom: 10px;">
@@ -69,19 +70,30 @@
 
       <div class="btn-stack">
         <a
+          id="liteDownloadLink"
+          class="btn btn-primary"
+          href="https://github.com/minhduonggold168-stack/pinedramaios/releases/latest"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          <span id="liteDownloadLabel">Tải PinePlay-Lite-unsigned.ipa (Apple ID miễn phí)</span>
+          <small id="liteDownloadSub">Kho Audio/Video Offline + Phát nền như Spotify + YouTube Lite Playlist</small>
+        </a>
+
+        <a
           id="ipaDownloadLink"
           class="btn btn-accent"
           href="https://github.com/minhduonggold168-stack/pinedramaios/releases/latest"
           target="_blank"
           rel="noopener noreferrer"
         >
-          <span id="ipaDownloadLabel">Tải file App (.ipa) từ GitHub Releases</span>
-          <small id="ipaDownloadSub">Mở bản phát hành mới nhất (PineShield.ipa / hồ sơ cài đặt)</small>
+          <span id="ipaDownloadLabel">Tải PineShield-unsigned.ipa (Full 3 Tab + DNS Extension)</span>
+          <small id="ipaDownloadSub">Mở bản phát hành mới nhất trên GitHub Releases</small>
         </a>
       </div>
 
       <p id="ipaNoticeText" class="muted small-note" style="margin-top: 12px; margin-bottom: 0;">
-        Lưu ý: Apple bắt buộc <code>.ipa</code> phải được ký bằng chứng chỉ Apple Developer (Enterprise hoặc Ad-Hoc theo UDID) mới cài thẳng được từ Safari và cấp quyền <code>NetworkExtension</code>. Nếu bản build hiện tại ở dạng chưa ký (<code>PineShield-unsigned.ipa</code>), hãy dùng <strong>mục 1 ở trên</strong> để chặn quảng cáo ngay với 1 chạm mà không cần chứng chỉ.
+        Mẹo cài lên iPhone: Dùng <strong>PinePlay-Lite-unsigned.ipa</strong> nếu bạn sideload qua AltStore / SideStore / Sideloadly bằng Apple ID miễn phí (không cần quyền NetworkExtension). Để phát hành link cài trực tiếp 10.000 người qua <strong>TestFlight</strong>, hãy cấu hình GitHub Secrets của App Store Connect API Key.
       </p>
     </section>
 
@@ -160,8 +172,8 @@
     <footer class="card notice-card">
       <h2>Lưu ý minh bạch về giới hạn kỹ thuật trên iOS 18–27</h2>
       <p class="muted" style="margin-bottom: 0;">
-        Dự án chỉ sử dụng API chính thống của Apple (<code>com.apple.dnsSettings.managed</code> và <code>NEPacketTunnelProvider</code>) để chặn các tên miền quảng cáo/tracker bên thứ 3 ở tầng DNS.
-        Giải pháp này <strong>không</strong> chỉnh sửa ứng dụng PineDrama, <strong>không</strong> khai thác lỗi cửa sổ nổi (PiP), và <strong>không</strong> thể mở khóa các tập phim yêu cầu xem quảng cáo có thưởng xác thực từ máy chủ hoặc lọc bỏ quảng cáo phát chung đúng một tên miền với video chính.
+        Dự án chỉ sử dụng API chính thống của Apple (<code>com.apple.dnsSettings.managed</code>, <code>NEPacketTunnelProvider</code>, <code>AVPlayer</code>, <code>MPNowPlayingInfoCenter</code>) và API chính thức của YouTube (<code>YouTube Data API v3</code> + <code>youtube-nocookie.com</code>).
+        Giải pháp này <strong>không</strong> chỉnh sửa ứng dụng PineDrama hay YouTube, <strong>không</strong> giả mạo YouTube Premium (chỉ video cá nhân trong Tab Kho 10 GB hỗ trợ phát nền khi tắt màn hình và tải Offline), và <strong>không</strong> mở khóa các tập phim yêu cầu xem quảng cáo có thưởng xác thực từ máy chủ.
       </p>
     </footer>
   </main>

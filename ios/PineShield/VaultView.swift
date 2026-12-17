@@ -1,14 +1,18 @@
 import PhotosUI
 import SwiftUI
 
-private struct SelectedVaultPlayItem: Identifiable {
-    var id: String { video.id }
-    let video: VaultVideoItem
-    let url: URL
+private enum VaultLibraryFilter: String, CaseIterable, Identifiable {
+    case all = "Tất cả"
+    case offline = "Đã tải Offline"
+
+    var id: String { rawValue }
 }
 
 struct VaultView: View {
     @StateObject private var vault = VaultService()
+    @ObservedObject private var playback = VaultPlaybackManager.shared
+    @ObservedObject private var offlineStore = OfflineVideoStore.shared
+
     @State private var emailInput = ""
     @State private var displayNameInput = ""
     @State private var otpCodeInput = ""
@@ -17,14 +21,20 @@ struct VaultView: View {
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var customUploadTitle = ""
     @State private var searchQuery = ""
-    @State private var activePlayback: SelectedVaultPlayItem?
+    @State private var libraryFilter: VaultLibraryFilter = .all
     @State private var showVerticalFeed = false
     @State private var copiedVideoID: String?
 
     private var filteredVideos: [VaultVideoItem] {
+        let base: [VaultVideoItem] = switch libraryFilter {
+        case .all:
+            vault.videos
+        case .offline:
+            vault.videos.filter { offlineStore.isDownloaded($0) }
+        }
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return vault.videos }
-        return vault.videos.filter {
+        guard !q.isEmpty else { return base }
+        return base.filter {
             $0.title.lowercased().contains(q) || $0.filename.lowercased().contains(q)
         }
     }
@@ -43,6 +53,10 @@ struct VaultView: View {
                     }
                 } else {
                     setupGuideSection
+                }
+
+                if !offlineStore.offlineVideos.isEmpty {
+                    offlineLibrarySection
                 }
             }
             .navigationTitle("Kho Video Free 10 GB")
@@ -63,12 +77,9 @@ struct VaultView: View {
                     await vault.connectAndSync()
                 }
             }
-            .sheet(item: $activePlayback) { item in
-                VaultPlayerSheet(video: item.video, streamURL: item.url)
-            }
             .fullScreenCover(isPresented: $showVerticalFeed) {
                 VerticalVaultFeedView(videos: vault.videos) { video in
-                    vault.streamURL(for: video)
+                    offlineStore.localURL(for: video.key) ?? vault.streamURL(for: video)
                 }
             }
             .onChange(of: selectedPhotoItem) { _, newItem in
@@ -188,7 +199,7 @@ struct VaultView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(user.email)
                         .font(.headline)
-                    Text("Gói Free · 10 GB miễn phí")
+                    Text("Gói Free · 10 GB miễn phí · Phát nền như Spotify")
                         .font(.caption)
                         .foregroundStyle(.green)
                 }
@@ -257,65 +268,226 @@ struct VaultView: View {
 
     private var librarySection: some View {
         Section("Thư viện Video riêng tư") {
+            Picker("Hiển thị", selection: $libraryFilter) {
+                ForEach(VaultLibraryFilter.allCases) { option in
+                    Text(option.rawValue).tag(option)
+                }
+            }
+            .pickerStyle(.segmented)
+
             TextField("Tìm kiếm video...", text: $searchQuery)
                 .textInputAutocapitalization(.never)
 
             if filteredVideos.isEmpty {
-                Text(vault.videos.isEmpty ? "Chưa có video nào trong kho của bạn." : "Không tìm thấy video phù hợp.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+                Text(
+                    vault.videos.isEmpty
+                        ? "Chưa có video nào trong kho của bạn."
+                        : "Không tìm thấy video phù hợp."
+                )
+                .font(.footnote)
+                .foregroundStyle(.secondary)
             } else {
                 ForEach(filteredVideos) { video in
-                    HStack {
-                        Button {
-                            if let url = vault.streamURL(for: video) {
-                                activePlayback = SelectedVaultPlayItem(video: video, url: url)
-                            }
-                        } label: {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(video.title)
-                                    .font(.headline)
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(2)
-                                Text("\(VaultService.formatBytes(video.size)) · \(video.contentType)")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .buttonStyle(.plain)
-
-                        Spacer()
-
-                        Button {
-                            if let url = vault.streamURL(for: video) {
-                                UIPasteboard.general.string = url.absoluteString
-                                copiedVideoID = video.id
-                            }
-                        } label: {
-                            Image(systemName: copiedVideoID == video.id ? "checkmark.circle.fill" : "link")
-                        }
-                        .buttonStyle(.borderless)
-                        .accessibilityLabel("Sao chép link phát video")
-                    }
+                    libraryRow(for: video)
                 }
                 .onDelete { indexSet in
                     let itemsToDelete = indexSet.map { filteredVideos[$0] }
                     Task {
                         for item in itemsToDelete {
+                            offlineStore.removeOffline(videoKey: item.key)
                             await vault.deleteVideo(item)
                         }
                     }
                 }
             }
+
+            if let offlineError = offlineStore.lastError {
+                Text(offlineError)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+        }
+    }
+
+    private func libraryRow(for video: VaultVideoItem) -> some View {
+        let isDownloaded = offlineStore.isDownloaded(video)
+        let isDownloading = offlineStore.isDownloading(video)
+        let isActive = playback.currentVideo?.id == video.id
+
+        return HStack(spacing: 10) {
+            Button {
+                let entries = filteredVideos.map {
+                    VaultQueueEntry(video: $0, remoteURL: vault.streamURL(for: $0))
+                }
+                playback.play(
+                    video: video,
+                    remoteURL: vault.streamURL(for: video),
+                    inList: entries,
+                    presentSheet: true
+                )
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: isActive ? "waveform.circle.fill" : "play.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(isActive ? .green : .blue)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(video.title)
+                            .font(.headline)
+                            .foregroundStyle(isActive ? .green : .primary)
+                            .lineLimit(2)
+
+                        HStack(spacing: 6) {
+                            if isDownloaded {
+                                Label("Offline", systemImage: "arrow.down.circle.fill")
+                                    .font(.caption2.bold())
+                                    .foregroundStyle(.green)
+                            }
+                            Text("\(VaultService.formatBytes(video.size)) · \(video.contentType)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+
+            Spacer()
+
+            if isDownloading {
+                ProgressView()
+                    .controlSize(.small)
+            } else if !isDownloaded, let url = vault.streamURL(for: video) {
+                Button {
+                    Task { await offlineStore.download(video: video, from: url) }
+                } label: {
+                    Image(systemName: "arrow.down.circle")
+                        .foregroundStyle(.green)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Tải xem Offline")
+            }
+
+            Button {
+                if let url = vault.streamURL(for: video) {
+                    UIPasteboard.general.string = url.absoluteString
+                    copiedVideoID = video.id
+                }
+            } label: {
+                Image(systemName: copiedVideoID == video.id ? "checkmark.circle.fill" : "link")
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("Sao chép link phát video")
+        }
+        .swipeActions(edge: .leading, allowsFullSwipe: false) {
+            Button {
+                playback.playNext(video: video, remoteURL: vault.streamURL(for: video))
+            } label: {
+                Label("Phát tiếp", systemImage: "text.insert")
+            }
+            .tint(.indigo)
+
+            Button {
+                playback.enqueue(video: video, remoteURL: vault.streamURL(for: video))
+            } label: {
+                Label("Hàng đợi", systemImage: "text.badge.plus")
+            }
+            .tint(.blue)
+        }
+        .contextMenu {
+            Button {
+                playback.playNext(video: video, remoteURL: vault.streamURL(for: video))
+            } label: {
+                Label("Phát tiếp theo", systemImage: "text.insert")
+            }
+
+            Button {
+                playback.enqueue(video: video, remoteURL: vault.streamURL(for: video))
+            } label: {
+                Label("Thêm vào hàng đợi", systemImage: "text.badge.plus")
+            }
+
+            if isDownloaded {
+                Button(role: .destructive) {
+                    offlineStore.removeOffline(videoKey: video.key)
+                } label: {
+                    Label("Xóa bản Offline", systemImage: "trash")
+                }
+            } else if let url = vault.streamURL(for: video) {
+                Button {
+                    Task { await offlineStore.download(video: video, from: url) }
+                } label: {
+                    Label("Tải xem Offline", systemImage: "arrow.down.circle")
+                }
+            }
+
+            if let url = vault.streamURL(for: video) {
+                Button {
+                    UIPasteboard.general.string = url.absoluteString
+                    copiedVideoID = video.id
+                } label: {
+                    Label("Sao chép link phát", systemImage: "link")
+                }
+            }
+        }
+    }
+
+    private var offlineLibrarySection: some View {
+        Section("Video đã lưu Offline (\(VaultService.formatBytes(offlineStore.totalOfflineBytes)))") {
+            let offlineItems = offlineStore.offlineVideos
+            let offlineEntries = offlineItems.map {
+                VaultQueueEntry(video: $0, remoteURL: vault.streamURL(for: $0))
+            }
+
+            ForEach(offlineItems) { video in
+                HStack {
+                    Button {
+                        playback.play(
+                            video: video,
+                            remoteURL: vault.streamURL(for: video),
+                            inList: offlineEntries,
+                            presentSheet: true
+                        )
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "arrow.down.circle.fill")
+                                .foregroundStyle(.green)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(video.title)
+                                    .font(.subheadline.weight(.medium))
+                                    .lineLimit(1)
+                                Text("Phát không cần mạng · \(VaultService.formatBytes(video.size))")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer()
+                }
+                .swipeActions(edge: .trailing) {
+                    Button(role: .destructive) {
+                        offlineStore.removeOffline(videoKey: video.key)
+                    } label: {
+                        Label("Xóa Offline", systemImage: "trash")
+                    }
+                }
+            }
+
+            Button("Xóa tất cả bộ nhớ đệm Offline", role: .destructive) {
+                offlineStore.clearAllOffline()
+            }
+            .font(.footnote)
         }
     }
 
     private var setupGuideSection: some View {
         Section("Hướng dẫn nhanh") {
             Text(
-                "1. Deploy thư mục vault-worker/ lên Cloudflare Workers + D1 + R2.\n" +
-                "2. Dán URL Worker vào ô phía trên rồi bấm Kết nối.\n" +
-                "3. Đăng nhập bằng Gmail (Google 1 chạm hoặc mã OTP 6 số) để nhận ngay 10 GB miễn phí."
+                "1. Deploy thư mục vault-worker/ hoặc Docker VPS để bật kho video 10 GB Free/Gmail.\n" +
+                "2. Dán URL máy chủ vào ô phía trên rồi bấm Kết nối.\n" +
+                "3. Đăng nhập Gmail để tải video lên, lưu Offline và nghe nền tắt màn hình như Spotify."
             )
             .font(.footnote)
             .foregroundStyle(.secondary)

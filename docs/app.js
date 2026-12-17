@@ -114,7 +114,6 @@
       if (window.localStorage) {
         localStorage.setItem("pineshield_worker_url", origin);
       }
-      // Always link directly to real HTTPS endpoints (never blob: or data: URLs).
       stdLink.href = origin + "/profile/standard.mobileconfig";
       strictLink.href = origin + "/profile/strict.mobileconfig";
       linksBox.classList.remove("hidden");
@@ -243,10 +242,26 @@
     }
   }
 
+  function applyIpaButton(linkEl, labelEl, subEl, asset, signedText, unsignedText, dateStr) {
+    if (!linkEl || !labelEl || !subEl || !asset) return false;
+    const sizeStr = formatMegabytes(asset.size);
+    const isSigned = !asset.name.includes("unsigned");
+    linkEl.href = asset.browser_download_url;
+    linkEl.removeAttribute("target");
+    labelEl.textContent = isSigned ? signedText : unsignedText;
+    subEl.textContent =
+      [sizeStr, dateStr ? "Build " + dateStr : ""].filter(Boolean).join(" · ") ||
+      "File biên dịch tự động từ GitHub Actions";
+    return true;
+  }
+
   async function setupReleaseStorefront() {
     const metaBadge = document.getElementById("ipaMetaBadge");
     const signedBox = document.getElementById("ipaSignedOtaBox");
     const otaLink = document.getElementById("otaInstallLink");
+    const liteLink = document.getElementById("liteDownloadLink");
+    const liteLabel = document.getElementById("liteDownloadLabel");
+    const liteSub = document.getElementById("liteDownloadSub");
     const ipaLink = document.getElementById("ipaDownloadLink");
     const ipaLabel = document.getElementById("ipaDownloadLabel");
     const ipaSub = document.getElementById("ipaDownloadSub");
@@ -271,24 +286,41 @@
       const release = await res.json();
       const assets = Array.isArray(release.assets) ? release.assets : [];
 
+      const signedLite = assets.find((a) => a.name === "PinePlay-Lite.ipa");
+      const unsignedLite = assets.find((a) => a.name === "PinePlay-Lite-unsigned.ipa");
       const signedIpa = assets.find((a) => a.name === "PineShield.ipa");
       const unsignedIpa = assets.find((a) => a.name === "PineShield-unsigned.ipa");
       const releaseManifest = assets.find((a) => a.name === "manifest.plist");
       const dateStr = formatViDate(release.published_at || release.created_at);
 
-      if (signedIpa) {
-        const sizeStr = formatMegabytes(signedIpa.size);
+      const activeLite = signedLite || unsignedLite;
+      const activeFull = signedIpa || unsignedIpa;
+
+      applyIpaButton(
+        liteLink,
+        liteLabel,
+        liteSub,
+        activeLite,
+        "Tải PinePlay-Lite.ipa (Đã ký)",
+        "Tải PinePlay-Lite-unsigned.ipa (Apple ID miễn phí)",
+        dateStr
+      );
+
+      applyIpaButton(
+        ipaLink,
+        ipaLabel,
+        ipaSub,
+        activeFull,
+        "Tải PineShield.ipa (Full + DNS Đã ký)",
+        "Tải PineShield-unsigned.ipa (Full 3 Tab + DNS Extension)",
+        dateStr
+      );
+
+      if (signedIpa || signedLite) {
+        const refSize = formatMegabytes((signedLite || signedIpa).size);
         metaBadge.className = "pill pill-green";
-        metaBadge.textContent = "Đã ký" + (sizeStr ? " · " + sizeStr : "");
-
-        ipaLink.href = signedIpa.browser_download_url;
-        ipaLink.removeAttribute("target");
-        ipaLabel.textContent = "Tải file App PineShield.ipa (Đã ký)";
-        ipaSub.textContent =
-          [sizeStr, dateStr ? "Build " + dateStr : ""].filter(Boolean).join(" · ") ||
-          "Sẵn sàng cài đặt";
-
-        if (signedBox && otaLink && !localManifestUrl && releaseManifest) {
+        metaBadge.textContent = "Đã ký" + (refSize ? " · " + refSize : "");
+        if (signedBox && otaLink && !localManifestUrl && releaseManifest && signedIpa) {
           otaLink.href =
             "itms-services://?action=download-manifest&url=" +
             encodeURIComponent(releaseManifest.browser_download_url);
@@ -297,32 +329,26 @@
         return;
       }
 
-      if (unsignedIpa) {
-        const sizeStr = formatMegabytes(unsignedIpa.size);
+      if (activeLite || activeFull) {
+        const refSize = formatMegabytes((activeLite || activeFull).size);
         metaBadge.className = "pill pill-warn";
-        metaBadge.textContent = "Chưa ký" + (sizeStr ? " · " + sizeStr : "");
-
-        ipaLink.href = unsignedIpa.browser_download_url;
-        ipaLink.removeAttribute("target");
-        ipaLabel.textContent = "Tải App PineShield-unsigned.ipa";
-        ipaSub.textContent =
-          [sizeStr, dateStr ? "Build " + dateStr : ""].filter(Boolean).join(" · ") ||
-          "File biên dịch tự động từ GitHub Actions";
-
+        metaBadge.textContent = "Chưa ký" + (refSize ? " · " + refSize : "");
         if (noticeText) {
           noticeText.innerHTML =
-            "Bản build <code>PineShield-unsigned.ipa</code> đã được đẩy lên GitHub Releases. " +
-            "Do file chưa có chữ ký Apple Developer nên không thể bấm cài trực tiếp trên Safari mà cần ký/sideload thủ công; " +
-            "để cài ngay với <strong>1 chạm</strong> không cần chứng chỉ, hãy dùng <strong>mục 1 ở trên</strong>.";
+            "Cả 2 bản <code>PinePlay-Lite-unsigned.ipa</code> và <code>PineShield-unsigned.ipa</code> đều đã sẵn sàng trên GitHub Releases. " +
+            "Với <strong>Apple ID miễn phí</strong> (AltStore / SideStore / Sideloadly), hãy tải <strong>PinePlay-Lite-unsigned.ipa</strong> để tránh lỗi thiếu quyền NetworkExtension; " +
+            "hoặc cấu hình TestFlight Public Link khi có tài khoản Apple Developer ($99/năm).";
         }
         return;
       }
 
       metaBadge.textContent = "GitHub Releases";
       ipaLink.href = GITHUB_RELEASES_PAGE;
+      if (liteLink) liteLink.href = GITHUB_RELEASES_PAGE;
     } catch {
       metaBadge.textContent = "GitHub Releases";
       ipaLink.href = GITHUB_RELEASES_PAGE;
+      if (liteLink) liteLink.href = GITHUB_RELEASES_PAGE;
     }
   }
 

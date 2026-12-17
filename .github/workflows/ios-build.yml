@@ -26,50 +26,84 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
-      - name: Check signing secrets
+      - name: Check signing and TestFlight secrets
         id: signing
         env:
           P12_B64: ${{ secrets.IOS_P12_BASE64 }}
           P12_PASS: ${{ secrets.IOS_P12_PASSWORD }}
           APP_PROF_B64: ${{ secrets.IOS_APP_PROFILE_BASE64 }}
           EXT_PROF_B64: ${{ secrets.IOS_EXT_PROFILE_BASE64 }}
+          LITE_PROF_B64: ${{ secrets.IOS_LITE_PROFILE_BASE64 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_B64: ${{ secrets.ASC_PRIVATE_KEY_BASE64 }}
         run: |
-          if [ -n "$P12_B64" ] && [ -n "$P12_PASS" ] && [ -n "$APP_PROF_B64" ] && [ -n "$EXT_PROF_B64" ]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "### Unsigned Build Mode" >> "$GITHUB_STEP_SUMMARY"
-            echo 'Signing secrets (`IOS_P12_BASE64`, `IOS_P12_PASSWORD`, `IOS_APP_PROFILE_BASE64`, `IOS_EXT_PROFILE_BASE64`) are not configured. Building `PineShield-unsigned.ipa`.' >> "$GITHUB_STEP_SUMMARY"
+          FULL_SIGNED="false"
+          LITE_SIGNED="false"
+          TESTFLIGHT_ENABLED="false"
+
+          if [ -n "$P12_B64" ] && [ -n "$P12_PASS" ]; then
+            if [ -n "$APP_PROF_B64" ] && [ -n "$EXT_PROF_B64" ]; then
+              FULL_SIGNED="true"
+            fi
+            if [ -n "$LITE_PROF_B64" ]; then
+              LITE_SIGNED="true"
+            fi
           fi
+
+          if { [ "$FULL_SIGNED" = "true" ] || [ "$LITE_SIGNED" = "true" ]; } && \
+             [ -n "$ASC_KEY_ID" ] && [ -n "$ASC_ISSUER_ID" ] && [ -n "$ASC_KEY_B64" ]; then
+            TESTFLIGHT_ENABLED="true"
+          fi
+
+          echo "full_signed=$FULL_SIGNED" >> "$GITHUB_OUTPUT"
+          echo "lite_signed=$LITE_SIGNED" >> "$GITHUB_OUTPUT"
+          echo "testflight_enabled=$TESTFLIGHT_ENABLED" >> "$GITHUB_OUTPUT"
+          echo "FULL_SIGNED=$FULL_SIGNED" >> "$GITHUB_ENV"
+          echo "LITE_SIGNED=$LITE_SIGNED" >> "$GITHUB_ENV"
+          echo "TESTFLIGHT_ENABLED=$TESTFLIGHT_ENABLED" >> "$GITHUB_ENV"
+
+          echo "### iOS Build Configuration" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$FULL_SIGNED" != "true" ]; then
+            echo '- PineShield (Full + DNS Extension): building `PineShield-unsigned.ipa`' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo '- PineShield (Full + DNS Extension): building signed IPA' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "$LITE_SIGNED" != "true" ]; then
+            echo '- PinePlay Lite (Free-Apple-ID Sideload Edition): building `PinePlay-Lite-unsigned.ipa`' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo '- PinePlay Lite: building signed IPA' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "$TESTFLIGHT_ENABLED" = "true" ]; then
+            echo '- TestFlight Upload: enabled via App Store Connect API Key' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Set CI build number
+        run: |
+          export BUILD_NUM="${GITHUB_RUN_NUMBER:-1}"
+          python3 - << 'PY'
+          import os, pathlib
+          yml_path = pathlib.Path("ios/project.yml")
+          text = yml_path.read_text(encoding="utf-8")
+          text = text.replace('CURRENT_PROJECT_VERSION: "1"', f'CURRENT_PROJECT_VERSION: "{os.environ["BUILD_NUM"]}"', 1)
+          yml_path.write_text(text, encoding="utf-8")
+          PY
 
       - name: Prepare signing keychain and profiles
         id: prep_sign
-        if: steps.signing.outputs.enabled == 'true'
+        if: steps.signing.outputs.full_signed == 'true' || steps.signing.outputs.lite_signed == 'true'
         env:
           P12_B64: ${{ secrets.IOS_P12_BASE64 }}
           P12_PASS: ${{ secrets.IOS_P12_PASSWORD }}
           APP_PROF_B64: ${{ secrets.IOS_APP_PROFILE_BASE64 }}
           EXT_PROF_B64: ${{ secrets.IOS_EXT_PROFILE_BASE64 }}
+          LITE_PROF_B64: ${{ secrets.IOS_LITE_PROFILE_BASE64 }}
           KEYCHAIN_PASS: pineshield-temp-keychain
         run: |
           mkdir -p "$RUNNER_TEMP/signing"
           mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
 
           echo "$P12_B64" | base64 --decode > "$RUNNER_TEMP/signing/cert.p12"
-          echo "$APP_PROF_B64" | base64 --decode > "$RUNNER_TEMP/signing/app.mobileprovision"
-          echo "$EXT_PROF_B64" | base64 --decode > "$RUNNER_TEMP/signing/ext.mobileprovision"
-
-          security cms -D -i "$RUNNER_TEMP/signing/app.mobileprovision" > "$RUNNER_TEMP/signing/app.plist"
-          security cms -D -i "$RUNNER_TEMP/signing/ext.mobileprovision" > "$RUNNER_TEMP/signing/ext.plist"
-
-          APP_UUID=$(/usr/libexec/PlistBuddy -c "Print :UUID" "$RUNNER_TEMP/signing/app.plist")
-          APP_NAME=$(/usr/libexec/PlistBuddy -c "Print :Name" "$RUNNER_TEMP/signing/app.plist")
-          TEAM_ID=$(/usr/libexec/PlistBuddy -c "Print :TeamIdentifier:0" "$RUNNER_TEMP/signing/app.plist")
-          EXT_UUID=$(/usr/libexec/PlistBuddy -c "Print :UUID" "$RUNNER_TEMP/signing/ext.plist")
-          EXT_NAME=$(/usr/libexec/PlistBuddy -c "Print :Name" "$RUNNER_TEMP/signing/ext.plist")
-
-          cp "$RUNNER_TEMP/signing/app.mobileprovision" "$HOME/Library/MobileDevice/Provisioning Profiles/${APP_UUID}.mobileprovision"
-          cp "$RUNNER_TEMP/signing/ext.mobileprovision" "$HOME/Library/MobileDevice/Provisioning Profiles/${EXT_UUID}.mobileprovision"
 
           KEYCHAIN_PATH="$RUNNER_TEMP/signing/build.keychain-db"
           security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
@@ -79,31 +113,73 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
 
-          export TEAM_ID
-          export APP_PROFILE_NAME="$APP_NAME"
-          export EXT_PROFILE_NAME="$EXT_NAME"
+          TEAM_ID=""
 
-          {
-            echo "TEAM_ID=$TEAM_ID"
-            echo "APP_PROFILE_NAME=$APP_PROFILE_NAME"
-            echo "EXT_PROFILE_NAME=$EXT_PROFILE_NAME"
-          } >> "$GITHUB_ENV"
+          if [ "$FULL_SIGNED" = "true" ]; then
+            echo "$APP_PROF_B64" | base64 --decode > "$RUNNER_TEMP/signing/app.mobileprovision"
+            echo "$EXT_PROF_B64" | base64 --decode > "$RUNNER_TEMP/signing/ext.mobileprovision"
+            security cms -D -i "$RUNNER_TEMP/signing/app.mobileprovision" > "$RUNNER_TEMP/signing/app.plist"
+            security cms -D -i "$RUNNER_TEMP/signing/ext.mobileprovision" > "$RUNNER_TEMP/signing/ext.plist"
+
+            APP_UUID=$(/usr/libexec/PlistBuddy -c "Print :UUID" "$RUNNER_TEMP/signing/app.plist")
+            APP_NAME=$(/usr/libexec/PlistBuddy -c "Print :Name" "$RUNNER_TEMP/signing/app.plist")
+            TEAM_ID=$(/usr/libexec/PlistBuddy -c "Print :TeamIdentifier:0" "$RUNNER_TEMP/signing/app.plist")
+            EXT_UUID=$(/usr/libexec/PlistBuddy -c "Print :UUID" "$RUNNER_TEMP/signing/ext.plist")
+            EXT_NAME=$(/usr/libexec/PlistBuddy -c "Print :Name" "$RUNNER_TEMP/signing/ext.plist")
+
+            cp "$RUNNER_TEMP/signing/app.mobileprovision" "$HOME/Library/MobileDevice/Provisioning Profiles/${APP_UUID}.mobileprovision"
+            cp "$RUNNER_TEMP/signing/ext.mobileprovision" "$HOME/Library/MobileDevice/Provisioning Profiles/${EXT_UUID}.mobileprovision"
+
+            export APP_PROFILE_NAME="$APP_NAME"
+            export EXT_PROFILE_NAME="$EXT_NAME"
+            echo "APP_PROFILE_NAME=$APP_PROFILE_NAME" >> "$GITHUB_ENV"
+            echo "EXT_PROFILE_NAME=$EXT_PROFILE_NAME" >> "$GITHUB_ENV"
+          fi
+
+          if [ "$LITE_SIGNED" = "true" ]; then
+            echo "$LITE_PROF_B64" | base64 --decode > "$RUNNER_TEMP/signing/lite.mobileprovision"
+            security cms -D -i "$RUNNER_TEMP/signing/lite.mobileprovision" > "$RUNNER_TEMP/signing/lite.plist"
+
+            LITE_UUID=$(/usr/libexec/PlistBuddy -c "Print :UUID" "$RUNNER_TEMP/signing/lite.plist")
+            LITE_NAME=$(/usr/libexec/PlistBuddy -c "Print :Name" "$RUNNER_TEMP/signing/lite.plist")
+            if [ -z "$TEAM_ID" ]; then
+              TEAM_ID=$(/usr/libexec/PlistBuddy -c "Print :TeamIdentifier:0" "$RUNNER_TEMP/signing/lite.plist")
+            fi
+
+            cp "$RUNNER_TEMP/signing/lite.mobileprovision" "$HOME/Library/MobileDevice/Provisioning Profiles/${LITE_UUID}.mobileprovision"
+
+            export LITE_PROFILE_NAME="$LITE_NAME"
+            echo "LITE_PROFILE_NAME=$LITE_PROFILE_NAME" >> "$GITHUB_ENV"
+          fi
+
+          export TEAM_ID
+          echo "TEAM_ID=$TEAM_ID" >> "$GITHUB_ENV"
 
           python3 - << 'PY'
           import pathlib, os
           yml_path = pathlib.Path("ios/project.yml")
           text = yml_path.read_text(encoding="utf-8")
           team = os.environ["TEAM_ID"]
-          app_prof = os.environ["APP_PROFILE_NAME"]
-          ext_prof = os.environ["EXT_PROFILE_NAME"]
-          text = text.replace(
-              "PRODUCT_BUNDLE_IDENTIFIER: com.pineshield.dns\n",
-              f"PRODUCT_BUNDLE_IDENTIFIER: com.pineshield.dns\n        CODE_SIGN_STYLE: Manual\n        DEVELOPMENT_TEAM: {team}\n        PROVISIONING_PROFILE_SPECIFIER: \"{app_prof}\"\n"
-          )
-          text = text.replace(
-              "PRODUCT_BUNDLE_IDENTIFIER: com.pineshield.dns.tunnel\n",
-              f"PRODUCT_BUNDLE_IDENTIFIER: com.pineshield.dns.tunnel\n        CODE_SIGN_STYLE: Manual\n        DEVELOPMENT_TEAM: {team}\n        PROVISIONING_PROFILE_SPECIFIER: \"{ext_prof}\"\n"
-          )
+
+          if os.environ.get("FULL_SIGNED") == "true":
+              app_prof = os.environ["APP_PROFILE_NAME"]
+              ext_prof = os.environ["EXT_PROFILE_NAME"]
+              text = text.replace(
+                  "PRODUCT_BUNDLE_IDENTIFIER: com.pineshield.dns\n",
+                  f"PRODUCT_BUNDLE_IDENTIFIER: com.pineshield.dns\n        CODE_SIGN_STYLE: Manual\n        DEVELOPMENT_TEAM: {team}\n        PROVISIONING_PROFILE_SPECIFIER: \"{app_prof}\"\n"
+              )
+              text = text.replace(
+                  "PRODUCT_BUNDLE_IDENTIFIER: com.pineshield.dns.tunnel\n",
+                  f"PRODUCT_BUNDLE_IDENTIFIER: com.pineshield.dns.tunnel\n        CODE_SIGN_STYLE: Manual\n        DEVELOPMENT_TEAM: {team}\n        PROVISIONING_PROFILE_SPECIFIER: \"{ext_prof}\"\n"
+              )
+
+          if os.environ.get("LITE_SIGNED") == "true":
+              lite_prof = os.environ["LITE_PROFILE_NAME"]
+              text = text.replace(
+                  "PRODUCT_BUNDLE_IDENTIFIER: com.pineshield.lite\n",
+                  f"PRODUCT_BUNDLE_IDENTIFIER: com.pineshield.lite\n        CODE_SIGN_STYLE: Manual\n        DEVELOPMENT_TEAM: {team}\n        PROVISIONING_PROFILE_SPECIFIER: \"{lite_prof}\"\n"
+              )
+
           yml_path.write_text(text, encoding="utf-8")
           PY
 
@@ -111,8 +187,8 @@ jobs:
         working-directory: ios
         run: xcodegen generate
 
-      - name: Build unsigned IPA
-        if: steps.signing.outputs.enabled != 'true'
+      - name: Build unsigned PineShield IPA
+        if: steps.signing.outputs.full_signed != 'true'
         working-directory: ios
         run: |
           xcodebuild \
@@ -126,18 +202,46 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY=""
 
-          mkdir -p "$RUNNER_TEMP/ipa_stage/Payload"
-          cp -R "$RUNNER_TEMP/PineShield.xcarchive/Products/Applications/PineShield.app" "$RUNNER_TEMP/ipa_stage/Payload/"
+          mkdir -p "$RUNNER_TEMP/ipa_stage_full/Payload"
+          cp -R "$RUNNER_TEMP/PineShield.xcarchive/Products/Applications/PineShield.app" "$RUNNER_TEMP/ipa_stage_full/Payload/"
           mkdir -p "$RUNNER_TEMP/output"
-          (cd "$RUNNER_TEMP/ipa_stage" && zip -r -q "$RUNNER_TEMP/output/PineShield-unsigned.ipa" Payload)
+          (cd "$RUNNER_TEMP/ipa_stage_full" && zip -r -q "$RUNNER_TEMP/output/PineShield-unsigned.ipa" Payload)
 
-      - name: Build and export signed IPA
-        if: steps.signing.outputs.enabled == 'true'
+      - name: Build unsigned PinePlay Lite IPA
+        if: steps.signing.outputs.lite_signed != 'true'
+        working-directory: ios
+        run: |
+          xcodebuild \
+            -project PineShield.xcodeproj \
+            -scheme PinePlayLite \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath "$RUNNER_TEMP/PinePlayLite.xcarchive" \
+            archive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+          mkdir -p "$RUNNER_TEMP/ipa_stage_lite/Payload"
+          cp -R "$RUNNER_TEMP/PinePlayLite.xcarchive/Products/Applications/PinePlayLite.app" "$RUNNER_TEMP/ipa_stage_lite/Payload/"
+          mkdir -p "$RUNNER_TEMP/output"
+          (cd "$RUNNER_TEMP/ipa_stage_lite" && zip -r -q "$RUNNER_TEMP/output/PinePlay-Lite-unsigned.ipa" Payload)
+
+      - name: Build and export signed PineShield IPA
+        if: steps.signing.outputs.full_signed == 'true'
         working-directory: ios
         env:
-          EXPORT_METHOD: ${{ secrets.IOS_EXPORT_METHOD || 'enterprise' }}
+          RAW_EXPORT_METHOD: ${{ secrets.IOS_EXPORT_METHOD }}
           OTA_IPA_URL: ${{ secrets.OTA_IPA_URL }}
         run: |
+          if [ -n "$RAW_EXPORT_METHOD" ]; then
+            EXPORT_METHOD="$RAW_EXPORT_METHOD"
+          elif [ "$TESTFLIGHT_ENABLED" = "true" ]; then
+            EXPORT_METHOD="app-store-connect"
+          else
+            EXPORT_METHOD="enterprise"
+          fi
+
           xcodebuild \
             -project PineShield.xcodeproj \
             -scheme PineShield \
@@ -146,13 +250,19 @@ jobs:
             -archivePath "$RUNNER_TEMP/PineShield.xcarchive" \
             archive
 
-          cat > "$RUNNER_TEMP/signing/ExportOptions.plist" << PLIST
+          DEST_ENTRY=""
+          if [ "$EXPORT_METHOD" = "app-store-connect" ] || [ "$EXPORT_METHOD" = "app-store" ]; then
+            DEST_ENTRY="  <key>destination</key><string>export</string>"
+          fi
+
+          cat > "$RUNNER_TEMP/signing/ExportOptionsFull.plist" << PLIST
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
           <dict>
             <key>method</key>
             <string>${EXPORT_METHOD}</string>
+          ${DEST_ENTRY}
             <key>signingStyle</key>
             <string>manual</string>
             <key>teamID</key>
@@ -168,14 +278,17 @@ jobs:
           </plist>
           PLIST
 
-          mkdir -p "$RUNNER_TEMP/output"
+          mkdir -p "$RUNNER_TEMP/export_full" "$RUNNER_TEMP/signed_export" "$RUNNER_TEMP/output"
           xcodebuild \
             -exportArchive \
             -archivePath "$RUNNER_TEMP/PineShield.xcarchive" \
-            -exportPath "$RUNNER_TEMP/output" \
-            -exportOptionsPlist "$RUNNER_TEMP/signing/ExportOptions.plist"
+            -exportPath "$RUNNER_TEMP/export_full" \
+            -exportOptionsPlist "$RUNNER_TEMP/signing/ExportOptionsFull.plist"
 
-          if [ -n "$OTA_IPA_URL" ]; then
+          cp "$RUNNER_TEMP/export_full/"*.ipa "$RUNNER_TEMP/signed_export/"
+          cp "$RUNNER_TEMP/export_full/"*.ipa "$RUNNER_TEMP/output/"
+
+          if [ -n "$OTA_IPA_URL" ] && [ "$EXPORT_METHOD" != "app-store-connect" ] && [ "$EXPORT_METHOD" != "app-store" ]; then
             python3 - << 'PY'
           import os, pathlib
           from xml.sax.saxutils import escape
@@ -192,10 +305,92 @@ jobs:
             plutil -lint "$RUNNER_TEMP/output/manifest.plist"
           fi
 
-      - name: Cleanup temporary keychain
-        if: always() && steps.signing.outputs.enabled == 'true'
+      - name: Build and export signed PinePlay Lite IPA
+        if: steps.signing.outputs.lite_signed == 'true'
+        working-directory: ios
+        env:
+          RAW_EXPORT_METHOD: ${{ secrets.IOS_EXPORT_METHOD }}
         run: |
-          security delete-keychain "$RUNNER_TEMP/signing/build.keychain-db" || true
+          if [ -n "$RAW_EXPORT_METHOD" ]; then
+            EXPORT_METHOD="$RAW_EXPORT_METHOD"
+          elif [ "$TESTFLIGHT_ENABLED" = "true" ]; then
+            EXPORT_METHOD="app-store-connect"
+          else
+            EXPORT_METHOD="enterprise"
+          fi
+
+          xcodebuild \
+            -project PineShield.xcodeproj \
+            -scheme PinePlayLite \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath "$RUNNER_TEMP/PinePlayLite.xcarchive" \
+            archive
+
+          DEST_ENTRY=""
+          if [ "$EXPORT_METHOD" = "app-store-connect" ] || [ "$EXPORT_METHOD" = "app-store" ]; then
+            DEST_ENTRY="  <key>destination</key><string>export</string>"
+          fi
+
+          cat > "$RUNNER_TEMP/signing/ExportOptionsLite.plist" << PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>${EXPORT_METHOD}</string>
+          ${DEST_ENTRY}
+            <key>signingStyle</key>
+            <string>manual</string>
+            <key>teamID</key>
+            <string>${TEAM_ID}</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>com.pineshield.lite</key>
+              <string>${LITE_PROFILE_NAME}</string>
+            </dict>
+          </dict>
+          </plist>
+          PLIST
+
+          mkdir -p "$RUNNER_TEMP/export_lite" "$RUNNER_TEMP/signed_export" "$RUNNER_TEMP/output"
+          xcodebuild \
+            -exportArchive \
+            -archivePath "$RUNNER_TEMP/PinePlayLite.xcarchive" \
+            -exportPath "$RUNNER_TEMP/export_lite" \
+            -exportOptionsPlist "$RUNNER_TEMP/signing/ExportOptionsLite.plist"
+
+          for ipa in "$RUNNER_TEMP/export_lite/"*.ipa; do
+            cp "$ipa" "$RUNNER_TEMP/signed_export/PinePlay-Lite.ipa"
+            cp "$ipa" "$RUNNER_TEMP/output/PinePlay-Lite.ipa"
+          done
+
+      - name: Upload signed IPAs to TestFlight
+        if: steps.signing.outputs.testflight_enabled == 'true'
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_B64: ${{ secrets.ASC_PRIVATE_KEY_BASE64 }}
+        run: |
+          mkdir -p "$HOME/.appstoreconnect/private_keys"
+          KEY_FILE="$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
+          echo "$ASC_KEY_B64" | base64 --decode > "$KEY_FILE"
+          chmod 600 "$KEY_FILE"
+          for ipa in "$RUNNER_TEMP/signed_export/"*.ipa; do
+            [ -f "$ipa" ] || continue
+            echo "Uploading $ipa to App Store Connect / TestFlight..."
+            xcrun altool --upload-app -f "$ipa" -t ios --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
+          done
+
+      - name: Cleanup temporary signing secrets
+        if: always()
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing/build.keychain-db" >/dev/null 2>&1 || true
+          if [ -n "$ASC_KEY_ID" ]; then
+            rm -f "$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
+          fi
 
       - name: Upload IPA build artifact
         uses: actions/upload-artifact@v4
@@ -210,7 +405,7 @@ jobs:
         run: |
           cp docs/profiles/pineshield-adguard.mobileconfig "$RUNNER_TEMP/output/"
           cp docs/profiles/pineshield-mullvad.mobileconfig "$RUNNER_TEMP/output/"
-          RELEASE_NOTES="Auto-built from commit ${GITHUB_SHA} on macOS runner (PineShield DNS iOS 18-27)."
+          RELEASE_NOTES="Auto-built from commit ${GITHUB_SHA} on macOS runner (PinePlay Lite + PineShield DNS iOS 18-27)."
           if gh release view latest >/dev/null 2>&1; then
             gh release upload latest "$RUNNER_TEMP"/output/* --clobber
             gh release edit latest --latest --notes "$RELEASE_NOTES"
@@ -218,6 +413,6 @@ jobs:
             gh release create latest "$RUNNER_TEMP"/output/* \
               --latest \
               --target "$GITHUB_SHA" \
-              --title "PineShield DNS (Latest)" \
+              --title "PineShield & PinePlay Lite (Latest)" \
               --notes "$RELEASE_NOTES"
           fi
