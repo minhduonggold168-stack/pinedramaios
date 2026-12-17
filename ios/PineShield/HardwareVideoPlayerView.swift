@@ -183,6 +183,7 @@ struct VaultPlayerSheet: View {
                 }
             }
         }
+        .preferredColorScheme(.dark)
     }
 
     @ViewBuilder
@@ -602,7 +603,7 @@ struct VaultMiniPlayerBar: View {
                 } label: {
                     Image(systemName: "xmark")
                         .font(.caption.bold())
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.white.opacity(0.7))
                         .frame(width: 28, height: 34)
                 }
                 .buttonStyle(.plain)
@@ -610,13 +611,13 @@ struct VaultMiniPlayerBar: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+            .background(Color(red: 0.13, green: 0.13, blue: 0.16).opacity(0.95), in: RoundedRectangle(cornerRadius: 16))
             .overlay(
-                RoundedRectangle(cornerRadius: 14)
-                    .stroke(Color.primary.opacity(0.1), lineWidth: 1)
+                RoundedRectangle(cornerRadius: 16)
+                    .stroke(Color.white.opacity(0.14), lineWidth: 1)
             )
-            .padding(.horizontal, 12)
-            .padding(.bottom, 6)
+            .shadow(color: Color.black.opacity(0.45), radius: 10, y: 4)
+            .padding(.horizontal, 14)
         }
     }
 }
@@ -625,6 +626,7 @@ extension View {
     func vaultMiniPlayerInset() -> some View {
         safeAreaInset(edge: .bottom, spacing: 0) {
             VaultMiniPlayerBar()
+                .padding(.bottom, 6)
         }
     }
 }

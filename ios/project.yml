@@ -17,14 +17,16 @@ targets:
     platform: iOS
     sources:
       - path: PineShield
+        excludes:
+          - Info.plist
+          - PineShield.entitlements
       - path: Shared
-    info:
-      path: PineShield/Info.plist
     entitlements:
       path: PineShield/PineShield.entitlements
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.pineshield.dns
+        INFOPLIST_FILE: PineShield/Info.plist
         GENERATE_INFOPLIST_FILE: NO
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) PINESHIELD_TUNNEL"
     dependencies:
@@ -36,14 +38,16 @@ targets:
     platform: iOS
     sources:
       - path: PineShieldTunnel
+        excludes:
+          - Info.plist
+          - PineShieldTunnel.entitlements
       - path: Shared
-    info:
-      path: PineShieldTunnel/Info.plist
     entitlements:
       path: PineShieldTunnel/PineShieldTunnel.entitlements
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.pineshield.dns.tunnel
+        INFOPLIST_FILE: PineShieldTunnel/Info.plist
         GENERATE_INFOPLIST_FILE: NO
         SKIP_INSTALL: YES
         APPLICATION_EXTENSION_API_ONLY: YES
@@ -53,6 +57,8 @@ targets:
     platform: iOS
     sources:
       - path: PinePlayLite
+        excludes:
+          - Info.plist
       - path: PineShield
         excludes:
           - PineShieldApp.swift
@@ -61,9 +67,8 @@ targets:
           - TunnelController.swift
           - Info.plist
           - PineShield.entitlements
-    info:
-      path: PinePlayLite/Info.plist
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.pineshield.lite
+        INFOPLIST_FILE: PinePlayLite/Info.plist
         GENERATE_INFOPLIST_FILE: NO

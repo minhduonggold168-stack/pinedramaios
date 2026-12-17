@@ -687,8 +687,8 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
         self.assertIn("SHA256", offline_store)
 
         yt_svc = (REPO_ROOT / "ios" / "PineShield" / "YouTubeService.swift").read_text(encoding="utf-8")
-        self.assertIn("YouTubePlaylist", yt_svc)
-        self.assertIn("watchQueue", yt_svc)
+        for sym in ("YouTubePlaylist", "watchQueue", "YouTubeAtomFeedParser", "feeds/videos.xml", "YouTubeFeedCategory", "loadHomeFeed", "mostPopular", "subscribedChannels"):
+            self.assertIn(sym, yt_svc)
 
         yt_embed = (REPO_ROOT / "ios" / "PineShield" / "YouTubeEmbedPlayerView.swift").read_text(encoding="utf-8")
         self.assertIn("iframe_api", yt_embed)
@@ -702,11 +702,14 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
             "UnifiedSettingsView",
             "PINESHIELD_TUNNEL",
             "pineshield-adguard.mobileconfig",
+            "preferredColorScheme(.dark)",
+            "FloatingGlassDock",
         ):
             self.assertIn(sym, unified_view)
 
         for plist_rel in ("ios/PineShield/Info.plist", "ios/PinePlayLite/Info.plist"):
             info_plist = plistlib.loads((REPO_ROOT / plist_rel).read_bytes())
+            self.assertIn("UILaunchScreen", info_plist, msg=f"Missing UILaunchScreen in {plist_rel}")
             self.assertIn("audio", info_plist.get("UIBackgroundModes", []))
             url_schemes = [
                 scheme
@@ -719,12 +722,15 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
         self.assertIn("PinePlayLite:", project_yml)
         self.assertIn("com.pineshield.lite", project_yml)
         self.assertIn("PINESHIELD_TUNNEL", project_yml)
+        self.assertIn("INFOPLIST_FILE:", project_yml)
+        self.assertNotIn("\n    info:\n", project_yml)
         self.assertIn("excludes:", project_yml)
 
         ios_workflow = (REPO_ROOT / ".github" / "workflows" / "ios-build.yml").read_text(encoding="utf-8")
         self.assertIn("PinePlay-Lite-unsigned.ipa", ios_workflow)
         self.assertIn("ASC_KEY_ID", ios_workflow)
         self.assertIn("xcrun altool", ios_workflow)
+        self.assertIn("Verify built IPA Info.plist payloads", ios_workflow)
 
         scan_js_delimiters(REPO_ROOT / "docs" / "app.js")
 

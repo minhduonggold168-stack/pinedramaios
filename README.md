@@ -38,13 +38,14 @@
 
 ---
 
-## Phần 4: Trải nghiệm App iOS hợp nhất (All-in-One 3 Tab gọn nhẹ) & Chữ ký số
+## Phần 4: Giao diện chuẩn YouTube OLED Dark + Apple Glass & Chữ ký số
 
-Thư mục [`ios/`](ios/) sử dụng **một giao diện hợp nhất duy nhất** ([`UnifiedAppView.swift`](ios/PineShield/UnifiedAppView.swift)) cho cả 2 bản build (target `iOS 18.0+`, hỗ trợ trọn iOS 18, 26, 27) gồm 3 Tab tối giản:
+Thư mục [`ios/`](ios/) sử dụng **một giao diện tối giản sang trọng chuẩn Apple/YouTube** ([`UnifiedAppView.swift`](ios/PineShield/UnifiedAppView.swift)) cho cả 2 bản build (target `iOS 18.0+`, tràn viền full-screen iPhone nhờ cấu hình `UILaunchScreen` chính xác):
 
-1. **Trang chủ (`PinePlay`):** 1 thanh tìm kiếm/mở link YouTube chung, nút tải video lên nhanh, chế độ lướt dọc 0% quảng cáo, danh sách video Offline/Kho của bạn và video YouTube vừa xem.
-2. **Thư viện:** 1 nơi duy nhất với bộ lọc chip ngang (*Kho 10GB · Offline · Playlist · Hàng đợi · Yêu thích · Lịch sử*), phát nền khi tắt màn hình như Spotify (`AVAudioSession` + `MPNowPlayingInfoCenter` + Mini-Player nổi + hẹn giờ ngủ + 0.5x–2.0x) và chuyển bài YouTube Lite từ Hàng đợi/Playlist.
-3. **Cài đặt:** cấu hình 1 lần tài khoản Gmail 10 GB, bộ nhớ Offline, API Key YouTube (tùy chọn), và nút **cài hồ sơ lọc DNS 1 chạm qua Safari** (cộng thêm công tắc `NEPacketTunnelProvider` tích hợp khi bật `PINESHIELD_TUNNEL`).
+1. **Trang chủ (`PinePlay`):** Bảng tin 16:9 tràn viền tự động đề xuất video mới từ nguồn Atom RSS chính thức của YouTube (không cần API Key; tự nâng cấp lên Trending Việt Nam khi thêm API Key), chip danh mục (*Tất cả · Kênh đăng ký · Âm nhạc · Trò chơi · Giải trí · Công nghệ · Tin tức · Kiến thức · Kho của tôi*), kéo để làm mới và tìm kiếm toàn màn hình.
+2. **Xem video chuẩn YouTube (`YouTubePlayerSheet`):** Khung phát `youtube-nocookie.com`, nút **Đăng ký kênh**, lưu **Playlist**, **Xem sau**, tốc độ `0.5x–2.0x`, hẹn giờ ngủ và danh sách **Đề xuất tiếp theo** ngay bên dưới.
+3. **Bạn (`UnifiedLibraryView`):** Hồ sơ người dùng, băng chuyền *Video đã xem*, và hàng thẻ xếp lớp chuẩn YouTube (*Video đã thích · Xem sau & Hàng đợi · Video của bạn 10 GB · Video đã tải Offline · Playlist*). Video Kho 10 GB phát nền khi khóa màn hình như Spotify và điều khiển trên Màn hình khóa/AirPods.
+4. **Lá chắn DNS & Cài đặt nhanh:** Nút khiên/bánh răng mở trang cài đặt tài khoản Gmail 10 GB, API Key và **cài hồ sơ DNS 1 chạm qua Safari** (cộng thêm `NEPacketTunnelProvider` tích hợp khi bật `PINESHIELD_TUNNEL`).
 
 Hai file `.ipa` xuất ra từ [`ios-build.yml`](.github/workflows/ios-build.yml):
 - **`PinePlay-Lite-unsigned.ipa` (Khuyên dùng cho sideload miễn phí & TestFlight):** Gồm đầy đủ giao diện hợp nhất 3 Tab ở trên (kể cả cài DNS 1 chạm qua Safari), bỏ quyền `NetworkExtension` trả phí để cài được ngay bằng **Apple ID miễn phí** (AltStore / SideStore / Sideloadly).

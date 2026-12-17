@@ -392,6 +392,39 @@ jobs:
             rm -f "$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
           fi
 
+      - name: Verify built IPA Info.plist payloads
+        run: |
+          python3 - << 'PY'
+          import os, pathlib, plistlib, zipfile
+
+          out_dir = pathlib.Path(os.environ["RUNNER_TEMP"]) / "output"
+          ipas = sorted(out_dir.glob("*.ipa"))
+          assert ipas, f"No IPA files found in {out_dir}"
+
+          for ipa in ipas:
+              print(f"Checking {ipa.name} ({ipa.stat().st_size} bytes)...")
+              with zipfile.ZipFile(ipa) as zf:
+                  names = zf.namelist()
+                  app_plists = [
+                      n for n in names
+                      if n.startswith("Payload/") and n.count("/") == 2 and n.endswith("/Info.plist")
+                  ]
+                  assert len(app_plists) == 1, f"Expected 1 app Info.plist in {ipa.name}, found {app_plists}"
+                  pl = plistlib.loads(zf.read(app_plists[0]))
+                  assert "UILaunchScreen" in pl, f"{ipa.name} missing UILaunchScreen"
+                  assert "audio" in pl.get("UIBackgroundModes", []), f"{ipa.name} missing audio background mode"
+                  schemes = [s for entry in pl.get("CFBundleURLTypes", []) for s in entry.get("CFBundleURLSchemes", [])]
+                  assert "pineshield" in schemes, f"{ipa.name} missing pineshield URL scheme"
+                  assert pl.get("CFBundleDisplayName"), f"{ipa.name} missing CFBundleDisplayName"
+                  if "PineShield" in ipa.name:
+                      ext_plists = [n for n in names if n.endswith(".appex/Info.plist")]
+                      assert len(ext_plists) == 1, f"Expected tunnel appex Info.plist in {ipa.name}, found {ext_plists}"
+                      ext_pl = plistlib.loads(zf.read(ext_plists[0]))
+                      ext_id = ext_pl.get("NSExtension", {}).get("NSExtensionPointIdentifier")
+                      assert ext_id == "com.apple.networkextension.packet-tunnel", f"Bad NSExtensionPointIdentifier: {ext_id}"
+              print(f"  OK: {ipa.name}")
+          PY
+
       - name: Upload IPA build artifact
         uses: actions/upload-artifact@v4
         with:

@@ -1,5 +1,184 @@
 import SwiftUI
 
+enum PineTheme {
+    static let bg = Color(red: 0.04, green: 0.04, blue: 0.05)
+    static let surface = Color(red: 0.11, green: 0.11, blue: 0.13)
+    static let pill = Color(red: 0.16, green: 0.16, blue: 0.18)
+    static let crimson = Color(red: 1.0, green: 0.08, blue: 0.24)
+    static let lavenderButton = Color(red: 0.78, green: 0.85, blue: 1.0)
+    static let emerald = Color(red: 0.18, green: 0.84, blue: 0.45)
+    static let subtleText = Color(white: 0.65)
+    static let divider = Color.white.opacity(0.08)
+}
+
+struct ChannelAvatarView: View {
+    let name: String
+    var size: CGFloat = 38
+
+    private static let palette: [(Color, Color)] = [
+        (Color(red: 0.92, green: 0.25, blue: 0.35), Color(red: 0.65, green: 0.10, blue: 0.28)),
+        (Color(red: 0.18, green: 0.52, blue: 0.96), Color(red: 0.10, green: 0.30, blue: 0.74)),
+        (Color(red: 0.14, green: 0.74, blue: 0.52), Color(red: 0.05, green: 0.48, blue: 0.36)),
+        (Color(red: 0.64, green: 0.34, blue: 0.95), Color(red: 0.42, green: 0.16, blue: 0.72)),
+        (Color(red: 0.95, green: 0.52, blue: 0.16), Color(red: 0.74, green: 0.28, blue: 0.08)),
+    ]
+
+    private var colors: (Color, Color) {
+        let sum = name.unicodeScalars.reduce(0) { $0 + Int($1.value) }
+        return Self.palette[sum % Self.palette.count]
+    }
+
+    private var initial: String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let first = trimmed.first else { return "P" }
+        return String(first).uppercased()
+    }
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(
+                    LinearGradient(
+                        colors: [colors.0, colors.1],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+            Text(initial)
+                .font(.system(size: size * 0.44, weight: .bold, design: .rounded))
+                .foregroundStyle(.white)
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+struct YouTubeFeedCard: View {
+    let item: YouTubeVideoItem
+    @ObservedObject var service: YouTubeService
+    let onTap: () -> Void
+    let onSaveToPlaylist: (YouTubeVideoItem) -> Void
+
+    private var subtitleLine: String {
+        var parts: [String] = [item.channelTitle]
+        if let views = item.viewCountText, !views.isEmpty {
+            parts.append(views)
+        }
+        let rel = YouTubeService.formatRelativeTime(item.publishedAt)
+        if !rel.isEmpty {
+            parts.append(rel)
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ZStack(alignment: .bottomTrailing) {
+                Rectangle()
+                    .fill(PineTheme.surface)
+                    .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                    .overlay {
+                        AsyncImage(url: URL(string: item.thumbnailURL)) { phase in
+                            switch phase {
+                            case .success(let image):
+                                image
+                                    .resizable()
+                                    .scaledToFill()
+                            default:
+                                PineTheme.surface
+                            }
+                        }
+                    }
+                    .clipped()
+
+                if let dur = item.durationText, !dur.isEmpty {
+                    Text(dur)
+                        .font(.system(size: 11, weight: .bold, design: .rounded).monospacedDigit())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(Color.black.opacity(0.82))
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                        .padding(8)
+                }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture(perform: onTap)
+
+            HStack(alignment: .top, spacing: 12) {
+                ChannelAvatarView(name: item.channelTitle, size: 38)
+                    .onTapGesture(perform: onTap)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(item.title)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+
+                    Text(subtitleLine)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(PineTheme.subtleText)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture(perform: onTap)
+
+                Menu {
+                    Button {
+                        service.playNextInQueue(item)
+                    } label: {
+                        Label("Phát tiếp theo", systemImage: "text.insert")
+                    }
+
+                    Button {
+                        service.enqueue(item)
+                    } label: {
+                        Label("Thêm vào Xem sau", systemImage: "clock")
+                    }
+
+                    Button {
+                        onSaveToPlaylist(item)
+                    } label: {
+                        Label("Lưu vào Playlist", systemImage: "folder.badge.plus")
+                    }
+
+                    Button {
+                        service.toggleFavorite(item)
+                    } label: {
+                        Label(
+                            service.isFavorite(item) ? "Bỏ video đã thích" : "Thích video",
+                            systemImage: service.isFavorite(item) ? "heart.slash" : "heart"
+                        )
+                    }
+
+                    if let cid = item.channelId, !cid.isEmpty {
+                        Button {
+                            service.toggleSubscription(channelId: cid, name: item.channelTitle)
+                        } label: {
+                            Label(
+                                service.isSubscribed(channelId: cid) ? "Hủy đăng ký kênh" : "Đăng ký kênh",
+                                systemImage: service.isSubscribed(channelId: cid) ? "bell.slash" : "bell"
+                            )
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(PineTheme.subtleText)
+                        .rotationEffect(.degrees(90))
+                        .frame(width: 30, height: 32)
+                        .contentShape(Rectangle())
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+            .padding(.bottom, 6)
+        }
+        .background(PineTheme.bg)
+    }
+}
+
 struct YouTubePlayerSheet: View {
     @Binding var activeVideo: YouTubeVideoItem?
     @ObservedObject var service: YouTubeService
@@ -11,135 +190,222 @@ struct YouTubePlayerSheet: View {
     @State private var videoToAddToPlaylist: YouTubeVideoItem?
 
     var body: some View {
-        NavigationStack {
-            Group {
-                if let item = activeVideo {
-                    VStack(spacing: 0) {
-                        YouTubeEmbedWebView(videoID: item.id, controller: playerController)
-                            .aspectRatio(16.0 / 9.0, contentMode: .fit)
-                            .background(Color.black)
+        VStack(spacing: 0) {
+            if let item = activeVideo {
+                topWatchBar
+                YouTubeEmbedWebView(videoID: item.id, controller: playerController)
+                    .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                    .background(Color.black)
 
-                        ScrollView {
-                            VStack(alignment: .leading, spacing: 14) {
-                                headerInfo(for: item)
-                                controlsStrip
-                                policyNote
-                                queueSection
-                            }
-                            .padding(.vertical, 12)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        videoHeader(for: item)
+                        channelRow(for: item)
+                        actionPillsRow(for: item)
+                        if !service.watchQueue.isEmpty {
+                            queueCard
                         }
+                        policyFootnote
+                        recommendedSection(for: item)
                     }
-                } else {
-                    ContentUnavailableView(
-                        "Chưa chọn video",
-                        systemImage: "play.rectangle",
-                        description: Text("Chọn video hoặc dán link YouTube để bắt đầu phát.")
-                    )
+                    .padding(.vertical, 12)
                 }
+                .background(PineTheme.bg)
+            } else {
+                ContentUnavailableView(
+                    "Chưa chọn video",
+                    systemImage: "play.rectangle",
+                    description: Text("Chọn video trên Trang chủ để bắt đầu xem.")
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(PineTheme.bg)
             }
-            .navigationTitle("Trình phát YouTube Lite")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Đóng") {
-                        setSleepTimer(minutes: 0)
-                        activeVideo = nil
-                        dismiss()
-                    }
-                }
+        }
+        .background(PineTheme.bg.ignoresSafeArea())
+        .preferredColorScheme(.dark)
+        .sheet(item: $videoToAddToPlaylist) { video in
+            AddToPlaylistSheet(video: video, service: service)
+        }
+        .onAppear {
+            playerController.onVideoEnded = {
+                guard let nextItem = service.popNextFromQueue() else { return }
+                playInsideWatchScreen(nextItem)
             }
-            .sheet(item: $videoToAddToPlaylist) { video in
-                AddToPlaylistSheet(video: video, service: service)
-            }
-            .onAppear {
-                playerController.onVideoEnded = {
-                    guard let nextItem = service.popNextFromQueue() else { return }
-                    VaultPlaybackManager.shared.pause()
-                    service.recordPlay(nextItem)
-                    activeVideo = nextItem
-                }
-            }
-            .onDisappear {
-                setSleepTimer(minutes: 0)
-            }
+        }
+        .onDisappear {
+            setSleepTimer(minutes: 0)
         }
     }
 
-    private func headerInfo(for item: YouTubeVideoItem) -> some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(item.title)
-                    .font(.headline)
-                    .lineLimit(2)
-                Text(item.channelTitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+    private var topWatchBar: some View {
+        HStack {
+            Button {
+                setSleepTimer(minutes: 0)
+                activeVideo = nil
+                dismiss()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 16, weight: .bold))
+                    Text("Thu gọn")
+                        .font(.system(size: 14, weight: .semibold))
+                }
+                .foregroundStyle(.white)
+                .padding(.vertical, 6)
             }
+
             Spacer()
 
-            Button {
-                videoToAddToPlaylist = item
-            } label: {
-                Image(systemName: "text.badge.plus")
+            if sleepRemainingSeconds > 0 {
+                Label(
+                    VaultPlaybackManager.formatTime(Double(sleepRemainingSeconds)),
+                    systemImage: "timer"
+                )
+                .font(.caption.bold().monospacedDigit())
+                .foregroundStyle(.orange)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(PineTheme.pill)
+                .clipShape(Capsule())
             }
-            .buttonStyle(.bordered)
-            .accessibilityLabel("Lưu vào Playlist")
-
-            Button {
-                service.toggleFavorite(item)
-            } label: {
-                Image(systemName: service.isFavorite(item) ? "heart.fill" : "heart")
-                    .foregroundStyle(service.isFavorite(item) ? .red : .secondary)
-            }
-            .buttonStyle(.bordered)
-            .accessibilityLabel("Yêu thích")
         }
-        .padding(.horizontal)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+        .background(Color.black)
     }
 
-    private var controlsStrip: some View {
+    private func videoHeader(for item: YouTubeVideoItem) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(item.title)
+                .font(.system(size: 18, weight: .bold))
+                .foregroundStyle(.white)
+                .lineLimit(3)
+
+            let metaParts = [
+                item.viewCountText,
+                YouTubeService.formatRelativeTime(item.publishedAt),
+                item.category,
+            ].compactMap { $0 }.filter { !$0.isEmpty }
+
+            if !metaParts.isEmpty {
+                Text(metaParts.joined(separator: " · "))
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(PineTheme.subtleText)
+            }
+        }
+        .padding(.horizontal, 14)
+    }
+
+    private func channelRow(for item: YouTubeVideoItem) -> some View {
+        HStack(spacing: 10) {
+            ChannelAvatarView(name: item.channelTitle, size: 36)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(item.channelTitle)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                Text("youtube-nocookie.com")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(PineTheme.subtleText)
+            }
+
+            Spacer()
+
+            if let cid = item.channelId, !cid.isEmpty {
+                let subscribed = service.isSubscribed(channelId: cid)
+                Button {
+                    service.toggleSubscription(channelId: cid, name: item.channelTitle)
+                } label: {
+                    Text(subscribed ? "Đã đăng ký" : "Đăng ký")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(subscribed ? .white : .black)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(subscribed ? PineTheme.pill : Color.white)
+                        .clipShape(Capsule())
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+    }
+
+    private func actionPillsRow(for item: YouTubeVideoItem) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Button {
+                    service.toggleFavorite(item)
+                } label: {
+                    Label(
+                        service.isFavorite(item) ? "Đã thích" : "Thích",
+                        systemImage: service.isFavorite(item) ? "hand.thumbsup.fill" : "hand.thumbsup"
+                    )
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(service.isFavorite(item) ? PineTheme.lavenderButton : .white)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 8)
+                    .background(PineTheme.pill)
+                    .clipShape(Capsule())
+                }
+
+                Button {
+                    videoToAddToPlaylist = item
+                } label: {
+                    Label("Lưu Playlist", systemImage: "bookmark")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 8)
+                        .background(PineTheme.pill)
+                        .clipShape(Capsule())
+                }
+
+                Button {
+                    service.enqueue(item)
+                } label: {
+                    Label("Xem sau", systemImage: "clock")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 8)
+                        .background(PineTheme.pill)
+                        .clipShape(Capsule())
+                }
+
                 Button {
                     playerController.seekBy(-10)
                 } label: {
                     Label("-10s", systemImage: "gobackward.10")
-                        .font(.caption.weight(.semibold))
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(PineTheme.pill)
+                        .clipShape(Capsule())
                 }
-                .buttonStyle(.bordered)
 
                 Button {
                     playerController.togglePlayPause()
                 } label: {
-                    Label(
-                        playerController.isPlaying ? "Tạm dừng" : "Phát",
-                        systemImage: playerController.isPlaying ? "pause.fill" : "play.fill"
-                    )
-                    .font(.caption.weight(.bold))
+                    Image(systemName: playerController.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Color.white)
+                        .clipShape(Capsule())
                 }
-                .buttonStyle(.borderedProminent)
 
                 Button {
                     playerController.seekBy(10)
                 } label: {
                     Label("+10s", systemImage: "goforward.10")
-                        .font(.caption.weight(.semibold))
-                }
-                .buttonStyle(.bordered)
-
-                if !service.watchQueue.isEmpty {
-                    Button {
-                        if let next = service.popNextFromQueue() {
-                            VaultPlaybackManager.shared.pause()
-                            service.recordPlay(next)
-                            activeVideo = next
-                        }
-                    } label: {
-                        Label("Tiếp (\(service.watchQueue.count))", systemImage: "forward.end.fill")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.bordered)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(PineTheme.pill)
+                        .clipShape(Capsule())
                 }
 
                 Menu {
@@ -157,9 +423,13 @@ struct YouTubePlayerSheet: View {
                     }
                 } label: {
                     Label(formatRate(playerController.playbackRate), systemImage: "speedometer")
-                        .font(.caption.weight(.semibold))
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 8)
+                        .background(PineTheme.pill)
+                        .clipShape(Capsule())
                 }
-                .buttonStyle(.bordered)
 
                 Menu {
                     Button("Tắt hẹn giờ") {
@@ -177,84 +447,110 @@ struct YouTubePlayerSheet: View {
                             : "Hẹn tắt",
                         systemImage: sleepRemainingSeconds > 0 ? "timer" : "moon"
                     )
-                    .font(.caption.weight(.semibold))
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(sleepRemainingSeconds > 0 ? .orange : .white)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 8)
+                    .background(PineTheme.pill)
+                    .clipShape(Capsule())
                 }
-                .buttonStyle(.bordered)
-                .tint(sleepRemainingSeconds > 0 ? .orange : .secondary)
             }
-            .padding(.horizontal)
+            .padding(.horizontal, 14)
         }
     }
 
-    private var policyNote: some View {
-        Text("Nhúng youtube-nocookie.com · Tắt màn hình YouTube tự dừng (muốn nghe nền như Spotify hãy phát video trong Kho 10 GB).")
-            .font(.caption2)
-            .foregroundStyle(.secondary)
-            .padding(.horizontal)
-    }
-
-    private var queueSection: some View {
+    private var queueCard: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("Hàng đợi xem tiếp (\(service.watchQueue.count))")
+                Text("Hàng đợi Xem sau (\(service.watchQueue.count))")
                     .font(.subheadline.bold())
+                    .foregroundStyle(.white)
                 Spacer()
-                if !service.watchQueue.isEmpty {
-                    Button("Xóa tất cả", role: .destructive) {
-                        service.clearQueue()
-                    }
-                    .font(.caption)
+                Button("Xóa") {
+                    service.clearQueue()
                 }
+                .font(.caption.bold())
+                .foregroundStyle(PineTheme.lavenderButton)
             }
-            .padding(.horizontal)
 
-            if service.watchQueue.isEmpty {
-                Text("Chưa có video nào trong Hàng đợi.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal)
-            } else {
-                ForEach(Array(service.watchQueue.enumerated()), id: \.element.id) { index, queued in
-                    HStack(spacing: 10) {
-                        Button {
-                            if service.watchQueue.indices.contains(index) {
-                                service.removeFromQueue(at: IndexSet(integer: index))
-                            }
-                            VaultPlaybackManager.shared.pause()
-                            service.recordPlay(queued)
-                            activeVideo = queued
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: "play.circle")
-                                    .foregroundStyle(.blue)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(queued.title)
-                                        .font(.subheadline)
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                    Text(queued.channelTitle)
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-                                Spacer()
-                            }
-                        }
-                        .buttonStyle(.plain)
-
-                        Button {
+            ForEach(Array(service.watchQueue.prefix(5).enumerated()), id: \.element.id) { index, queued in
+                HStack(spacing: 10) {
+                    Button {
+                        if service.watchQueue.indices.contains(index) {
                             service.removeFromQueue(at: IndexSet(integer: index))
-                        } label: {
-                            Image(systemName: "minus.circle")
-                                .foregroundStyle(.secondary)
                         }
-                        .buttonStyle(.borderless)
+                        playInsideWatchScreen(queued)
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "play.fill")
+                                .font(.caption)
+                                .foregroundStyle(.white)
+                            Text(queued.title)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                            Spacer()
+                        }
                     }
-                    .padding(.horizontal)
-                    .padding(.vertical, 4)
+                    Button {
+                        service.removeFromQueue(at: IndexSet(integer: index))
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2)
+                            .foregroundStyle(PineTheme.subtleText)
+                    }
                 }
             }
         }
+        .padding(12)
+        .background(PineTheme.surface)
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .padding(.horizontal, 14)
+    }
+
+    private var policyFootnote: some View {
+        Text("Tắt màn hình YouTube sẽ tự tạm dừng theo chính sách YouTube · Để nghe nền tắt màn hình như Spotify, hãy phát video cá nhân trong Kho 10 GB.")
+            .font(.caption2)
+            .foregroundStyle(PineTheme.subtleText)
+            .padding(.horizontal, 14)
+    }
+
+    @ViewBuilder
+    private func recommendedSection(for item: YouTubeVideoItem) -> some View {
+        let upNext = Array(service.recommendedNext(excluding: item.id).prefix(10))
+        if !upNext.isEmpty {
+            VStack(alignment: .leading, spacing: 14) {
+                Divider()
+                    .overlay(PineTheme.divider)
+                    .padding(.vertical, 4)
+
+                Text("Đề xuất tiếp theo")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+
+                LazyVStack(spacing: 18) {
+                    ForEach(upNext) { rec in
+                        YouTubeFeedCard(
+                            item: rec,
+                            service: service,
+                            onTap: {
+                                playInsideWatchScreen(rec)
+                            },
+                            onSaveToPlaylist: { chosen in
+                                videoToAddToPlaylist = chosen
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private func playInsideWatchScreen(_ nextItem: YouTubeVideoItem) {
+        VaultPlaybackManager.shared.pause()
+        service.recordPlay(nextItem)
+        activeVideo = nextItem
     }
 
     private func setSleepTimer(minutes: Int) {
@@ -350,45 +646,37 @@ struct AddToPlaylistSheet: View {
                 }
             }
         }
+        .preferredColorScheme(.dark)
     }
 }
 
 struct YouTubeLiteView: View {
     @StateObject private var service = YouTubeService()
     @StateObject private var playerController = YouTubePlayerController()
-    @State private var queryText = ""
     @State private var activeVideo: YouTubeVideoItem?
+    @State private var videoToSave: YouTubeVideoItem?
 
     var body: some View {
         NavigationStack {
-            List {
-                Section {
-                    HStack {
-                        TextField("Tìm hoặc dán link youtube.com / youtu.be", text: $queryText)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .onSubmit {
-                                openOrSearch()
-                            }
-                        Button("Mở") {
-                            openOrSearch()
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
-                }
-
-                Section("Lịch sử xem gần đây") {
-                    ForEach(service.history) { item in
-                        Button(item.title) {
-                            VaultPlaybackManager.shared.pause()
-                            service.recordPlay(item)
-                            activeVideo = item
-                        }
+            ScrollView {
+                LazyVStack(spacing: 18) {
+                    ForEach(service.homeFeed) { item in
+                        YouTubeFeedCard(
+                            item: item,
+                            service: service,
+                            onTap: {
+                                VaultPlaybackManager.shared.pause()
+                                service.recordPlay(item)
+                                activeVideo = item
+                            },
+                            onSaveToPlaylist: { videoToSave = $0 }
+                        )
                     }
                 }
             }
+            .background(PineTheme.bg)
             .navigationTitle("YouTube Lite")
-            .sheet(
+            .fullScreenCover(
                 isPresented: Binding(
                     get: { activeVideo != nil },
                     set: { if !$0 { activeVideo = nil } }
@@ -400,18 +688,13 @@ struct YouTubeLiteView: View {
                     playerController: playerController
                 )
             }
+            .sheet(item: $videoToSave) { video in
+                AddToPlaylistSheet(video: video, service: service)
+            }
+            .task {
+                await service.loadHomeFeed()
+            }
         }
-    }
-
-    private func openOrSearch() {
-        if let direct = service.resolveDirectLink(queryText) {
-            VaultPlaybackManager.shared.pause()
-            service.recordPlay(direct)
-            activeVideo = direct
-            return
-        }
-        Task {
-            await service.search(query: queryText)
-        }
+        .preferredColorScheme(.dark)
     }
 }

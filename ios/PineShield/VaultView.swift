@@ -129,6 +129,7 @@ struct AccountSetupSheet: View {
                 }
             }
         }
+        .preferredColorScheme(.dark)
     }
 }
 
@@ -237,6 +238,7 @@ struct QuickUploadSheet: View {
                 }
             }
         }
+        .preferredColorScheme(.dark)
     }
 }
 
