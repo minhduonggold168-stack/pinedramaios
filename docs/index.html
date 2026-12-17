@@ -3,16 +3,19 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#0b1020" />
-  <title>PineShield DNS &amp; PinePlay Lite — Tải App iOS &amp; Cài Lọc Quảng Cáo (iOS 18–27)</title>
+  <meta name="theme-color" content="#000000" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="PinePlay" />
+  <title>PinePlay &amp; PineShield DNS — Cổng tải App iOS &amp; Hồ sơ Chặn Quảng Cáo</title>
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
   <main class="container">
     <div id="safariBanner" class="banner hidden" role="alert">
-      <div class="banner-title">Hãy mở trang này bằng Safari để cài đặt với 1 chạm</div>
+      <div class="banner-title">Hãy mở trang này bằng Safari để cài đặt trực tiếp</div>
       <p class="banner-text">
-        Bạn đang dùng trình duyệt nhúng (Zalo, Facebook, Messenger, TikTok hoặc Chrome). iOS 18–27 chỉ cho phép tải và cài đặt trực tiếp khi mở bằng <strong>Safari</strong>.
+        Bạn đang dùng trình duyệt nhúng (Zalo, Facebook, Messenger hoặc Chrome). Trên iOS 18–27, chỉ <strong>Safari</strong> cho phép tải hồ sơ DNS và thêm cổng này ra Màn hình chính mượt nhất.
       </p>
       <button id="copyPageUrlBtn" class="btn btn-warning" type="button">
         Sao chép link để mở bằng Safari
@@ -21,50 +24,29 @@
 
     <header class="hero card">
       <div class="pill-row">
-        <span class="pill">iOS 18 / iOS 26 / iOS 27</span>
-        <span class="pill pill-green">Cài qua Safari</span>
+        <span class="pill">iOS 18–27</span>
+        <span class="pill pill-green">OLED Minimal · Không QC</span>
         <span id="rulesVersionBadge" class="pill pill-muted">Đang tải rule...</span>
       </div>
-      <h1>PineShield DNS &amp; PinePlay Lite</h1>
+      <h1>PinePlay &amp; PineShield DNS</h1>
       <p class="subtitle">
-        Trung tâm tải <strong>Hồ sơ Encrypted DNS (DoH)</strong> dùng ngay không cần chứng chỉ và 2 bản build iOS tự động từ GitHub Actions: <strong>PinePlay Lite (.ipa)</strong> (dễ sideload bằng Apple ID miễn phí) và <strong>PineShield Full (.ipa)</strong>.
+        Cổng phân phối nội bộ miễn phí cho nhóm: tải <strong>PinePlay-Lite (.ipa)</strong> mới nhất từ GitHub Releases, cài <strong>hồ sơ lọc quảng cáo DNS</strong> qua Safari và kiểm tra trạng thái máy chủ <strong>PineVault</strong> trên PC.
       </p>
     </header>
 
     <section class="card card-highlight">
       <div class="section-head">
-        <h2>1. Cài đặt 1 chạm trên Safari (Dùng ngay không cần ký)</h2>
-        <span class="tag-rec">Khuyên dùng</span>
+        <h2>1. Tải App iOS (PinePlay Lite &amp; PineShield)</h2>
+        <span id="ipaMetaBadge" class="pill pill-muted">Đang kiểm tra Releases...</span>
       </div>
       <p class="muted">
-        Không cần máy Mac hay chứng chỉ Apple. Bấm nút bên dưới trên <strong>Safari</strong> → <strong>Cho phép</strong> → vào <em>Cài đặt → Đã tải về hồ sơ → Cài đặt</em> là dùng được ngay, không lo thu hồi chứng chỉ.
-      </p>
-      <div class="btn-stack">
-        <a class="btn btn-primary" href="./profiles/pineshield-adguard.mobileconfig">
-          <span>Cài đặt ngay cho iOS 18–27 — 1 chạm, miễn phí</span>
-          <small>AdGuard DNS DoH · Chặn mạng quảng cáo &amp; tracker</small>
-        </a>
-        <a class="btn btn-secondary" href="./profiles/pineshield-mullvad.mobileconfig">
-          <span>Hồ sơ dự phòng Mullvad AdBlock DNS</span>
-          <small>Mullvad DoH · Không lưu nhật ký, tốc độ cao</small>
-        </a>
-      </div>
-    </section>
-
-    <section class="card">
-      <div class="section-head">
-        <h2>2. Tải App iOS (.ipa) từ GitHub Releases</h2>
-        <span id="ipaMetaBadge" class="pill pill-muted">Đang kiểm tra bản build...</span>
-      </div>
-      <p id="ipaSummaryText" class="muted">
-        <strong>Giao diện OLED Dark chuẩn YouTube + Apple Glass:</strong> tràn viền toàn màn hình iPhone 18–27, thanh điều hướng kính nổi (<code>Trang chủ</code> · <code>Lướt dọc</code> · <code>+</code> · <code>Bạn</code>), bảng tin 16:9 <strong>tự đề xuất video YouTube mới</strong> không cần API Key, màn hình xem có danh sách <em>Đề xuất tiếp theo</em>, Kho 10 GB/Gmail <strong>nghe nền tắt màn hình như Spotify</strong>, lưu <strong>Offline</strong> và <strong>cài DNS 1 chạm</strong>.<br />
-        <strong>PinePlay-Lite-unsigned.ipa:</strong> bản khuyên dùng để cài qua AltStore / SideStore / Sideloadly chỉ với <strong>Apple ID miễn phí</strong>. <strong>PineShield-unsigned.ipa:</strong> bản tương tự kèm công tắc lọc DNS <code>NEPacketTunnelProvider</code> tích hợp sâu (cần chứng chỉ Apple Developer trả phí).
+        Khuyên dùng <strong>PinePlay-Lite-unsigned.ipa</strong> cho iPhone cài bằng Apple ID miễn phí (không yêu cầu quyền NetworkExtension trả phí). Giao diện OLED Dark, xem YouTube không API Key, lưu Offline &amp; phát nền kho 10 GB.
       </p>
 
       <div id="ipaSignedOtaBox" class="btn-stack hidden" style="margin-bottom: 10px;">
         <a id="otaInstallLink" class="btn btn-primary" href="#">
           <span>Cài App PineShield trực tiếp (1 chạm OTA)</span>
-          <small>Bấm Cho phép → vào Cài đặt → Quản lý thiết bị → Tin cậy</small>
+          <small>Chọn Cho phép → vào Cài đặt → Quản lý thiết bị → Tin cậy</small>
         </a>
       </div>
 
@@ -76,104 +58,142 @@
           target="_blank"
           rel="noopener noreferrer"
         >
-          <span id="liteDownloadLabel">Tải PinePlay-Lite-unsigned.ipa (Apple ID miễn phí)</span>
-          <small id="liteDownloadSub">Kho Audio/Video Offline + Phát nền như Spotify + YouTube Lite Playlist</small>
+          <span id="liteDownloadLabel">Tải PinePlay-Lite-unsigned.ipa (Khuyên dùng)</span>
+          <small id="liteDownloadSub">Mở GitHub Releases mới nhất để tải file .ipa</small>
         </a>
 
         <a
           id="ipaDownloadLink"
-          class="btn btn-accent"
+          class="btn btn-secondary"
           href="https://github.com/minhduonggold168-stack/pinedramaios/releases/latest"
           target="_blank"
           rel="noopener noreferrer"
         >
-          <span id="ipaDownloadLabel">Tải PineShield-unsigned.ipa (Full 3 Tab + DNS Extension)</span>
-          <small id="ipaDownloadSub">Mở bản phát hành mới nhất trên GitHub Releases</small>
+          <span id="ipaDownloadLabel">Tải PineShield-unsigned.ipa (Full + DNS Extension)</span>
+          <small id="ipaDownloadSub">Dành cho tài khoản có chứng chỉ NetworkExtension</small>
         </a>
       </div>
 
-      <p id="ipaNoticeText" class="muted small-note" style="margin-top: 12px; margin-bottom: 0;">
-        Mẹo cài lên iPhone: Dùng <strong>PinePlay-Lite-unsigned.ipa</strong> nếu bạn sideload qua AltStore / SideStore / Sideloadly bằng Apple ID miễn phí (không cần quyền NetworkExtension). Để phát hành link cài trực tiếp 10.000 người qua <strong>TestFlight</strong>, hãy cấu hình GitHub Secrets của App Store Connect API Key.
-      </p>
+      <div class="guide-box">
+        <p id="ipaNoticeText" class="muted small-note" style="margin-bottom: 8px;">
+          <strong>Hướng dẫn cài .ipa nhanh lên iPhone:</strong>
+        </p>
+        <ol class="steps">
+          <li>Tải <code>PinePlay-Lite-unsigned.ipa</code> về ứng dụng <strong>Tệp (Files)</strong> trên iPhone.</li>
+          <li>Mở bằng <strong>SideStore</strong> (hoặc <strong>ESign</strong> / <strong>Feather</strong> / AltStore) rồi chọn ký &amp; cài đặt.</li>
+          <li>Vào <em>Cài đặt → Quyền riêng tư &amp; Bảo mật → Chế độ Nhà phát triển (nếu iOS yêu cầu)</em> và tin cậy chứng chỉ là mở app dùng ngay.</li>
+        </ol>
+      </div>
     </section>
 
     <section class="card">
-      <h2>3. Hướng dẫn 3 bước cài trên iPhone</h2>
+      <div class="section-head">
+        <h2>2. Trạng thái máy chủ PineVault</h2>
+        <span id="vaultStatusBadge" class="pill pill-muted">Đang kiểm tra...</span>
+      </div>
+      <div id="vaultStatusCard" class="status-box">
+        <div class="status-line">
+          <span id="vaultStatusDot" class="status-dot"></span>
+          <span id="vaultStatusText">Đang kiểm tra trạm điều phối PinePlay Bridge...</span>
+        </div>
+        <p id="vaultStatusMeta" class="status-meta"></p>
+      </div>
+      <button id="refreshVaultStatusBtn" class="btn btn-accent btn-inline" type="button">
+        Kiểm tra lại trạng thái
+      </button>
+    </section>
+
+    <section class="card">
+      <div class="section-head">
+        <h2>3. Hồ sơ DNS Chặn Quảng Cáo (Cài trên Safari)</h2>
+        <span class="pill pill-green">1 chạm · Miễn phí</span>
+      </div>
+      <p class="muted">
+        Không cần chứng chỉ ký app hay máy Mac. Mở bằng <strong>Safari</strong>, chạm chọn 1 hồ sơ bên dưới → <strong>Cho phép</strong> → vào <em>Cài đặt → Đã tải về hồ sơ → Cài đặt</em>.
+      </p>
+      <div class="btn-stack" style="margin-bottom: 14px;">
+        <a class="btn btn-primary" href="./profiles/pineshield-adguard.mobileconfig">
+          <span>Cài đặt AdGuard DoH (iOS 18–27 · Khuyên dùng)</span>
+          <small>Chặn tên miền quảng cáo &amp; tracker hệ thống qua Encrypted DNS</small>
+        </a>
+        <a class="btn btn-secondary" href="./profiles/pineshield-mullvad.mobileconfig">
+          <span>Hồ sơ dự phòng Mullvad AdBlock DoH</span>
+          <small>Không lưu nhật ký · Tốc độ cao · Dự phòng ổn định</small>
+        </a>
+      </div>
       <ol class="steps">
-        <li>
-          <strong>Bước 1 — Tải xuống:</strong> Mở trang này bằng <strong>Safari</strong>, bấm nút tải ở mục 1 (hoặc nút cài OTA nếu có chứng chỉ) và chọn <strong>Cho phép (Allow)</strong>.
-        </li>
-        <li>
-          <strong>Bước 2 — Tin cậy &amp; cài đặt:</strong> Mở app <strong>Cài đặt (Settings)</strong> → chọn <strong>Đã tải về hồ sơ</strong> (hoặc vào <em>Cài đặt chung → VPN, DNS &amp; Quản lý thiết bị</em>).
-        </li>
-        <li>
-          <strong>Bước 3 — Hoàn tất:</strong> Bấm <strong>Cài đặt (Install)</strong> → nhập mật mã iPhone → xong. Bật/tắt bất kỳ lúc nào tại <em>Cài đặt chung → VPN, DNS &amp; Quản lý thiết bị → DNS</em>.
-        </li>
+        <li>Bấm nút hồ sơ trên <strong>Safari</strong> và chọn <strong>Cho phép (Allow)</strong>.</li>
+        <li>Mở <strong>Cài đặt (Settings)</strong> → <strong>Đã tải về hồ sơ</strong> (hoặc <em>Cài đặt chung → VPN, DNS &amp; Quản lý thiết bị</em>).</li>
+        <li>Chọn <strong>Cài đặt</strong> và nhập mật mã iPhone để kích hoạt.</li>
       </ol>
     </section>
 
-    <section class="card">
-      <h2>4. Kết nối Cloudflare Worker riêng (Tùy chọn tối ưu PineDrama)</h2>
-      <p class="muted">
-        Nếu bạn đã deploy <code>worker/</code> lên Cloudflare Workers (miễn phí 100.000 truy vấn/ngày), hãy dán URL Worker (<code>https://...workers.dev</code>) vào đây để tải hồ sơ dùng bộ rule chuyên biệt cho PineDrama.
-      </p>
-      <div class="input-row">
-        <input
-          id="workerUrlInput"
-          type="url"
-          inputmode="url"
-          placeholder="https://pineshield-doh.ten-ban.workers.dev"
-          aria-label="URL Cloudflare Worker"
-        />
-        <button id="connectWorkerBtn" class="btn btn-accent" type="button">Tạo link cài</button>
-      </div>
-      <p id="workerError" class="error-text hidden"></p>
-      <div id="workerLinks" class="btn-stack hidden" style="margin-top: 12px;">
-        <a id="workerStandardLink" class="btn btn-primary" href="#">
-          <span>Cài hồ sơ Worker — Chế độ Tiêu chuẩn</span>
-          <small>An toàn cho phát video PineDrama · Chặn mạng quảng cáo</small>
-        </a>
-        <a id="workerStrictLink" class="btn btn-secondary" href="#">
-          <span>Cài hồ sơ Worker — Chế độ Nghiêm ngặt</span>
-          <small>Chặn thêm telemetry, SDK đo lường &amp; log</small>
-        </a>
-      </div>
-    </section>
+    <details class="card advanced-details">
+      <summary>Công cụ nâng cao (Worker DNS &amp; Kiểm tra tên miền)</summary>
+      <div class="advanced-body">
+        <div class="subblock">
+          <h2>Kết nối Cloudflare Worker DNS riêng</h2>
+          <p class="muted">
+            Dán URL Worker DNS (<code>https://...workers.dev</code>) nếu bạn tự triển khai <code>worker/</code> riêng để tạo link cài <code>.mobileconfig</code> tùy chỉnh.
+          </p>
+          <div class="input-row">
+            <input
+              id="workerUrlInput"
+              type="url"
+              inputmode="url"
+              placeholder="https://pineshield-doh.ten-ban.workers.dev"
+              aria-label="URL Cloudflare Worker"
+            />
+            <button id="connectWorkerBtn" class="btn btn-accent" type="button">Tạo link cài</button>
+          </div>
+          <p id="workerError" class="error-text hidden"></p>
+          <div id="workerLinks" class="btn-stack hidden" style="margin-top: 12px;">
+            <a id="workerStandardLink" class="btn btn-primary" href="#">
+              <span>Cài hồ sơ Worker — Tiêu chuẩn</span>
+              <small>Ưu tiên ổn định khi phát video · Chặn mạng quảng cáo</small>
+            </a>
+            <a id="workerStrictLink" class="btn btn-secondary" href="#">
+              <span>Cài hồ sơ Worker — Nghiêm ngặt</span>
+              <small>Chặn thêm telemetry, SDK đo lường &amp; log</small>
+            </a>
+          </div>
+        </div>
 
-    <section class="card">
-      <h2>5. Kiểm tra bộ lọc tên miền</h2>
-      <p class="muted">
-        Kiểm tra nhanh bộ rule PineShield xử lý tên miền nào bị chặn và tên miền phát video nào được bảo vệ (Allowlist luôn thắng ở mức khớp dài bằng/hơn).
-      </p>
-      <div class="input-row">
-        <input
-          id="domainInput"
-          type="text"
-          value="ads.tiktok.com"
-          placeholder="Nhập tên miền, ví dụ: ads.tiktok.com"
-          aria-label="Tên miền cần kiểm tra"
-        />
-        <select id="modeSelect" aria-label="Chế độ lọc">
-          <option value="standard">Tiêu chuẩn</option>
-          <option value="strict">Nghiêm ngặt</option>
-        </select>
-        <button id="checkDomainBtn" class="btn btn-accent" type="button">Kiểm tra</button>
+        <div class="subblock">
+          <h2>Kiểm tra bộ lọc tên miền PineShield</h2>
+          <div class="input-row">
+            <input
+              id="domainInput"
+              type="text"
+              value="ads.tiktok.com"
+              placeholder="Nhập tên miền, ví dụ: ads.tiktok.com"
+              aria-label="Tên miền cần kiểm tra"
+            />
+            <select id="modeSelect" aria-label="Chế độ lọc">
+              <option value="standard">Tiêu chuẩn</option>
+              <option value="strict">Nghiêm ngặt</option>
+            </select>
+            <button id="checkDomainBtn" class="btn btn-accent" type="button">Kiểm tra</button>
+          </div>
+          <div class="chip-row" aria-label="Ví dụ nhanh">
+            <button class="chip" type="button" data-domain="ads.tiktok.com">ads.tiktok.com</button>
+            <button class="chip" type="button" data-domain="doubleclick.net">doubleclick.net</button>
+            <button class="chip" type="button" data-domain="log-va.tiktokv.com">log-va.tiktokv.com</button>
+            <button class="chip" type="button" data-domain="pinedrama.com">pinedrama.com</button>
+            <button class="chip" type="button" data-domain="v16.tiktokcdn.com">v16.tiktokcdn.com</button>
+          </div>
+          <div id="checkOutput" class="check-output hidden"></div>
+        </div>
       </div>
-      <div class="chip-row" aria-label="Ví dụ nhanh">
-        <button class="chip" type="button" data-domain="ads.tiktok.com">ads.tiktok.com</button>
-        <button class="chip" type="button" data-domain="doubleclick.net">doubleclick.net</button>
-        <button class="chip" type="button" data-domain="log-va.tiktokv.com">log-va.tiktokv.com</button>
-        <button class="chip" type="button" data-domain="pinedrama.com">pinedrama.com</button>
-        <button class="chip" type="button" data-domain="v16.tiktokcdn.com">v16.tiktokcdn.com</button>
-      </div>
-      <div id="checkOutput" class="check-output hidden"></div>
-    </section>
+    </details>
 
     <footer class="card notice-card">
-      <h2>Lưu ý minh bạch về giới hạn kỹ thuật trên iOS 18–27</h2>
-      <p class="muted" style="margin-bottom: 0;">
-        Dự án chỉ sử dụng API chính thống của Apple (<code>com.apple.dnsSettings.managed</code>, <code>NEPacketTunnelProvider</code>, <code>AVPlayer</code>, <code>MPNowPlayingInfoCenter</code>) và API chính thức của YouTube (<code>YouTube Data API v3</code> + <code>youtube-nocookie.com</code>).
-        Giải pháp này <strong>không</strong> chỉnh sửa ứng dụng PineDrama hay YouTube, <strong>không</strong> giả mạo YouTube Premium (chỉ video cá nhân trong Tab Kho 10 GB hỗ trợ phát nền khi tắt màn hình và tải Offline), và <strong>không</strong> mở khóa các tập phim yêu cầu xem quảng cáo có thưởng xác thực từ máy chủ.
+      <h2>Mẹo Safari &amp; Phạm vi kỹ thuật</h2>
+      <p class="muted small-note" style="margin-bottom: 8px;">
+        <strong>Thêm vào Màn hình chính:</strong> Trên Safari iPhone, bấm nút <strong>Chia sẻ</strong> (hình vuông có mũi tên lên) → chọn <strong>Thêm vào MH chính</strong> để mở nhanh trang này như một web app.
+      </p>
+      <p class="muted small-note" style="margin-bottom: 0;">
+        Dự án chỉ dùng API chính thống của Apple và YouTube. Chỉ các video cá nhân trong Kho PineVault hoặc tải về Offline trong app mới phát nền khi tắt màn hình.
       </p>
     </footer>
   </main>

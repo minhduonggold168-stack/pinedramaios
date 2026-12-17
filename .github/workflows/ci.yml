@@ -44,6 +44,7 @@ jobs:
           node --check vault-worker/src/quota.js
           node --check vault-worker/src/streaming.js
           node --check vault-worker/src/ui.js
+          node --check bridge/worker.js
           node --check docs/app.js
 
       - name: Verify Docker VPS image builds and passes health check

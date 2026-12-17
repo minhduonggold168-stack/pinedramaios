@@ -42,6 +42,7 @@ struct UnifiedAppRootView: View {
 
     @State private var showSearchOverlay = false
     @State private var showSettingsSheet = false
+    @State private var openSettingsWithAdvancedExpanded = false
     @State private var showCreateMenuSheet = false
     @State private var showUploadSheet = false
     @State private var showAccountSheet = false
@@ -188,8 +189,12 @@ struct UnifiedAppRootView: View {
                 youtube: youtube,
                 showAccountSheet: $showAccountSheet,
                 showUploadSheet: $showUploadSheet,
-                showsCloseButton: true
+                showsCloseButton: true,
+                initialExpandAdvanced: openSettingsWithAdvancedExpanded
             )
+            .onDisappear {
+                openSettingsWithAdvancedExpanded = false
+            }
         }
         .sheet(isPresented: $showUploadSheet) {
             QuickUploadSheet(vault: vault) {
@@ -201,7 +206,14 @@ struct UnifiedAppRootView: View {
             }
         }
         .sheet(isPresented: $showAccountSheet) {
-            AccountSetupSheet(vault: vault)
+            AccountSetupSheet(vault: vault) {
+                showAccountSheet = false
+                openSettingsWithAdvancedExpanded = true
+                Task {
+                    try? await Task.sleep(nanoseconds: 320_000_000)
+                    showSettingsSheet = true
+                }
+            }
         }
         .sheet(item: $libraryDetail) { destination in
             LibraryDetailSheet(
@@ -284,6 +296,7 @@ struct UnifiedAppRootView: View {
         }
         .task {
             await youtube.loadHomeFeed()
+            await vault.resolveBridgeServerURLIfNeeded()
             if vault.isConfigured {
                 await vault.connectAndSync()
             }
@@ -555,7 +568,16 @@ struct UnifiedHomeView: View {
 
     @ViewBuilder
     private var vaultCategoryContent: some View {
-        if !vault.isSignedIn {
+        if vault.isServerOffline {
+            emptyInfoCard(
+                icon: "pause.circle.fill",
+                title: "Kho Video tạm nghỉ (PC đang tắt)",
+                subtitle: VaultService.pcOfflineMessage,
+                buttonTitle: "Thử kết nối lại"
+            ) {
+                Task { await vault.refreshServerFromBridgeAndSync() }
+            }
+        } else if !vault.isSignedIn {
             emptyInfoCard(
                 icon: "externaldrive.fill.badge.icloud",
                 title: "Kho Video Free 10 GB · Nghe nền Spotify",

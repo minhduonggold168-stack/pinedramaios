@@ -1,9 +1,25 @@
 import Foundation
 
 enum AppConfig {
-    /// Đặt URL máy chủ PineVault mặc định của bạn tại đây (ví dụ: "https://pinevault-100gb.ten-ban.workers.dev").
-    /// Để trống nếu người dùng tự nhập trong Cài đặt → Cấu hình nâng cao.
+    /// TODO: Dán URL endpoint `/config` của Cloudflare Worker `pineplay-bridge` sau khi deploy thư mục `bridge/`.
+    /// Ví dụ: "https://pineplay-bridge.<subdomain-cua-ban>.workers.dev/config"
+    static let BRIDGE_CONFIG_URL = ""
+
+    /// URL máy chủ PineVault mặc định (nếu không dùng trạm điều phối PinePlay Bridge).
+    /// Để trống nếu lấy động từ BRIDGE_CONFIG_URL hoặc nhập trong Cài đặt → Cấu hình nâng cao.
     static let DEFAULT_VAULT_SERVER_URL = ""
+
+    static var bridgeConfigURL: URL? {
+        let trimmed = BRIDGE_CONFIG_URL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let comps = URLComponents(string: trimmed),
+              comps.scheme?.lowercased() == "https",
+              let host = comps.host,
+              !host.isEmpty else {
+            return nil
+        }
+        return comps.url
+    }
 
     static let oauthCallbackScheme = "pineshield"
     static let oauthCallbackURL = "pineshield://auth/callback"

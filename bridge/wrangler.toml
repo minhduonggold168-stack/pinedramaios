@@ -1,0 +1,8 @@
+name = "pineplay-bridge"
+main = "worker.js"
+compatibility_date = "2025-05-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "pineplay-bridge-db"
+database_id = "DAN_DATABASE_ID_VAO_DAY"

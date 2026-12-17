@@ -10,6 +10,7 @@ struct UnifiedSettingsView: View {
     @Binding var showAccountSheet: Bool
     @Binding var showUploadSheet: Bool
     var showsCloseButton: Bool = false
+    var initialExpandAdvanced: Bool = false
 
     @AppStorage("pineshield.dns.workerURL") private var customWorkerDNS = ""
     @State private var showAdvancedConfig = false
@@ -24,6 +25,16 @@ struct UnifiedSettingsView: View {
             }
             .navigationTitle("Cài đặt")
             .navigationBarTitleDisplayMode(.inline)
+            .onAppear {
+                if initialExpandAdvanced {
+                    showAdvancedConfig = true
+                }
+            }
+            .onChange(of: initialExpandAdvanced) { _, shouldExpand in
+                if shouldExpand {
+                    showAdvancedConfig = true
+                }
+            }
             .toolbar {
                 if showsCloseButton {
                     ToolbarItem(placement: .topBarTrailing) {
@@ -169,42 +180,81 @@ struct UnifiedSettingsView: View {
     private var advancedConfigurationSection: some View {
         Section {
             DisclosureGroup("Cấu hình nâng cao", isExpanded: $showAdvancedConfig) {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("URL máy chủ PineVault")
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("URL máy chủ PineVault & Bridge")
                         .font(.caption.bold())
                         .foregroundStyle(.secondary)
 
-                    TextField("https://pinevault-100gb.ten-ban.workers.dev", text: $vault.vaultBaseURL)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                    Text(vault.isConfigured ? vault.vaultBaseURL : VaultService.unconfiguredMessage)
+                        .font(.caption)
+                        .foregroundStyle(vault.isConfigured ? Color.primary : Color.orange)
+                        .textSelection(.enabled)
 
-                    HStack {
-                        Button("Kết nối & Kiểm tra") {
-                            Task { await vault.connectAndSync() }
+                    HStack(spacing: 10) {
+                        Button {
+                            Task { await vault.refreshServerFromBridgeAndSync() }
+                        } label: {
+                            Label("Làm mới URL máy chủ", systemImage: "arrow.clockwise")
                         }
                         .buttonStyle(.bordered)
+                        .disabled(vault.isRefreshingBridge || vault.useManualServerOverride)
 
-                        if !AppConfig.DEFAULT_VAULT_SERVER_URL.isEmpty {
-                            Button("Mặc định") {
-                                vault.vaultBaseURL = AppConfig.DEFAULT_VAULT_SERVER_URL
-                                Task { await vault.connectAndSync() }
-                            }
-                            .buttonStyle(.bordered)
-                        }
-
-                        Spacer()
-
-                        if vault.isLoading {
+                        if vault.isRefreshingBridge || vault.isLoading {
                             ProgressView()
                                 .controlSize(.small)
                         }
                     }
 
-                    if let vaultError = vault.errorMessage {
+                    if !vault.hasBridgeConfigured && !vault.useManualServerOverride {
+                        Text("BRIDGE_CONFIG_URL trong AppConfig.swift đang trống. Hãy điền URL bridge/ hoặc bật Ghi đè URL thủ công để kiểm thử.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if let bridgeStatus = vault.bridgeStatusMessage, !bridgeStatus.isEmpty {
+                        Text(bridgeStatus)
+                            .font(.caption2)
+                            .foregroundStyle(vault.isServerOffline ? .yellow : .secondary)
+                    }
+
+                    Toggle("Ghi đè URL thủ công", isOn: $vault.useManualServerOverride)
+                        .onChange(of: vault.useManualServerOverride) { _, isManual in
+                            if !isManual && vault.hasBridgeConfigured {
+                                Task { await vault.refreshServerFromBridgeAndSync() }
+                            }
+                        }
+
+                    if vault.useManualServerOverride {
+                        TextField(
+                            "",
+                            text: $vault.vaultBaseURL,
+                            prompt: Text("https://...trycloudflare.com").foregroundStyle(Color.secondary)
+                        )
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .foregroundStyle(.white)
+
+                        HStack {
+                            Button("Kết nối & Kiểm tra") {
+                                Task { await vault.connectAndSync() }
+                            }
+                            .buttonStyle(.bordered)
+
+                            if !AppConfig.DEFAULT_VAULT_SERVER_URL.isEmpty {
+                                Button("Mặc định") {
+                                    vault.vaultBaseURL = AppConfig.DEFAULT_VAULT_SERVER_URL
+                                    Task { await vault.connectAndSync() }
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                        }
+                    }
+
+                    if let vaultError = vault.errorMessage, !vaultError.isEmpty {
                         Text(vaultError)
                             .font(.caption2)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(vault.isServerOffline ? .yellow : .red)
                     }
                 }
                 .padding(.vertical, 4)
@@ -214,10 +264,15 @@ struct UnifiedSettingsView: View {
                         .font(.caption.bold())
                         .foregroundStyle(.secondary)
 
-                    TextField("https://pineshield-doh.ten-ban.workers.dev", text: $customWorkerDNS)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                    TextField(
+                        "",
+                        text: $customWorkerDNS,
+                        prompt: Text("https://pineshield-doh.ten-ban.workers.dev").foregroundStyle(Color.secondary)
+                    )
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .foregroundStyle(.white)
 
                     if let workerProfileURL = sanitizedWorkerProfileURL(mode: "standard") {
                         Button {
@@ -235,9 +290,14 @@ struct UnifiedSettingsView: View {
                         .font(.caption.bold())
                         .foregroundStyle(.secondary)
 
-                    SecureField("AIzaSy...", text: $youtube.apiKey)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                    SecureField(
+                        "",
+                        text: $youtube.apiKey,
+                        prompt: Text("AIzaSy...").foregroundStyle(Color.secondary)
+                    )
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .foregroundStyle(.white)
 
                     Text("Tùy chọn: Trang chủ đã tự đề xuất video từ RSS chính thức; thêm API Key để tìm toàn YouTube & lấy ảnh kênh HD.")
                         .font(.caption2)

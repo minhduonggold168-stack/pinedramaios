@@ -26,6 +26,13 @@ node_modules/
 deploy/vps/.env
 deploy/vps/data/
 
+# Local Secrets & Bridge Overrides
+bridge/.dev.vars
+scripts/pinevault.local.ps1
+*.local.ps1
+.env
+.env.*
+
 # Local IDE
 .vscode/
 .idea/

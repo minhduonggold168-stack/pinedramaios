@@ -798,6 +798,122 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
         self.assertIn("pinevault_data:/data", compose)
         self.assertIn("caddy:2-alpine", compose)
 
+    def test_bridge_d1_only_architecture_and_schema(self) -> None:
+        for rel in (
+            "bridge/schema.sql",
+            "bridge/worker.js",
+            "bridge/wrangler.toml",
+            "bridge/README.md",
+        ):
+            self.assertTrue((REPO_ROOT / rel).is_file(), msg=f"Missing bridge file: {rel}")
+
+        # Verify schema executes and supports D1-style ON CONFLICT upsert.
+        schema_sql = (REPO_ROOT / "bridge" / "schema.sql").read_text(encoding="utf-8")
+        mem = sqlite3.connect(":memory:")
+        mem.executescript(schema_sql)
+        mem.execute(
+            "INSERT INTO app_config (key, value, updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            ("vault_url", "https://first.trycloudflare.com", "2026-12-17T10:00:00Z"),
+        )
+        mem.execute(
+            "INSERT INTO app_config (key, value, updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            ("vault_url", "https://second.trycloudflare.com", "2026-12-17T10:05:00Z"),
+        )
+        row = mem.execute("SELECT value, updated_at FROM app_config WHERE key = 'vault_url'").fetchone()
+        self.assertEqual(row, ("https://second.trycloudflare.com", "2026-12-17T10:05:00Z"))
+        mem.close()
+
+        worker_path = REPO_ROOT / "bridge" / "worker.js"
+        scan_js_delimiters(worker_path)
+        worker_js = worker_path.read_text(encoding="utf-8")
+        for sym in ("/health", "/config", "ADMIN_TOKEN", "Cache-Control", "no-store", "https:", "OPTIONS", "app_config"):
+            self.assertIn(sym, worker_js)
+
+        wrangler = (REPO_ROOT / "bridge" / "wrangler.toml").read_text(encoding="utf-8")
+        self.assertIn('name = "pineplay-bridge"', wrangler)
+        self.assertIn('database_name = "pineplay-bridge-db"', wrangler)
+        self.assertIn('database_id = "DAN_DATABASE_ID_VAO_DAY"', wrangler)
+        self.assertNotIn("r2_buckets", wrangler)
+        self.assertNotIn("account_id", wrangler)
+
+        gitignore = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
+        for pat in ("bridge/.dev.vars", "scripts/pinevault.local.ps1", "*.local.ps1", ".env"):
+            self.assertIn(pat, gitignore)
+
+    def test_windows_launcher_and_ios_bridge_integration(self) -> None:
+        ps1_path = REPO_ROOT / "scripts" / "start_pinevault.ps1"
+        bat_path = REPO_ROOT / "scripts" / "start_pinevault.bat"
+        self.assertTrue(ps1_path.is_file())
+        self.assertTrue(bat_path.is_file())
+
+        ps1 = ps1_path.read_text(encoding="utf-8")
+        for sym in (
+            "PINEPLAY_BRIDGE_URL",
+            "PINEPLAY_ADMIN_TOKEN",
+            "winget install --id Cloudflare.cloudflared",
+            "vault_dev_server.py",
+            r"https://(?!api\.)[a-z0-9-]+\.trycloudflare\.com",
+            "try {",
+            "finally {",
+        ):
+            self.assertIn(sym, ps1)
+
+        bat = bat_path.read_text(encoding="utf-8")
+        self.assertIn("start_pinevault.ps1", bat)
+
+        app_cfg = (REPO_ROOT / "ios" / "PineShield" / "AppConfig.swift").read_text(encoding="utf-8")
+        self.assertIn('static let BRIDGE_CONFIG_URL = ""', app_cfg)
+        self.assertIn("bridgeConfigURL", app_cfg)
+
+        vault_svc = (REPO_ROOT / "ios" / "PineShield" / "VaultService.swift").read_text(encoding="utf-8")
+        for sym in (
+            "resolveBridgeServerURLIfNeeded",
+            "refreshServerFromBridgeAndSync",
+            "useManualServerOverride",
+            "reloadIgnoringLocalCacheData",
+            "[502, 503, 530]",
+            "Kho Video tạm nghỉ (PC đang tắt)",
+            "Chưa cấu hình trạm điều phối hoặc URL máy chủ PineVault",
+        ):
+            self.assertIn(sym, vault_svc)
+
+        vault_view = (REPO_ROOT / "ios" / "PineShield" / "VaultView.swift").read_text(encoding="utf-8")
+        for sym in (
+            "onOpenAdvancedSettings",
+            "otpSent",
+            "canSendOTP",
+            "canVerifyOTP",
+            "Color.secondary",
+        ):
+            self.assertIn(sym, vault_view)
+
+        settings_view = (REPO_ROOT / "ios" / "PineShield" / "UnifiedSettingsView.swift").read_text(encoding="utf-8")
+        for sym in (
+            "initialExpandAdvanced",
+            "Làm mới URL máy chủ",
+            "Ghi đè URL thủ công",
+        ):
+            self.assertIn(sym, settings_view)
+
+        self.assertTrue((REPO_ROOT / "docs" / ".nojekyll").is_file())
+        docs_html = (REPO_ROOT / "docs" / "index.html").read_text(encoding="utf-8")
+        for sym in (
+            "apple-mobile-web-app-capable",
+            "apple-mobile-web-app-status-bar-style",
+            "theme-color",
+            "PinePlay-Lite-unsigned.ipa",
+            "./profiles/pineshield-adguard.mobileconfig",
+            "./profiles/pineshield-mullvad.mobileconfig",
+            "vaultStatusCard",
+        ):
+            self.assertIn(sym, docs_html)
+
+        docs_js = (REPO_ROOT / "docs" / "app.js").read_text(encoding="utf-8")
+        self.assertIn('const BRIDGE_CONFIG_URL = "";', docs_js)
+        self.assertIn("setupVaultStatusChecker", docs_js)
+
 
 if __name__ == "__main__":
     unittest.main()

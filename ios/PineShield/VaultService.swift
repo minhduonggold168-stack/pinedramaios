@@ -85,6 +85,16 @@ struct VaultErrorResponse: Codable {
     let error: String?
 }
 
+struct BridgeConfigResponse: Codable {
+    let vaultUrl: String?
+    let updatedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case vaultUrl = "vault_url"
+        case updatedAt = "updated_at"
+    }
+}
+
 struct VaultUploadProgress: Equatable {
     let title: String
     let uploadedBytes: Int64
@@ -118,6 +128,7 @@ struct PickedMovie: Transferable {
 
 enum VaultClientError: LocalizedError {
     case invalidServerURL
+    case serverOffline
     case missingFileSize
     case quotaExceeded
     case authCanceledOrFailed(String)
@@ -126,7 +137,9 @@ enum VaultClientError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .invalidServerURL:
-            return "Chưa cấu hình URL máy chủ PineVault. Hãy vào Cài đặt → Cấu hình nâng cao để nhập URL máy chủ (https://...)."
+            return VaultService.unconfiguredMessage
+        case .serverOffline:
+            return VaultService.pcOfflineMessage
         case .missingFileSize:
             return "Không đọc được kích thước file video."
         case .quotaExceeded:
@@ -242,13 +255,34 @@ final class GoogleWebAuthCoordinator: NSObject, ASWebAuthenticationPresentationC
 
 @MainActor
 final class VaultService: ObservableObject {
+    static let unconfiguredMessage = "Chưa cấu hình trạm điều phối hoặc URL máy chủ PineVault"
+    static let pcOfflineMessage = "Kho Video tạm nghỉ (PC đang tắt) — bảng tin YouTube và video Offline vẫn dùng bình thường"
+
     private enum Keys {
         static let baseURL = "pinevault.baseURL"
+        static let manualOverride = "pinevault.useManualServerOverride"
+        static let bridgeUpdatedAt = "pinevault.bridgeUpdatedAt"
     }
 
     @Published var vaultBaseURL: String {
         didSet {
             UserDefaults.standard.set(vaultBaseURL.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Keys.baseURL)
+        }
+    }
+
+    @Published var useManualServerOverride: Bool {
+        didSet {
+            UserDefaults.standard.set(useManualServerOverride, forKey: Keys.manualOverride)
+        }
+    }
+
+    @Published var bridgeUpdatedAt: String? {
+        didSet {
+            if let bridgeUpdatedAt, !bridgeUpdatedAt.isEmpty {
+                UserDefaults.standard.set(bridgeUpdatedAt, forKey: Keys.bridgeUpdatedAt)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Keys.bridgeUpdatedAt)
+            }
         }
     }
 
@@ -259,6 +293,9 @@ final class VaultService: ObservableObject {
     @Published var isLoading = false
     @Published var isAuthenticating = false
     @Published var isUploading = false
+    @Published var isRefreshingBridge = false
+    @Published var isServerOffline = false
+    @Published var bridgeStatusMessage: String?
     @Published var uploadProgress: VaultUploadProgress?
     @Published var authMessage: String?
     @Published var errorMessage: String?
@@ -268,14 +305,41 @@ final class VaultService: ObservableObject {
     private let googleCoordinator = GoogleWebAuthCoordinator()
 
     init() {
+        let manualOverride = UserDefaults.standard.bool(forKey: Keys.manualOverride)
         let saved = UserDefaults.standard.string(forKey: Keys.baseURL)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.useManualServerOverride = manualOverride
+        self.bridgeUpdatedAt = UserDefaults.standard.string(forKey: Keys.bridgeUpdatedAt)
         self.vaultBaseURL = saved.isEmpty ? AppConfig.DEFAULT_VAULT_SERVER_URL : saved
         self.sessionToken = KeychainTokenStore.loadToken()
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 60
         config.timeoutIntervalForResource = 600
         self.session = URLSession(configuration: config)
+    }
+
+    var hasBridgeConfigured: Bool {
+        AppConfig.bridgeConfigURL != nil
+    }
+
+    static func sanitizeHTTPSURL(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let components = URLComponents(string: trimmed),
+              components.scheme?.lowercased() == "https",
+              let host = components.host,
+              !host.isEmpty else {
+            return nil
+        }
+        var clean = URLComponents()
+        clean.scheme = "https"
+        clean.host = host
+        clean.port = components.port
+        let cleanPath = components.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if !cleanPath.isEmpty {
+            clean.path = "/" + cleanPath
+        }
+        return clean.url?.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
     }
 
     static func isValidGmailAddress(_ raw: String) -> Bool {
@@ -324,6 +388,64 @@ final class VaultService: ObservableObject {
         return URL(string: origin.absoluteString + video.streamPath)
     }
 
+    func resolveBridgeServerURLIfNeeded(force: Bool = false) async {
+        if useManualServerOverride {
+            if force {
+                bridgeStatusMessage = "Đang bật Ghi đè URL thủ công."
+            }
+            return
+        }
+
+        guard let bridgeURL = AppConfig.bridgeConfigURL else {
+            if !isConfigured {
+                bridgeStatusMessage = Self.unconfiguredMessage
+            }
+            return
+        }
+
+        if isRefreshingBridge && !force {
+            return
+        }
+
+        isRefreshingBridge = true
+        defer { isRefreshingBridge = false }
+
+        do {
+            var req = URLRequest(
+                url: bridgeURL,
+                cachePolicy: .reloadIgnoringLocalCacheData,
+                timeoutInterval: 5
+            )
+            req.httpMethod = "GET"
+            let (data, response) = try await session.data(for: req)
+            try validateHTTP(response: response, data: data)
+            let decoded = try JSONDecoder().decode(BridgeConfigResponse.self, from: data)
+            bridgeUpdatedAt = decoded.updatedAt
+
+            if let rawVaultURL = decoded.vaultUrl,
+               let cleanURL = Self.sanitizeHTTPSURL(rawVaultURL) {
+                if vaultBaseURL != cleanURL {
+                    vaultBaseURL = cleanURL
+                }
+                isServerOffline = false
+                errorMessage = nil
+                bridgeStatusMessage = "Đã cập nhật URL máy chủ từ PinePlay Bridge."
+            } else {
+                isServerOffline = true
+                bridgeStatusMessage = Self.pcOfflineMessage
+            }
+        } catch {
+            bridgeStatusMessage = "Không đọc được trạm điều phối: \(error.localizedDescription)"
+        }
+    }
+
+    func refreshServerFromBridgeAndSync() async {
+        await resolveBridgeServerURLIfNeeded(force: true)
+        if isConfigured {
+            await connectAndSync()
+        }
+    }
+
     func connectAndSync() async {
         await fetchAuthConfig()
         await fetchCurrentUser()
@@ -333,15 +455,27 @@ final class VaultService: ObservableObject {
     }
 
     func fetchAuthConfig() async {
-        guard let origin = normalizedOriginURL() else { return }
+        guard let origin = normalizedOriginURL() else {
+            if !hasBridgeConfigured {
+                errorMessage = Self.unconfiguredMessage
+            }
+            return
+        }
         do {
             let url = origin.appendingPathComponent("api/auth/config")
-            let (data, response) = try await session.data(from: url)
+            var req = URLRequest(
+                url: url,
+                cachePolicy: .reloadIgnoringLocalCacheData,
+                timeoutInterval: 8
+            )
+            req.httpMethod = "GET"
+            let (data, response) = try await session.data(for: req)
             try validateHTTP(response: response, data: data)
             self.authConfig = try JSONDecoder().decode(VaultAuthConfig.self, from: data)
+            self.isServerOffline = false
             self.errorMessage = nil
         } catch {
-            self.errorMessage = error.localizedDescription
+            handleRequestError(error)
         }
     }
 
@@ -352,11 +486,16 @@ final class VaultService: ObservableObject {
             return
         }
         do {
-            var req = URLRequest(url: origin.appendingPathComponent("api/auth/me"))
+            var req = URLRequest(
+                url: origin.appendingPathComponent("api/auth/me"),
+                cachePolicy: .reloadIgnoringLocalCacheData,
+                timeoutInterval: 8
+            )
             applyAuthHeader(to: &req)
             let (data, response) = try await session.data(for: req)
             try validateHTTP(response: response, data: data)
             let decoded = try JSONDecoder().decode(VaultAuthMeResponse.self, from: data)
+            self.isServerOffline = false
             if decoded.authenticated, let user = decoded.user {
                 self.currentUser = user
                 if let q = decoded.quota {
@@ -367,7 +506,7 @@ final class VaultService: ObservableObject {
                 clearSessionState()
             }
         } catch {
-            self.errorMessage = error.localizedDescription
+            handleRequestError(error)
         }
     }
 
@@ -386,7 +525,11 @@ final class VaultService: ObservableObject {
         defer { isAuthenticating = false }
 
         do {
-            var req = URLRequest(url: origin.appendingPathComponent("api/auth/otp/request"))
+            var req = URLRequest(
+                url: origin.appendingPathComponent("api/auth/otp/request"),
+                cachePolicy: .reloadIgnoringLocalCacheData,
+                timeoutInterval: 10
+            )
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONSerialization.data(withJSONObject: [
@@ -396,6 +539,7 @@ final class VaultService: ObservableObject {
             let (data, response) = try await session.data(for: req)
             try validateHTTP(response: response, data: data)
             let decoded = try JSONDecoder().decode(OTPRequestResponse.self, from: data)
+            isServerOffline = false
             if let preview = decoded.devOtpPreview {
                 authMessage = "Mã OTP thử nghiệm cục bộ: \(preview)"
             } else {
@@ -403,7 +547,7 @@ final class VaultService: ObservableObject {
             }
             return decoded
         } catch {
-            errorMessage = error.localizedDescription
+            handleRequestError(error)
             return nil
         }
     }
@@ -419,7 +563,11 @@ final class VaultService: ObservableObject {
         defer { isAuthenticating = false }
 
         do {
-            var req = URLRequest(url: origin.appendingPathComponent("api/auth/otp/verify"))
+            var req = URLRequest(
+                url: origin.appendingPathComponent("api/auth/otp/verify"),
+                cachePolicy: .reloadIgnoringLocalCacheData,
+                timeoutInterval: 10
+            )
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONSerialization.data(withJSONObject: [
@@ -430,6 +578,7 @@ final class VaultService: ObservableObject {
             let (data, response) = try await session.data(for: req)
             try validateHTTP(response: response, data: data)
             let decoded = try JSONDecoder().decode(OTPVerifyResponse.self, from: data)
+            isServerOffline = false
             sessionToken = decoded.token
             KeychainTokenStore.saveToken(decoded.token)
             currentUser = decoded.user
@@ -437,7 +586,7 @@ final class VaultService: ObservableObject {
             await refreshLibrary()
             return true
         } catch {
-            errorMessage = error.localizedDescription
+            handleRequestError(error)
             return false
         }
     }
@@ -475,7 +624,11 @@ final class VaultService: ObservableObject {
 
     func logout() async {
         if let origin = normalizedOriginURL() {
-            var req = URLRequest(url: origin.appendingPathComponent("api/auth/logout"))
+            var req = URLRequest(
+                url: origin.appendingPathComponent("api/auth/logout"),
+                cachePolicy: .reloadIgnoringLocalCacheData,
+                timeoutInterval: 5
+            )
             req.httpMethod = "POST"
             applyAuthHeader(to: &req)
             _ = try? await session.data(for: req)
@@ -492,7 +645,11 @@ final class VaultService: ObservableObject {
 
         do {
             let url = origin.appendingPathComponent("api/videos")
-            var req = URLRequest(url: url)
+            var req = URLRequest(
+                url: url,
+                cachePolicy: .reloadIgnoringLocalCacheData,
+                timeoutInterval: 10
+            )
             applyAuthHeader(to: &req)
             let (data, response) = try await session.data(for: req)
             if let http = response as? HTTPURLResponse, http.statusCode == 401 {
@@ -503,9 +660,10 @@ final class VaultService: ObservableObject {
             let decoded = try JSONDecoder().decode(VaultVideosResponse.self, from: data)
             self.videos = decoded.videos
             self.quota = decoded.quota
+            self.isServerOffline = false
             self.errorMessage = nil
         } catch {
-            self.errorMessage = error.localizedDescription
+            handleRequestError(error)
         }
     }
 
@@ -524,9 +682,10 @@ final class VaultService: ObservableObject {
             applyAuthHeader(to: &req)
             let (data, response) = try await session.data(for: req)
             try validateHTTP(response: response, data: data)
+            self.isServerOffline = false
             await refreshLibrary()
         } catch {
-            self.errorMessage = error.localizedDescription
+            handleRequestError(error)
         }
     }
 
@@ -591,6 +750,7 @@ final class VaultService: ObservableObject {
 
                 let (data, response) = try await session.upload(for: req, from: bodyData)
                 try validateHTTP(response: response, data: data)
+                self.isServerOffline = false
                 uploadProgress = VaultUploadProgress(
                     title: cleanTitle,
                     uploadedBytes: totalBytes,
@@ -700,9 +860,10 @@ final class VaultService: ObservableObject {
 
             let (completeData, completeResp) = try await session.data(for: completeReq)
             try validateHTTP(response: completeResp, data: completeData)
+            self.isServerOffline = false
             await refreshLibrary()
         } catch {
-            self.errorMessage = error.localizedDescription
+            handleRequestError(error)
         }
     }
 
@@ -732,6 +893,9 @@ final class VaultService: ObservableObject {
 
     private func validateHTTP(response: URLResponse, data: Data) throws {
         guard let http = response as? HTTPURLResponse else { return }
+        if [502, 503, 530].contains(http.statusCode) {
+            throw VaultClientError.serverOffline
+        }
         guard (200...299).contains(http.statusCode) else {
             if let decoded = try? JSONDecoder().decode(VaultErrorResponse.self, from: data),
                let msg = decoded.error, !msg.isEmpty {
@@ -739,6 +903,32 @@ final class VaultService: ObservableObject {
             }
             throw VaultClientError.serverError("Máy chủ trả về lỗi HTTP \(http.statusCode).")
         }
+    }
+
+    private func handleRequestError(_ error: Error) {
+        if case VaultClientError.serverOffline = error {
+            isServerOffline = true
+            errorMessage = Self.pcOfflineMessage
+            return
+        }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .timedOut,
+                 .cannotConnectToHost,
+                 .cannotFindHost,
+                 .networkConnectionLost,
+                 .dnsLookupFailed,
+                 .notConnectedToInternet,
+                 .cannotLoadFromNetwork:
+                isServerOffline = true
+                errorMessage = Self.pcOfflineMessage
+                return
+            default:
+                break
+            }
+        }
+        isServerOffline = false
+        errorMessage = error.localizedDescription
     }
 
     private func mimeType(forExtension ext: String) -> String {

@@ -4,16 +4,33 @@ import UIKit
 
 struct AccountSetupSheet: View {
     @ObservedObject var vault: VaultService
+    var onOpenAdvancedSettings: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
 
     @State private var emailInput = ""
     @State private var displayNameInput = ""
     @State private var otpCodeInput = ""
+    @State private var otpSent = false
     @State private var resendSecondsRemaining = 0
     @State private var resendTask: Task<Void, Never>?
     @State private var localValidationError: String?
-    @State private var showServerEditor = false
+
+    private var canSendOTP: Bool {
+        vault.isConfigured
+            && VaultService.isValidGmailAddress(emailInput)
+            && !vault.isAuthenticating
+            && !vault.isRefreshingBridge
+            && resendSecondsRemaining == 0
+    }
+
+    private var canVerifyOTP: Bool {
+        vault.isConfigured
+            && otpSent
+            && VaultService.isValidGmailAddress(emailInput)
+            && otpCodeInput.count == 6
+            && !vault.isAuthenticating
+    }
 
     var body: some View {
         NavigationStack {
@@ -34,7 +51,6 @@ struct AccountSetupSheet: View {
                 } else {
                     gmailAndOTPSection
                     googleOAuthSection
-                    serverFallbackSection
                 }
             }
             .navigationTitle("Đăng nhập Gmail")
@@ -47,7 +63,8 @@ struct AccountSetupSheet: View {
                 }
             }
             .task {
-                if vault.isConfigured && vault.authConfig == nil {
+                await vault.resolveBridgeServerURLIfNeeded()
+                if vault.isConfigured {
                     await vault.fetchAuthConfig()
                 }
             }
@@ -66,32 +83,84 @@ struct AccountSetupSheet: View {
 
     private var gmailAndOTPSection: some View {
         Section {
-            if !vault.isConfigured {
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Chưa có URL máy chủ PineVault.")
+            if vault.isRefreshingBridge {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Đang tự động lấy URL máy chủ PineVault...")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } else if !vault.isConfigured {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(VaultService.unconfiguredMessage)
                             .font(.caption.bold())
                             .foregroundStyle(.orange)
-                        Text("Bạn cần cấu hình URL máy chủ (Cài đặt → Cấu hình nâng cao) trước khi gửi OTP.")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                    }
+
+                    HStack(spacing: 10) {
+                        if let onOpenAdvancedSettings {
+                            Button("Cài đặt → Cấu hình nâng cao") {
+                                onOpenAdvancedSettings()
+                            }
+                            .buttonStyle(.bordered)
+                            .font(.caption.bold())
+                        }
+
+                        if vault.hasBridgeConfigured && !vault.useManualServerOverride {
+                            Button("Đồng bộ lại") {
+                                Task { await vault.refreshServerFromBridgeAndSync() }
+                            }
+                            .buttonStyle(.bordered)
+                            .font(.caption.bold())
+                        }
                     }
                 }
+                .padding(.vertical, 2)
+            } else if vault.isServerOffline {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "pause.circle.fill")
+                            .foregroundStyle(.yellow)
+                        Text(VaultService.pcOfflineMessage)
+                            .font(.caption.bold())
+                            .foregroundStyle(.yellow)
+                    }
+
+                    Button("Thử kết nối lại") {
+                        Task { await vault.refreshServerFromBridgeAndSync() }
+                    }
+                    .buttonStyle(.bordered)
+                    .font(.caption.bold())
+                }
+                .padding(.vertical, 2)
             }
 
-            TextField("Nhập Gmail (ten-ban@gmail.com)", text: $emailInput)
-                .keyboardType(.emailAddress)
-                .textContentType(.emailAddress)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .onChange(of: emailInput) { _, _ in
-                    localValidationError = nil
-                }
+            TextField(
+                "",
+                text: $emailInput,
+                prompt: Text("Nhập Gmail (ten-ban@gmail.com)").foregroundStyle(Color.secondary)
+            )
+            .keyboardType(.emailAddress)
+            .textContentType(.emailAddress)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .foregroundStyle(.white)
+            .onChange(of: emailInput) { _, _ in
+                otpSent = false
+                localValidationError = nil
+            }
 
-            TextField("Tên hiển thị (tùy chọn)", text: $displayNameInput)
-                .textContentType(.name)
+            TextField(
+                "",
+                text: $displayNameInput,
+                prompt: Text("Tên hiển thị (tùy chọn)").foregroundStyle(Color.secondary)
+            )
+            .textContentType(.name)
+            .foregroundStyle(.white)
 
             Button {
                 handleSendOTP()
@@ -111,18 +180,23 @@ struct AccountSetupSheet: View {
                 .padding(.vertical, 4)
             }
             .buttonStyle(.borderedProminent)
-            .disabled(vault.isAuthenticating || resendSecondsRemaining > 0)
+            .disabled(!canSendOTP)
 
-            TextField("Mã OTP 6 số", text: $otpCodeInput)
-                .keyboardType(.numberPad)
-                .textContentType(.oneTimeCode)
-                .onChange(of: otpCodeInput) { _, newValue in
-                    let digitsOnly = String(newValue.filter(\.isNumber).prefix(6))
-                    if digitsOnly != newValue {
-                        otpCodeInput = digitsOnly
-                    }
-                    localValidationError = nil
+            TextField(
+                "",
+                text: $otpCodeInput,
+                prompt: Text("Mã OTP 6 số").foregroundStyle(Color.secondary)
+            )
+            .keyboardType(.numberPad)
+            .textContentType(.oneTimeCode)
+            .foregroundStyle(.white)
+            .onChange(of: otpCodeInput) { _, newValue in
+                let digitsOnly = String(newValue.filter(\.isNumber).prefix(6))
+                if digitsOnly != newValue {
+                    otpCodeInput = digitsOnly
                 }
+                localValidationError = nil
+            }
 
             Button {
                 handleVerifyOTP()
@@ -134,7 +208,7 @@ struct AccountSetupSheet: View {
             }
             .buttonStyle(.borderedProminent)
             .tint(.green)
-            .disabled(vault.isAuthenticating)
+            .disabled(!canVerifyOTP)
 
             Button {
                 openGmailInbox()
@@ -150,7 +224,7 @@ struct AccountSetupSheet: View {
                     .foregroundStyle(.red)
             }
 
-            if let errorMessage = vault.errorMessage {
+            if let errorMessage = vault.errorMessage, !vault.isServerOffline {
                 Text(errorMessage)
                     .font(.footnote)
                     .foregroundStyle(.red)
@@ -168,7 +242,7 @@ struct AccountSetupSheet: View {
 
     @ViewBuilder
     private var googleOAuthSection: some View {
-        if vault.authConfig?.googleEnabled == true {
+        if vault.authConfig?.googleEnabled == true && !vault.isServerOffline {
             Section("Hoặc đăng nhập 1 chạm") {
                 Button {
                     Task { await vault.signInWithGoogle() }
@@ -183,38 +257,12 @@ struct AccountSetupSheet: View {
         }
     }
 
-    private var serverFallbackSection: some View {
-        Section {
-            DisclosureGroup("Cấu hình URL máy chủ PineVault", isExpanded: $showServerEditor) {
-                TextField("https://pinevault-100gb.ten-ban.workers.dev", text: $vault.vaultBaseURL)
-                    .keyboardType(.URL)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-
-                HStack {
-                    Button("Kết nối máy chủ") {
-                        localValidationError = nil
-                        Task { await vault.connectAndSync() }
-                    }
-                    .buttonStyle(.bordered)
-
-                    Spacer()
-
-                    if vault.isLoading {
-                        ProgressView()
-                    }
-                }
-            }
-        }
-    }
-
     private func handleSendOTP() {
         localValidationError = nil
         vault.errorMessage = nil
 
         guard vault.isConfigured else {
-            showServerEditor = true
-            localValidationError = "Chưa có URL máy chủ PineVault hoặc URL không hợp lệ (phải là https://...). Nhập URL ở mục phía dưới hoặc Cài đặt → Cấu hình nâng cao."
+            localValidationError = VaultService.unconfiguredMessage
             return
         }
         guard VaultService.isValidGmailAddress(emailInput) else {
@@ -224,6 +272,7 @@ struct AccountSetupSheet: View {
 
         Task {
             if await vault.requestOTP(email: emailInput, displayName: displayNameInput) != nil {
+                otpSent = true
                 startResendCooldown(seconds: 60)
             }
         }
@@ -234,8 +283,11 @@ struct AccountSetupSheet: View {
         vault.errorMessage = nil
 
         guard vault.isConfigured else {
-            showServerEditor = true
-            localValidationError = "Chưa kết nối tới máy chủ PineVault. Hãy cấu hình URL máy chủ trước."
+            localValidationError = VaultService.unconfiguredMessage
+            return
+        }
+        guard otpSent else {
+            localValidationError = "Vui lòng gửi mã xác thực 6 số trước khi xác nhận."
             return
         }
         guard VaultService.isValidGmailAddress(emailInput) else {
@@ -256,6 +308,7 @@ struct AccountSetupSheet: View {
             )
             if ok {
                 otpCodeInput = ""
+                otpSent = false
                 resendTask?.cancel()
                 resendSecondsRemaining = 0
             }
@@ -336,7 +389,12 @@ struct QuickUploadSheet: View {
                         }
 
                         Section("Tải video mới lên") {
-                            TextField("Tiêu đề video (tùy chọn)", text: $customUploadTitle)
+                            TextField(
+                                "",
+                                text: $customUploadTitle,
+                                prompt: Text("Tiêu đề video (tùy chọn)").foregroundStyle(Color.secondary)
+                            )
+                            .foregroundStyle(.white)
 
                             PhotosPicker(selection: $selectedPhotoItem, matching: .videos) {
                                 Label("Chọn video từ iPhone để tải lên", systemImage: "icloud.and.arrow.up.fill")

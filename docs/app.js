@@ -6,6 +6,10 @@
   const GITHUB_RELEASES_PAGE =
     "https://github.com/minhduonggold168-stack/pinedramaios/releases/latest";
 
+  // TODO: Dán URL endpoint `/config` của Cloudflare Worker `pineplay-bridge` sau khi deploy thư mục `bridge/`.
+  // Ví dụ: "https://pineplay-bridge.<subdomain-cua-ban>.workers.dev/config"
+  const BRIDGE_CONFIG_URL = "";
+
   const STATE = {
     allowlist: new Set(),
     standard: new Set(),
@@ -70,6 +74,127 @@
         copyBtn.textContent = window.location.href;
       }
     });
+  }
+
+  async function fetchWithTimeout(url, options, timeoutMs) {
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    try {
+      const opts = controller ? { ...options, signal: controller.signal } : options;
+      return await fetch(url, opts);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  function sanitizeHttpsUrl(rawUrl) {
+    if (typeof rawUrl !== "string" || !rawUrl.trim()) return "";
+    try {
+      const parsed = new URL(rawUrl.trim());
+      if (parsed.protocol !== "https:" || !parsed.hostname) return "";
+      return parsed.toString().replace(/\/+$/, "");
+    } catch {
+      return "";
+    }
+  }
+
+  function formatViDateTime(isoText) {
+    if (!isoText) return "";
+    const parsed = new Date(isoText);
+    if (Number.isNaN(parsed.getTime())) return "";
+    return parsed.toLocaleString("vi-VN");
+  }
+
+  function setupVaultStatusChecker() {
+    const badgeEl = document.getElementById("vaultStatusBadge");
+    const dotEl = document.getElementById("vaultStatusDot");
+    const textEl = document.getElementById("vaultStatusText");
+    const metaEl = document.getElementById("vaultStatusMeta");
+    const refreshBtn = document.getElementById("refreshVaultStatusBtn");
+
+    if (!badgeEl || !dotEl || !textEl || !metaEl) return;
+
+    const OFFLINE_MESSAGE =
+      "Kho Video tạm nghỉ (PC đang tắt) — YouTube và DNS vẫn dùng bình thường";
+
+    function renderState(mode, badgeText, mainText, metaText) {
+      badgeEl.className = "pill " + mode;
+      badgeEl.textContent = badgeText;
+      dotEl.className =
+        "status-dot" + (mode === "pill-green" ? " online" : mode === "pill-warn" ? " offline" : "");
+      textEl.textContent = mainText;
+      metaEl.textContent = metaText || "";
+    }
+
+    async function checkStatus() {
+      const bridgeEndpoint = sanitizeHttpsUrl(BRIDGE_CONFIG_URL);
+      if (!bridgeEndpoint) {
+        renderState(
+          "pill-muted",
+          "Chưa gắn Bridge",
+          "Chưa cấu hình trạm điều phối PinePlay Bridge trên trang web.",
+          "Khi cần bật máy chủ kho video từ PC Windows, hãy deploy bridge/ và dán BRIDGE_CONFIG_URL vào docs/app.js. YouTube và DNS vẫn dùng bình thường."
+        );
+        return;
+      }
+
+      renderState("pill-muted", "Đang kiểm tra...", "Đang đọc địa chỉ máy chủ từ Bridge...", "");
+
+      let configData;
+      try {
+        const res = await fetchWithTimeout(bridgeEndpoint, { cache: "no-store" }, 5000);
+        if (!res.ok) throw new Error("Bridge HTTP " + res.status);
+        configData = await res.json();
+      } catch {
+        renderState(
+          "pill-warn",
+          "Không liên hệ được Bridge",
+          "Chưa kiểm tra được trạng thái PineVault — YouTube và DNS vẫn dùng bình thường.",
+          "Kiểm tra lại kết nối mạng hoặc URL trạm điều phối Cloudflare Workers."
+        );
+        return;
+      }
+
+      const vaultUrl = sanitizeHttpsUrl(configData && configData.vault_url);
+      const updatedLabel = formatViDateTime(configData && configData.updated_at);
+      if (!vaultUrl) {
+        renderState(
+          "pill-warn",
+          "Đang nghỉ",
+          OFFLINE_MESSAGE,
+          updatedLabel ? "Cập nhật lần cuối: " + updatedLabel : "PC chưa mở Quick Tunnel."
+        );
+        return;
+      }
+
+      try {
+        const healthRes = await fetchWithTimeout(vaultUrl + "/api/health", { cache: "no-store" }, 5000);
+        if (!healthRes.ok) throw new Error("HTTP " + healthRes.status);
+        const healthJson = await healthRes.json();
+        if (healthJson && healthJson.ok) {
+          renderState(
+            "pill-green",
+            "PC đang Online",
+            "Kho Video PineVault trên PC đang trực tuyến (10 GB Free/Gmail).",
+            updatedLabel ? "Tunnel cập nhật lúc: " + updatedLabel : ""
+          );
+          return;
+        }
+        throw new Error("Unexpected health payload");
+      } catch {
+        renderState(
+          "pill-warn",
+          "PC đang tắt",
+          OFFLINE_MESSAGE,
+          updatedLabel ? "Lần bật gần nhất: " + updatedLabel : ""
+        );
+      }
+    }
+
+    if (refreshBtn) {
+      refreshBtn.addEventListener("click", checkStatus);
+    }
+    checkStatus();
   }
 
   function setupWorkerConnector() {
@@ -265,7 +390,6 @@
     const ipaLink = document.getElementById("ipaDownloadLink");
     const ipaLabel = document.getElementById("ipaDownloadLabel");
     const ipaSub = document.getElementById("ipaDownloadSub");
-    const noticeText = document.getElementById("ipaNoticeText");
 
     if (!metaBadge || !ipaLink || !ipaLabel || !ipaSub) return;
 
@@ -302,7 +426,7 @@
         liteSub,
         activeLite,
         "Tải PinePlay-Lite.ipa (Đã ký)",
-        "Tải PinePlay-Lite-unsigned.ipa (Apple ID miễn phí)",
+        "Tải PinePlay-Lite-unsigned.ipa (Khuyên dùng)",
         dateStr
       );
 
@@ -312,7 +436,7 @@
         ipaSub,
         activeFull,
         "Tải PineShield.ipa (Full + DNS Đã ký)",
-        "Tải PineShield-unsigned.ipa (Full 3 Tab + DNS Extension)",
+        "Tải PineShield-unsigned.ipa (Full + DNS Extension)",
         dateStr
       );
 
@@ -332,13 +456,7 @@
       if (activeLite || activeFull) {
         const refSize = formatMegabytes((activeLite || activeFull).size);
         metaBadge.className = "pill pill-warn";
-        metaBadge.textContent = "Chưa ký" + (refSize ? " · " + refSize : "");
-        if (noticeText) {
-          noticeText.innerHTML =
-            "Cả 2 bản <code>PinePlay-Lite-unsigned.ipa</code> và <code>PineShield-unsigned.ipa</code> đều đã sẵn sàng trên GitHub Releases. " +
-            "Với <strong>Apple ID miễn phí</strong> (AltStore / SideStore / Sideloadly), hãy tải <strong>PinePlay-Lite-unsigned.ipa</strong> để tránh lỗi thiếu quyền NetworkExtension; " +
-            "hoặc cấu hình TestFlight Public Link khi có tài khoản Apple Developer ($99/năm).";
-        }
+        metaBadge.textContent = "Bản mới nhất" + (refSize ? " · " + refSize : "");
         return;
       }
 
@@ -354,6 +472,7 @@
 
   document.addEventListener("DOMContentLoaded", () => {
     setupSafariBanner();
+    setupVaultStatusChecker();
     setupWorkerConnector();
     setupDomainChecker();
     loadRules();
