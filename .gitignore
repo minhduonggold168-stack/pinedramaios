@@ -22,6 +22,7 @@ DerivedData/
 .wrangler/
 node_modules/
 .dev.vars
+.local_vault/
 
 # Local IDE
 .vscode/

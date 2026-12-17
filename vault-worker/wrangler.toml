@@ -1,0 +1,12 @@
+name = "pinevault-100gb"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+QUOTA_GB = "100"
+CHUNK_SIZE_MB = "8"
+REQUIRE_AUTH_FOR_READ = "false"
+
+[[r2_buckets]]
+binding = "VIDEO_BUCKET"
+bucket_name = "pineshield-vault"

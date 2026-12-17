@@ -48,11 +48,34 @@ Hồ sơ mặc định ở Phần 1 dùng AdGuard DNS / Mullvad DNS (đủ dùng
 
 ---
 
-## Phần 3: Khi nào bạn có chứng chỉ Apple Developer (App iOS Native `.ipa` OTA)
+## Phần 3: Kho Video 100 GB siêu tốc (`vault-worker/`) — Cloudflare Workers + R2 (Online 24/7)
 
-Thư mục [`ios/`](ios/) chứa đầy đủ mã nguồn ứng dụng SwiftUI + `NEPacketTunnelProvider` (target `iOS 18.0+`, hỗ trợ trọn iOS 18, 26, 27) và workflow [`.github/workflows/ios-build.yml`](.github/workflows/ios-build.yml) chạy trên `macos-latest`:
+Thư mục [`vault-worker/`](vault-worker/) là web tải lên & phát lại video chuyên biệt, tối ưu hơn Google Drive cho video cá nhân:
+- **Chia mảnh song song 8 MB (`Multipart Upload` 4–6 luồng)** với nút tạm dừng/tiếp tục và tự nối lại khi rớt mạng.
+- **Tua video tức thì (`HTTP Range 206 Partial Content`)**, không phải chờ chuyển mã hay hàng đợi xử lý.
+- **Hạn mức cứng 100 GB** (kiểm tra trước khi upload, hiển thị phần trăm sử dụng và dung lượng còn lại).
+- **Chi phí Cloudflare R2:** Miễn phí **10 GB đầu**, **\$0 phí băng thông xem lại**, nếu dùng đủ **100 GB** chỉ tốn khoảng **\$1.35/tháng**.
 
-- **Khi chưa nạp chứng chỉ:** GitHub Actions vẫn build được file `PineShield-unsigned.ipa` để kiểm tra biên dịch, nhưng iOS 18–27 không cho cài file chưa ký trực tiếp từ Safari.
+### Cách bật PineVault 100 GB qua GitHub Actions:
+1. Đăng nhập [Cloudflare Dashboard](https://dash.cloudflare.com/) → bật dịch vụ **R2** (gói Free có sẵn 10 GB đầu).
+2. Vào GitHub Repo → **Settings → Secrets and variables → Actions**, thêm:
+   - `CLOUDFLARE_API_TOKEN` (quyền *Edit Cloudflare Workers* + *R2 Storage Edit*)
+   - `CLOUDFLARE_ACCOUNT_ID`
+   - *(Tùy chọn)* `VAULT_ACCESS_KEY`: mật khẩu khóa quyền upload video của riêng bạn.
+3. Chạy workflow **Deploy PineVault 100 GB (Workers + R2)** trên tab **Actions** để deploy.
+4. Mở link `https://pinevault-100gb.<ten-tai-khoan>.workers.dev` trên trình duyệt hoặc dán vào **Tab 1 (Kho 100GB)** trong app iOS!
+
+---
+
+## Phần 4: App iOS 3 trong 1 & Ký `.ipa` khi có chứng chỉ Apple Developer
+
+Thư mục [`ios/`](ios/) chứa ứng dụng SwiftUI native (target `iOS 18.0+`, hỗ trợ trọn iOS 18, 26, 27) gồm 3 tab:
+1. **Kho 100GB:** Upload video trực tiếp từ Ảnh iPhone, phát bằng `AVPlayer` giải mã phần cứng của Apple (cực mát máy, tiết kiệm pin, hỗ trợ PiP, phát nền và chế độ lướt dọc 0% quảng cáo).
+2. **YouTube Lite:** Giao diện tìm kiếm/yêu thích/lịch sử viết 100% bằng SwiftUI native để giảm tải RAM/CPU; bạn có thể **dán thẳng link `youtube.com` / `youtu.be` để xem ngay không cần API Key**, hoặc thêm miễn phí **YouTube Data API v3 Key** (10.000 đơn vị/ngày) để tìm kiếm trong app. Trình phát dùng khung nhúng tối giản `youtube-nocookie.com` kết hợp `WKContentRuleListStore` và giải phóng WebView ngay khi đóng.
+3. **Lọc DNS:** Bật/tắt `NEPacketTunnelProvider` chặn tên miền quảng cáo/tracker trên hệ thống.
+
+Workflow [`.github/workflows/ios-build.yml`](.github/workflows/ios-build.yml) chạy trên `macos-latest`:
+- **Khi chưa nạp chứng chỉ:** GitHub Actions vẫn build và đăng `PineShield-unsigned.ipa` lên Releases (cần sideload qua Sideloadly/AltStore hoặc ký thủ công mới cài được lên iPhone).
 - **Khi đã có chứng chỉ Enterprise hoặc Ad-Hoc (Apple Developer Program):** Thêm các Secrets sau vào GitHub Repo:
   - `IOS_P12_BASE64` (file `.p12` đã mã hóa base64)
   - `IOS_P12_PASSWORD` (mật khẩu file `.p12`)
@@ -60,11 +83,11 @@ Thư mục [`ios/`](ios/) chứa đầy đủ mã nguồn ứng dụng SwiftUI +
   - `IOS_EXT_PROFILE_BASE64` (file `.mobileprovision` cho `com.pineshield.dns.tunnel`)
   - `IOS_EXPORT_METHOD` (`enterprise` hoặc `ad-hoc`)
   - `OTA_IPA_URL` (URL HTTPS nơi bạn đặt file `PineShield.ipa`, ví dụ GitHub Releases)
-- Sau khi workflow xuất ra `PineShield.ipa` và `manifest.plist`, đặt `manifest.plist` vào `docs/ota/manifest.plist`, trang web ở Phần 1 sẽ tự động hiện nút cài app 1 chạm qua `itms-services://`.
+- Sau khi workflow xuất ra `PineShield.ipa` và `manifest.plist`, đặt `manifest.plist` vào `docs/ota/manifest.plist` (hoặc release `latest`), trang web ở Phần 1 sẽ tự động hiện nút cài app 1 chạm qua `itms-services://`.
 
 ---
 
-## Phần 4: Chạy thử và kiểm tra ngay trên máy Windows
+## Phần 5: Chạy thử và kiểm tra ngay trên máy Windows
 
 Máy Windows chỉ cần có **Python 3**:
 
@@ -73,11 +96,14 @@ Máy Windows chỉ cần có **Python 3**:
 python scripts/build_assets.py
 python scripts/build_assets.py --check
 
-# 2. Chạy toàn bộ bộ test tự động (rule matcher, plist, gói DNS RFC 8484, HTTP server)
+# 2. Chạy toàn bộ bộ test tự động (DNS DoH + Kho Video 100 GB + tính toàn vẹn repo)
 python -m unittest discover -s tests -v
 
-# 3. Bật trang web xem trước và máy chủ DoH thử nghiệm tại http://127.0.0.1:8080
+# 3. Bật trang web xem trước DNS tại http://127.0.0.1:8080
 python scripts/dev_server.py --port 8080
+
+# 4. Bật trình mô phỏng Kho Video 100 GB cục bộ tại http://127.0.0.1:8090
+python scripts/vault_dev_server.py --port 8090
 ```
 
 Nếu muốn sửa danh sách chặn, bạn chỉ cần sửa 3 file nguồn duy nhất:
@@ -91,5 +117,5 @@ Sau khi sửa, chạy lại `python scripts/build_assets.py` để tự động 
 
 ## Lưu ý minh bạch về giới hạn kỹ thuật trên iOS 18–27
 
-- Dự án chỉ sử dụng API chính thống của Apple (`com.apple.dnsSettings.managed` và `NEPacketTunnelProvider`) để lọc tên miền ở tầng DNS.
-- Dự án **không** chỉnh sửa/crack ứng dụng PineDrama, **không** khai thác lỗi cửa sổ nổi (PiP), và **không** vượt cơ chế xác thực máy chủ đối với quảng cáo có thưởng (rewarded ads mở khóa tập) hoặc quảng cáo phát chung đúng một tên miền với luồng video chính.
+- Dự án chỉ sử dụng API chính thống của Apple (`com.apple.dnsSettings.managed`, `NEPacketTunnelProvider`, `AVPlayer`, `WKContentRuleListStore`) và API chính thức của YouTube (`YouTube Data API v3` + `youtube-nocookie.com`).
+- Dự án **không** chỉnh sửa/crack ứng dụng PineDrama hoặc YouTube, **không** giả mạo thiết bị để vượt quyền lợi YouTube Premium, và **không** vượt cơ chế xác thực máy chủ đối với quảng cáo có thưởng.

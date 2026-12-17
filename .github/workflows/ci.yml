@@ -21,7 +21,13 @@ jobs:
         run: python3 scripts/build_assets.py --check
 
       - name: Check Python script syntax
-        run: python3 -m py_compile scripts/build_assets.py scripts/dev_server.py tests/test_pineshield.py
+        run: |
+          python3 -m py_compile \
+            scripts/build_assets.py \
+            scripts/dev_server.py \
+            scripts/vault_dev_server.py \
+            tests/test_pineshield.py \
+            tests/test_vault.py
 
       - name: Run Python test suite
         run: python3 -m unittest discover -s tests -v
@@ -33,4 +39,9 @@ jobs:
           node --check worker/src/mobileconfig.js
           node --check worker/src/ui.js
           node --check worker/src/rules-generated.js
+          node --check vault-worker/src/index.js
+          node --check vault-worker/src/auth.js
+          node --check vault-worker/src/quota.js
+          node --check vault-worker/src/streaming.js
+          node --check vault-worker/src/ui.js
           node --check docs/app.js
