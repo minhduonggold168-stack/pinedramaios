@@ -285,7 +285,17 @@ final class YouTubeService: ObservableObject {
         static let subscriptions = "pineshield.youtube.subscriptions.v1"
         static let affinity = "pineshield.youtube.affinity.v1"
         static let channelAvatars = "pineshield.youtube.channelAvatars.v1"
+        static let recentSearches = "pineshield.youtube.recentSearches.v1"
     }
+
+    static let suggestedSearchKeywords: [String] = [
+        "Nhạc chill không lời",
+        "Lofi học bài",
+        "Tin tức hôm nay",
+        "Review công nghệ",
+        "Nhạc Acoustic Việt",
+        "TED-Ed khoa học",
+    ]
 
     private struct CuratedChannel: Sendable {
         let category: YouTubeFeedCategory
@@ -319,11 +329,13 @@ final class YouTubeService: ObservableObject {
     @Published var subscribedChannels: [YouTubeSubscribedChannel] = []
     @Published var categoryAffinity: [String: Int] = [:]
     @Published var channelAvatars: [String: String] = [:]
+    @Published var recentSearches: [String] = []
     @Published var isLoadingFeed = false
     @Published var isSearching = false
     @Published var errorMessage: String?
 
     private var cache: [String: [YouTubeVideoItem]] = [:]
+    private var activeSearchNonce: Int = 0
 
     init() {
         self.apiKey = UserDefaults.standard.string(forKey: Keys.apiKey) ?? ""
@@ -335,6 +347,7 @@ final class YouTubeService: ObservableObject {
         self.subscribedChannels = Self.loadStoredValue([YouTubeSubscribedChannel].self, forKey: Keys.subscriptions) ?? []
         self.categoryAffinity = Self.loadStoredValue([String: Int].self, forKey: Keys.affinity) ?? [:]
         self.channelAvatars = Self.loadStoredValue([String: String].self, forKey: Keys.channelAvatars) ?? [:]
+        self.recentSearches = Self.loadStoredValue([String].self, forKey: Keys.recentSearches) ?? []
     }
 
     nonisolated static func isValidVideoID(_ id: String) -> Bool {
@@ -541,96 +554,129 @@ final class YouTubeService: ObservableObject {
         Self.saveStoredValue(subscribedChannels, forKey: Keys.subscriptions)
     }
 
+    func clearSearch() {
+        activeSearchNonce += 1
+        isSearching = false
+        searchResults = []
+        errorMessage = nil
+    }
+
+    func addRecentSearch(_ rawQuery: String) {
+        let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, resolveDirectLink(trimmed) == nil else { return }
+        var updated = recentSearches.filter {
+            $0.compare(trimmed, options: [.caseInsensitive, .diacriticInsensitive]) != .orderedSame
+        }
+        updated.insert(trimmed, at: 0)
+        if updated.count > 10 {
+            updated = Array(updated.prefix(10))
+        }
+        recentSearches = updated
+        Self.saveStoredValue(updated, forKey: Keys.recentSearches)
+    }
+
+    func removeRecentSearch(_ query: String) {
+        recentSearches.removeAll { $0 == query }
+        Self.saveStoredValue(recentSearches, forKey: Keys.recentSearches)
+    }
+
+    func clearRecentSearches() {
+        recentSearches = []
+        UserDefaults.standard.removeObject(forKey: Keys.recentSearches)
+    }
+
     func search(query: String) async {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty else {
+            clearSearch()
+            return
+        }
 
         if let directItem = resolveDirectLink(trimmed) {
+            activeSearchNonce += 1
+            self.isSearching = false
             self.searchResults = [directItem]
             self.errorMessage = nil
             return
         }
 
+        addRecentSearch(trimmed)
+
         let cacheKey = trimmed.lowercased()
         if let cached = cache[cacheKey] {
+            activeSearchNonce += 1
+            self.isSearching = false
             self.searchResults = cached
-            self.errorMessage = nil
+            self.errorMessage = cached.isEmpty ? "Không tìm thấy video phù hợp." : nil
             return
+        }
+
+        activeSearchNonce += 1
+        let currentNonce = activeSearchNonce
+        isSearching = true
+        errorMessage = nil
+        defer {
+            if activeSearchNonce == currentNonce {
+                isSearching = false
+            }
         }
 
         let localPool = deduplicateVideos(homeFeed + history + favorites)
         let localMatches = localPool.filter {
-            $0.title.localizedCaseInsensitiveContains(trimmed) ||
-            $0.channelTitle.localizedCaseInsensitiveContains(trimmed)
+            Self.matchesQuery($0.title, query: trimmed) ||
+            Self.matchesQuery($0.channelTitle, query: trimmed)
         }
 
         let cleanKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanKey.isEmpty else {
-            self.searchResults = localMatches
-            self.errorMessage = localMatches.isEmpty
-                ? "Không có video khớp sẵn trong bảng tin. Thêm YouTube API Key trong Cài đặt để tìm toàn YouTube, hoặc dán link youtube.com."
-                : nil
-            return
-        }
+        if !cleanKey.isEmpty {
+            let apiOutcome = await Self.fetchDataAPISearch(query: trimmed, apiKey: cleanKey)
+            guard activeSearchNonce == currentNonce else { return }
 
-        isSearching = true
-        defer { isSearching = false }
-
-        var components = URLComponents(string: "https://www.googleapis.com/youtube/v3/search")
-        components?.queryItems = [
-            URLQueryItem(name: "part", value: "snippet"),
-            URLQueryItem(name: "type", value: "video"),
-            URLQueryItem(name: "videoEmbeddable", value: "true"),
-            URLQueryItem(name: "maxResults", value: "20"),
-            URLQueryItem(name: "q", value: trimmed),
-            URLQueryItem(name: "key", value: cleanKey)
-        ]
-
-        guard let url = components?.url else {
-            self.errorMessage = "Không tạo được truy vấn tìm kiếm."
-            return
-        }
-
-        do {
-            let (data, response) = try await URLSession.shared.data(from: url)
-            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                self.searchResults = localMatches
-                self.errorMessage = "YouTube API trả về lỗi HTTP \(http.statusCode). Kiểm tra lại API Key hoặc hạn mức ngày."
+            switch apiOutcome {
+            case .success(let mapped):
+                let combined = deduplicateVideos(mapped + localMatches)
+                cache[cacheKey] = combined
+                self.searchResults = combined
+                self.errorMessage = combined.isEmpty ? "Không tìm thấy video phù hợp cho \"\(trimmed)\"." : nil
+                await fetchChannelAvatars(for: combined.compactMap(\.channelId))
                 return
+            case .failure(let apiErr):
+                // Fall back to direct YouTube web search if API quota/key failed
+                let webOutcome = await Self.fetchWebOrFallbackSearch(query: trimmed)
+                guard activeSearchNonce == currentNonce else { return }
+                switch webOutcome {
+                case .success(let webItems) where !webItems.isEmpty:
+                    let combined = deduplicateVideos(webItems + localMatches)
+                    cache[cacheKey] = combined
+                    self.searchResults = combined
+                    self.errorMessage = nil
+                    return
+                default:
+                    self.searchResults = localMatches
+                    self.errorMessage = localMatches.isEmpty ? apiErr : nil
+                    return
+                }
             }
+        }
 
-            let decoded = try JSONDecoder().decode(YouTubeSearchAPIResponse.self, from: data)
-            let mapped: [YouTubeVideoItem] = decoded.items.compactMap { item in
-                guard let videoId = item.id.videoId, Self.isValidVideoID(videoId) else {
-                    return nil
-                }
-                let thumb = item.snippet.thumbnails.high?.url
-                    ?? item.snippet.thumbnails.medium?.url
-                    ?? item.snippet.thumbnails.default?.url
-                    ?? "https://i.ytimg.com/vi/\(videoId)/hqdefault.jpg"
-                let cleanDesc = item.snippet.description.flatMap {
-                    $0.isEmpty ? nil : Self.decodeHTMLEntities($0)
-                }
-                return YouTubeVideoItem(
-                    id: videoId,
-                    title: Self.decodeHTMLEntities(item.snippet.title),
-                    channelTitle: Self.decodeHTMLEntities(item.snippet.channelTitle),
-                    thumbnailURL: thumb,
-                    publishedAt: item.snippet.publishedAt,
-                    channelId: item.snippet.channelId,
-                    descriptionText: cleanDesc
-                )
+        // No API Key: search directly via YouTube public results (UTF-8 encoded) + Piped fallback
+        let webOutcome = await Self.fetchWebOrFallbackSearch(query: trimmed)
+        guard activeSearchNonce == currentNonce else { return }
+
+        switch webOutcome {
+        case .success(let items):
+            let combined = deduplicateVideos(items + localMatches)
+            if !combined.isEmpty {
+                cache[cacheKey] = combined
+                self.searchResults = combined
+                self.errorMessage = nil
+            } else {
+                self.searchResults = []
+                self.errorMessage = "Không tìm thấy kết quả cho \"\(trimmed)\". Thử từ khóa khác hoặc dán link youtube.com."
             }
-            let combined = deduplicateVideos(mapped + localMatches)
-            cache[cacheKey] = combined
-            self.searchResults = combined
-            self.errorMessage = combined.isEmpty ? "Không tìm thấy video phù hợp." : nil
-            await fetchChannelAvatars(for: combined.compactMap(\.channelId))
-        } catch {
+        case .failure(let errMsg):
             self.searchResults = localMatches
-            if localMatches.isEmpty {
-                self.errorMessage = "Lỗi mạng: \(error.localizedDescription)"
-            }
+            self.errorMessage = localMatches.isEmpty ? errMsg : nil
         }
     }
 
@@ -765,7 +811,9 @@ final class YouTubeService: ObservableObject {
             fmt.formatOptions = [.withInternetDateTime]
             date = fmt.date(from: isoString)
         }
-        guard let parsed = date else { return "" }
+        guard let parsed = date else {
+            return isoString.contains("T") && isoString.hasSuffix("Z") ? "" : isoString
+        }
         let seconds = max(60, Int(Date().timeIntervalSince(parsed)))
         if seconds < 3600 {
             return "\(seconds / 60) phút trước"
@@ -869,6 +917,330 @@ final class YouTubeService: ObservableObject {
     private func deduplicateVideos(_ items: [YouTubeVideoItem]) -> [YouTubeVideoItem] {
         var seen: Set<String> = []
         return items.filter { seen.insert($0.id).inserted }
+    }
+
+    private enum SearchFetchResult {
+        case success([YouTubeVideoItem])
+        case failure(String)
+    }
+
+    private nonisolated static func matchesQuery(_ text: String, query: String) -> Bool {
+        let normText = text.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+        let normQuery = query.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+        return normText.contains(normQuery)
+    }
+
+    private nonisolated static func fetchDataAPISearch(query: String, apiKey: String) async -> SearchFetchResult {
+        var components = URLComponents(string: "https://www.googleapis.com/youtube/v3/search")
+        components?.queryItems = [
+            URLQueryItem(name: "part", value: "snippet"),
+            URLQueryItem(name: "type", value: "video"),
+            URLQueryItem(name: "videoEmbeddable", value: "true"),
+            URLQueryItem(name: "maxResults", value: "20"),
+            URLQueryItem(name: "q", value: query),
+            URLQueryItem(name: "key", value: apiKey),
+        ]
+        guard let url = components?.url else {
+            return .failure("Không tạo được truy vấn tìm kiếm.")
+        }
+
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+        request.httpMethod = "GET"
+
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                return .failure("YouTube API trả về lỗi HTTP \(http.statusCode). Kiểm tra lại API Key hoặc hạn mức ngày.")
+            }
+
+            let decoded = try JSONDecoder().decode(YouTubeSearchAPIResponse.self, from: data)
+            let mapped: [YouTubeVideoItem] = decoded.items.compactMap { item in
+                guard let videoId = item.id.videoId, isValidVideoID(videoId) else {
+                    return nil
+                }
+                let thumb = item.snippet.thumbnails.high?.url
+                    ?? item.snippet.thumbnails.medium?.url
+                    ?? item.snippet.thumbnails.default?.url
+                    ?? "https://i.ytimg.com/vi/\(videoId)/hqdefault.jpg"
+                let cleanDesc = item.snippet.description.flatMap {
+                    $0.isEmpty ? nil : decodeHTMLEntities($0)
+                }
+                return YouTubeVideoItem(
+                    id: videoId,
+                    title: decodeHTMLEntities(item.snippet.title),
+                    channelTitle: decodeHTMLEntities(item.snippet.channelTitle),
+                    thumbnailURL: thumb,
+                    publishedAt: item.snippet.publishedAt,
+                    channelId: item.snippet.channelId,
+                    descriptionText: cleanDesc
+                )
+            }
+            return .success(mapped)
+        } catch {
+            return .failure("Lỗi mạng khi tìm kiếm: \(error.localizedDescription)")
+        }
+    }
+
+    private nonisolated static func fetchWebOrFallbackSearch(query: String) async -> SearchFetchResult {
+        let webResult = await fetchWebYouTubeSearch(query: query)
+        switch webResult {
+        case .success(let items) where !items.isEmpty:
+            return .success(items)
+        default:
+            let pipedItems = await fetchPipedSearchFallback(query: query)
+            if !pipedItems.isEmpty {
+                return .success(pipedItems)
+            }
+            if case .failure(let err) = webResult {
+                return .failure(err)
+            }
+            return .success([])
+        }
+    }
+
+    private nonisolated static func fetchWebYouTubeSearch(query: String) async -> SearchFetchResult {
+        var components = URLComponents(string: "https://www.youtube.com/results")
+        components?.queryItems = [
+            URLQueryItem(name: "search_query", value: query),
+            URLQueryItem(name: "hl", value: "vi"),
+            URLQueryItem(name: "gl", value: "VN"),
+        ]
+        guard let url = components?.url else {
+            return .failure("Từ khóa tìm kiếm không hợp lệ.")
+        }
+
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+        request.setValue(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15",
+            forHTTPHeaderField: "User-Agent"
+        )
+        request.setValue("vi-VN,vi;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
+        request.setValue("CONSENT=YES+cb.20210328-17-p0.en+FX+417", forHTTPHeaderField: "Cookie")
+
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                return .failure("YouTube phản hồi mã HTTP \(http.statusCode). Hãy thử lại sau hoặc thêm API Key.")
+            }
+
+            let html = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
+            guard let jsonSlice = extractYTInitialDataJSON(from: html),
+                  let jsonData = jsonSlice.data(using: .utf8),
+                  let rootObj = try? JSONSerialization.jsonObject(with: jsonData) else {
+                return .failure("Không đọc được kết quả tìm kiếm từ YouTube (hãy thử lại hoặc dán trực tiếp link youtube.com).")
+            }
+
+            var items: [YouTubeVideoItem] = []
+            var seenIDs: Set<String> = []
+            collectVideoRenderers(from: rootObj, seenIDs: &seenIDs, into: &items)
+            return .success(items)
+        } catch {
+            return .failure("Không kết nối được máy chủ tìm kiếm: \(error.localizedDescription)")
+        }
+    }
+
+    private nonisolated static func extractYTInitialDataJSON(from html: String) -> String? {
+        let markers = [
+            "var ytInitialData = ",
+            "window[\"ytInitialData\"] = ",
+            "ytInitialData = ",
+        ]
+        for marker in markers {
+            guard let range = html.range(of: marker) else { continue }
+            let afterMarker = html[range.upperBound...]
+            guard let openBraceIdx = afterMarker.firstIndex(of: "{") else { continue }
+            let bytes = Array(afterMarker[openBraceIdx...].utf8)
+            var depth = 0
+            var inString = false
+            var isEscaped = false
+            var endOffset: Int?
+
+            for idx in 0..<bytes.count {
+                let b = bytes[idx]
+                if inString {
+                    if isEscaped {
+                        isEscaped = false
+                    } else if b == 92 { // '\\'
+                        isEscaped = true
+                    } else if b == 34 { // '"'
+                        inString = false
+                    }
+                    continue
+                }
+                if b == 34 {
+                    inString = true
+                } else if b == 123 { // '{'
+                    depth += 1
+                } else if b == 125 { // '}'
+                    depth -= 1
+                    if depth == 0 {
+                        endOffset = idx + 1
+                        break
+                    }
+                }
+            }
+            if let endOffset,
+               let parsed = String(bytes: bytes[0..<endOffset], encoding: .utf8) {
+                return parsed
+            }
+        }
+        return nil
+    }
+
+    private nonisolated static func collectVideoRenderers(
+        from node: Any,
+        seenIDs: inout Set<String>,
+        into output: inout [YouTubeVideoItem]
+    ) {
+        if output.count >= 25 { return }
+        if let dict = node as? [String: Any] {
+            if let renderer = dict["videoRenderer"] as? [String: Any],
+               let item = parseVideoRenderer(renderer),
+               seenIDs.insert(item.id).inserted {
+                output.append(item)
+            }
+            for value in dict.values {
+                collectVideoRenderers(from: value, seenIDs: &seenIDs, into: &output)
+            }
+        } else if let array = node as? [Any] {
+            for element in array {
+                collectVideoRenderers(from: element, seenIDs: &seenIDs, into: &output)
+            }
+        }
+    }
+
+    private nonisolated static func parseVideoRenderer(_ renderer: [String: Any]) -> YouTubeVideoItem? {
+        guard let videoID = renderer["videoId"] as? String, isValidVideoID(videoID) else {
+            return nil
+        }
+
+        let title = extractYTText(renderer["title"])
+        guard !title.isEmpty else { return nil }
+
+        let ownerDict = (renderer["ownerText"] as? [String: Any]) ?? (renderer["longBylineText"] as? [String: Any])
+        let channelTitle = extractYTText(ownerDict)
+        var channelID: String?
+        if let runs = ownerDict?["runs"] as? [[String: Any]] {
+            for run in runs {
+                if let nav = run["navigationEndpoint"] as? [String: Any],
+                   let browse = nav["browseEndpoint"] as? [String: Any],
+                   let bid = browse["browseId"] as? String, !bid.isEmpty {
+                    channelID = bid
+                    break
+                }
+            }
+        }
+
+        let durationText = extractYTText(renderer["lengthText"])
+        let viewCountText = extractYTText(renderer["shortViewCountText"]).isEmpty
+            ? extractYTText(renderer["viewCountText"])
+            : extractYTText(renderer["shortViewCountText"])
+        let publishedText = extractYTText(renderer["publishedTimeText"])
+
+        var thumbURL = "https://i.ytimg.com/vi/\(videoID)/hqdefault.jpg"
+        if let thumbs = (renderer["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]],
+           let best = thumbs.last?["url"] as? String, !best.isEmpty {
+            thumbURL = best.hasPrefix("//") ? "https:" + best : best
+        }
+
+        var avatarURL: String?
+        if let ctr = renderer["channelThumbnailSupportedRenderers"] as? [String: Any],
+           let linkRenderer = ctr["channelThumbnailWithLinkRenderer"] as? [String: Any],
+           let avatarThumbs = (linkRenderer["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]],
+           let rawAvatar = avatarThumbs.last?["url"] as? String, !rawAvatar.isEmpty {
+            avatarURL = rawAvatar.hasPrefix("//") ? "https:" + rawAvatar : rawAvatar
+        }
+
+        var descText: String?
+        if let snippets = renderer["detailedMetadataSnippets"] as? [[String: Any]],
+           let first = snippets.first {
+            let text = extractYTText(first["snippetText"])
+            if !text.isEmpty {
+                descText = text
+            }
+        }
+
+        return YouTubeVideoItem(
+            id: videoID,
+            title: title,
+            channelTitle: channelTitle.isEmpty ? "YouTube" : channelTitle,
+            thumbnailURL: thumbURL,
+            publishedAt: publishedText,
+            channelId: channelID,
+            viewCountText: viewCountText.isEmpty ? nil : viewCountText,
+            durationText: durationText.isEmpty ? nil : durationText,
+            category: nil,
+            descriptionText: descText,
+            channelAvatarURL: avatarURL
+        )
+    }
+
+    private nonisolated static func extractYTText(_ obj: Any?) -> String {
+        guard let dict = obj as? [String: Any] else { return "" }
+        if let simple = dict["simpleText"] as? String, !simple.isEmpty {
+            return decodeHTMLEntities(simple)
+        }
+        if let runs = dict["runs"] as? [[String: Any]] {
+            let joined = runs.compactMap { $0["text"] as? String }.joined()
+            return decodeHTMLEntities(joined)
+        }
+        return ""
+    }
+
+    private nonisolated static func fetchPipedSearchFallback(query: String) async -> [YouTubeVideoItem] {
+        var components = URLComponents(string: "https://pipedapi.kavin.rocks/search")
+        components?.queryItems = [
+            URLQueryItem(name: "q", value: query),
+            URLQueryItem(name: "filter", value: "videos"),
+        ]
+        guard let url = components?.url else { return [] }
+
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
+        request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                return []
+            }
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let items = json["items"] as? [[String: Any]] else {
+                return []
+            }
+            var parsed: [YouTubeVideoItem] = []
+            for entry in items {
+                guard let urlPath = entry["url"] as? String,
+                      let videoID = extractVideoID(from: "https://www.youtube.com\(urlPath)"),
+                      let title = entry["title"] as? String, !title.isEmpty else {
+                    continue
+                }
+                let uploader = (entry["uploaderName"] as? String) ?? "YouTube"
+                let uploaderPath = entry["uploaderUrl"] as? String
+                let channelID = uploaderPath?.split(separator: "/").last.map(String.init)
+                let thumb = (entry["thumbnail"] as? String) ?? "https://i.ytimg.com/vi/\(videoID)/hqdefault.jpg"
+                let avatar = entry["uploaderAvatar"] as? String
+                let uploadedDate = (entry["uploadedDate"] as? String) ?? ""
+                let views = (entry["views"] as? NSNumber)?.int64Value
+                let secs = (entry["duration"] as? NSNumber)?.intValue
+                let durStr = secs.flatMap { $0 > 0 ? String(format: "%d:%02d", $0 / 60, $0 % 60) : nil }
+                parsed.append(
+                    YouTubeVideoItem(
+                        id: videoID,
+                        title: decodeHTMLEntities(title),
+                        channelTitle: decodeHTMLEntities(uploader),
+                        thumbnailURL: thumb,
+                        publishedAt: uploadedDate,
+                        channelId: channelID,
+                        viewCountText: views.flatMap { $0 > 0 ? formatViewCount($0) : nil },
+                        durationText: durStr,
+                        channelAvatarURL: avatar
+                    )
+                )
+            }
+            return parsed
+        } catch {
+            return []
+        }
     }
 
     private nonisolated static func fetchAtomChannelFeed(

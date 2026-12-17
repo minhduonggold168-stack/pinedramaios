@@ -3,6 +3,12 @@ import SwiftUI
 import UIKit
 
 struct AccountSetupSheet: View {
+    private enum AccountField: Hashable {
+        case email
+        case displayName
+        case otp
+    }
+
     @ObservedObject var vault: VaultService
     var onOpenAdvancedSettings: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
@@ -15,6 +21,7 @@ struct AccountSetupSheet: View {
     @State private var resendSecondsRemaining = 0
     @State private var resendTask: Task<Void, Never>?
     @State private var localValidationError: String?
+    @FocusState private var focusedField: AccountField?
 
     private var canSendOTP: Bool {
         vault.isConfigured
@@ -83,6 +90,10 @@ struct AccountSetupSheet: View {
 
     private var gmailAndOTPSection: some View {
         Section {
+            Text("Đăng nhập bằng mã OTP 6 số gửi qua máy chủ PineVault (không phải chọn tài khoản Google OAuth).")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
             if vault.isRefreshingBridge {
                 HStack(spacing: 8) {
                     ProgressView()
@@ -142,12 +153,17 @@ struct AccountSetupSheet: View {
             TextField(
                 "",
                 text: $emailInput,
-                prompt: Text("Nhập Gmail (ten-ban@gmail.com)").foregroundStyle(Color.secondary)
+                prompt: Text(verbatim: "Nhập Gmail (ten-ban@gmail.com)").foregroundStyle(Color.secondary)
             )
             .keyboardType(.emailAddress)
             .textContentType(.emailAddress)
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled()
+            .submitLabel(.next)
+            .focused($focusedField, equals: .email)
+            .onSubmit {
+                focusedField = .displayName
+            }
             .foregroundStyle(.white)
             .onChange(of: emailInput) { _, _ in
                 otpSent = false
@@ -157,12 +173,18 @@ struct AccountSetupSheet: View {
             TextField(
                 "",
                 text: $displayNameInput,
-                prompt: Text("Tên hiển thị (tùy chọn)").foregroundStyle(Color.secondary)
+                prompt: Text(verbatim: "Tên hiển thị (tùy chọn)").foregroundStyle(Color.secondary)
             )
             .textContentType(.name)
+            .submitLabel(.done)
+            .focused($focusedField, equals: .displayName)
+            .onSubmit {
+                focusedField = nil
+            }
             .foregroundStyle(.white)
 
             Button {
+                focusedField = nil
                 handleSendOTP()
             } label: {
                 HStack {
@@ -185,10 +207,11 @@ struct AccountSetupSheet: View {
             TextField(
                 "",
                 text: $otpCodeInput,
-                prompt: Text("Mã OTP 6 số").foregroundStyle(Color.secondary)
+                prompt: Text(verbatim: "Mã OTP 6 số").foregroundStyle(Color.secondary)
             )
             .keyboardType(.numberPad)
             .textContentType(.oneTimeCode)
+            .focused($focusedField, equals: .otp)
             .foregroundStyle(.white)
             .onChange(of: otpCodeInput) { _, newValue in
                 let digitsOnly = String(newValue.filter(\.isNumber).prefix(6))
@@ -199,6 +222,7 @@ struct AccountSetupSheet: View {
             }
 
             Button {
+                focusedField = nil
                 handleVerifyOTP()
             } label: {
                 Text("Xác nhận")
@@ -210,13 +234,15 @@ struct AccountSetupSheet: View {
             .tint(.green)
             .disabled(!canVerifyOTP)
 
-            Button {
-                openGmailInbox()
-            } label: {
-                Label("Mở hộp thư Gmail", systemImage: "envelope.open.fill")
-                    .frame(maxWidth: .infinity)
+            if otpSent {
+                Button {
+                    openGmailInbox()
+                } label: {
+                    Label("Mở Gmail để lấy mã OTP", systemImage: "envelope.open.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
             }
-            .buttonStyle(.bordered)
 
             if let localValidationError {
                 Text(localValidationError)
@@ -273,6 +299,7 @@ struct AccountSetupSheet: View {
         Task {
             if await vault.requestOTP(email: emailInput, displayName: displayNameInput) != nil {
                 otpSent = true
+                focusedField = .otp
                 startResendCooldown(seconds: 60)
             }
         }

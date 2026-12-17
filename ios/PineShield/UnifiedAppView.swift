@@ -1593,21 +1593,29 @@ private struct UnifiedSearchOverlay: View {
                 }
 
                 HStack(spacing: 6) {
-                    TextField("Tìm trên YouTube hoặc dán link...", text: $query)
-                        .font(.system(size: 15))
-                        .foregroundStyle(.white)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .focused($isFocused)
-                        .onSubmit { submitSearch() }
+                    TextField(
+                        "",
+                        text: $query,
+                        prompt: Text(verbatim: "Tìm trên YouTube hoặc dán link...").foregroundStyle(Color.secondary)
+                    )
+                    .font(.system(size: 15))
+                    .foregroundStyle(.white)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.search)
+                    .focused($isFocused)
+                    .onSubmit { submitSearch() }
 
                     if !query.isEmpty {
                         Button {
                             query = ""
+                            youtube.clearSearch()
+                            isFocused = true
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundStyle(PineTheme.subtleText)
                         }
+                        .accessibilityLabel("Xóa từ khóa tìm kiếm")
                     }
                 }
                 .padding(.horizontal, 12)
@@ -1616,6 +1624,7 @@ private struct UnifiedSearchOverlay: View {
                 .clipShape(Capsule())
 
                 Button("Tìm") {
+                    isFocused = false
                     submitSearch()
                 }
                 .font(.system(size: 14, weight: .semibold))
@@ -1652,41 +1661,75 @@ private struct UnifiedSearchOverlay: View {
                         .padding(.horizontal, 14)
                     }
 
-                    if youtube.isSearching {
-                        HStack(spacing: 10) {
-                            ProgressView().tint(.white)
-                            Text("Đang tìm trên YouTube...")
-                                .font(.caption)
-                                .foregroundStyle(PineTheme.subtleText)
-                        }
-                        .padding(.horizontal, 14)
-                    }
-
-                    if !localVaultMatches.isEmpty {
-                        Text("Trong Kho 10 GB & Offline")
-                            .font(.subheadline.bold())
-                            .foregroundStyle(PineTheme.emerald)
+                    if trimmed.isEmpty {
+                        searchHistoryAndSuggestionsView
+                    } else {
+                        if youtube.isSearching {
+                            HStack(spacing: 10) {
+                                ProgressView().tint(.white)
+                                Text("Đang tìm trên YouTube...")
+                                    .font(.caption)
+                                    .foregroundStyle(PineTheme.subtleText)
+                            }
                             .padding(.horizontal, 14)
-
-                        ForEach(localVaultMatches) { video in
-                            VaultFeedCard(video: video, queueSource: localVaultMatches, vault: vault)
                         }
-                    }
 
-                    if let err = youtube.errorMessage {
-                        Text(err)
-                            .font(.caption)
-                            .foregroundStyle(.orange)
+                        if !localVaultMatches.isEmpty {
+                            Text("Trong Kho 10 GB & Offline")
+                                .font(.subheadline.bold())
+                                .foregroundStyle(PineTheme.emerald)
+                                .padding(.horizontal, 14)
+
+                            ForEach(localVaultMatches) { video in
+                                VaultFeedCard(video: video, queueSource: localVaultMatches, vault: vault)
+                            }
+                        }
+
+                        if let err = youtube.errorMessage, !youtube.isSearching {
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "magnifyingglass.circle")
+                                        .foregroundStyle(.orange)
+                                    Text(err)
+                                        .font(.caption)
+                                        .foregroundStyle(.orange)
+                                }
+
+                                Button("Thử lại") {
+                                    submitSearch()
+                                }
+                                .font(.caption.bold())
+                                .buttonStyle(.bordered)
+                            }
+                            .padding(14)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(PineTheme.surface)
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
                             .padding(.horizontal, 14)
-                    }
+                        } else if !youtube.isSearching && youtube.searchResults.isEmpty && localVaultMatches.isEmpty && youtube.resolveDirectLink(trimmed) == nil {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("Chưa có kết quả cho \"\(trimmed)\"")
+                                    .font(.subheadline.bold())
+                                    .foregroundStyle(.white)
+                                Text("Bấm \"Tìm\" trên bàn phím hoặc chọn gợi ý từ khóa bên dưới.")
+                                    .font(.caption)
+                                    .foregroundStyle(PineTheme.subtleText)
+                            }
+                            .padding(14)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(PineTheme.surface)
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                            .padding(.horizontal, 14)
+                        }
 
-                    ForEach(youtube.searchResults) { item in
-                        YouTubeFeedCard(
-                            item: item,
-                            service: youtube,
-                            onTap: { onOpenYouTube(item) },
-                            onSaveToPlaylist: { videoToAddToPlaylist = $0 }
-                        )
+                        ForEach(youtube.searchResults) { item in
+                            YouTubeFeedCard(
+                                item: item,
+                                service: youtube,
+                                onTap: { onOpenYouTube(item) },
+                                onSaveToPlaylist: { videoToAddToPlaylist = $0 }
+                            )
+                        }
                     }
                 }
                 .padding(.vertical, 10)
@@ -1697,6 +1740,90 @@ private struct UnifiedSearchOverlay: View {
         .preferredColorScheme(.dark)
         .onAppear {
             isFocused = true
+        }
+    }
+
+    @ViewBuilder
+    private var searchHistoryAndSuggestionsView: some View {
+        if !youtube.recentSearches.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Tìm kiếm gần đây")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(.white)
+                    Spacer()
+                    Button("Xóa tất cả") {
+                        youtube.clearRecentSearches()
+                    }
+                    .font(.caption.bold())
+                    .foregroundStyle(PineTheme.lavenderButton)
+                }
+                .padding(.horizontal, 14)
+
+                ForEach(youtube.recentSearches, id: \.self) { recent in
+                    HStack(spacing: 10) {
+                        Button {
+                            query = recent
+                            isFocused = false
+                            submitSearch()
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "clock.arrow.circlepath")
+                                    .font(.subheadline)
+                                    .foregroundStyle(PineTheme.subtleText)
+                                Text(recent)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                Spacer()
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            youtube.removeRecentSearch(recent)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption)
+                                .foregroundStyle(PineTheme.subtleText)
+                                .frame(width: 28, height: 28)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 4)
+                }
+            }
+        }
+
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Gợi ý tìm kiếm nhanh")
+                .font(.subheadline.bold())
+                .foregroundStyle(.white)
+                .padding(.horizontal, 14)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(YouTubeService.suggestedSearchKeywords, id: \.self) { keyword in
+                        Button {
+                            query = keyword
+                            isFocused = false
+                            submitSearch()
+                        } label: {
+                            Text(keyword)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(PineTheme.pill)
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 14)
+            }
         }
     }
 

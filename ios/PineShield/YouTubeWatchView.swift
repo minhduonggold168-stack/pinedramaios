@@ -8,6 +8,8 @@ struct YouTubeWatchOverlay: View {
     let bottomDockClearance: CGFloat
 
     @State private var isFullscreen = false
+    @State private var showFullscreenControls = true
+    @State private var hideControlsTask: Task<Void, Never>?
     @State private var isScrubbing = false
     @State private var scrubValue: Double = 0
     @State private var isDescriptionExpanded = false
@@ -73,15 +75,21 @@ struct YouTubeWatchOverlay: View {
                     }
 
                     // Single persistent WKWebView kept alive across Expanded <-> Mini <-> Fullscreen.
+                    // Hit-testing disabled so users interact cleanly via native SwiftUI controls without
+                    // triggering YouTube's corner logo, share links, or suggested pause overlays.
                     YouTubeEmbedWebView(videoID: item.id, controller: playerController)
                         .frame(width: videoW, height: videoH)
                         .clipShape(RoundedRectangle(cornerRadius: isMinimized ? 8 : 0))
-                        .allowsHitTesting(!isMinimized)
+                        .allowsHitTesting(false)
                         .offset(x: videoX, y: videoY)
 
+                    if !isMinimized && !isFullscreen {
+                        expandedVideoTouchAndStatusLayer(width: videoW, height: videoH)
+                            .offset(x: videoX, y: videoY)
+                    }
+
                     if isFullscreen {
-                        fullscreenOverlayControls
-                            .frame(width: w, height: h)
+                        fullscreenOverlayControls(for: item, width: w, height: h)
                     }
                 }
             }
@@ -90,12 +98,24 @@ struct YouTubeWatchOverlay: View {
             }
             .onAppear {
                 wireOnEnded()
+                syncActiveController(for: item)
             }
             .onChange(of: item.id) { _, _ in
                 isDescriptionExpanded = false
+                syncActiveController(for: item)
+            }
+            .onChange(of: isFullscreen) { _, fullscreen in
+                if fullscreen {
+                    showFullscreenControls = true
+                    scheduleAutoHideFullscreenControls()
+                } else {
+                    hideControlsTask?.cancel()
+                }
             }
             .onDisappear {
                 setSleepTimer(minutes: 0)
+                hideControlsTask?.cancel()
+                clearActiveController()
             }
         }
     }
@@ -595,66 +615,267 @@ struct YouTubeWatchOverlay: View {
         }
     }
 
-    private var fullscreenOverlayControls: some View {
-        VStack {
-            HStack {
-                Spacer()
-                Button {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        isFullscreen = false
+    @ViewBuilder
+    private func expandedVideoTouchAndStatusLayer(width: CGFloat, height: CGFloat) -> some View {
+        ZStack {
+            Color.clear
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    if playerController.playerErrorMessage == nil {
+                        playerController.togglePlayPause()
                     }
-                } label: {
-                    Image(systemName: "arrow.down.right.and.arrow.up.left")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(.white)
-                        .padding(10)
-                        .background(Color.black.opacity(0.65))
-                        .clipShape(Circle())
-                }
-                .accessibilityLabel("Thoát toàn màn hình")
-            }
-            .padding()
-
-            Spacer()
-
-            HStack(spacing: 22) {
-                Button {
-                    playerController.seekBy(-10)
-                } label: {
-                    Image(systemName: "gobackward.10")
-                        .font(.title2)
-                        .foregroundStyle(.white)
                 }
 
-                Button {
-                    playerController.togglePlayPause()
-                } label: {
-                    Image(systemName: playerController.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                        .font(.system(size: 46))
-                        .foregroundStyle(.white)
-                }
-
-                Button {
-                    playerController.seekBy(10)
-                } label: {
-                    Image(systemName: "goforward.10")
-                        .font(.title2)
-                        .foregroundStyle(.white)
-                }
-
-                Button {
-                    playerController.toggleMute()
-                } label: {
-                    Image(systemName: playerController.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+            if let errorMessage = playerController.playerErrorMessage {
+                VStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
                         .font(.title3)
+                        .foregroundStyle(.orange)
+                    Text(errorMessage)
+                        .font(.caption.weight(.medium))
                         .foregroundStyle(.white)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 16)
+                    Button("Thử lại") {
+                        playerController.reloadCurrentVideo()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(PineTheme.lavenderButton)
+                    .foregroundStyle(.black)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color.black.opacity(0.84))
+            } else if playerController.isBuffering && !playerController.isPlaying {
+                ProgressView()
+                    .tint(.white)
+                    .padding(12)
+                    .background(Color.black.opacity(0.55), in: Circle())
+                    .allowsHitTesting(false)
+            }
+        }
+        .frame(width: width, height: height)
+    }
+
+    private func fullscreenOverlayControls(for item: YouTubeVideoItem, width: CGFloat, height: CGFloat) -> some View {
+        let maxDur = max(playerController.duration, 1.0)
+        let displayedTime = isScrubbing ? scrubValue : min(playerController.currentTime, maxDur)
+
+        return ZStack {
+            Color.clear
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        showFullscreenControls.toggle()
+                    }
+                    if showFullscreenControls {
+                        scheduleAutoHideFullscreenControls()
+                    } else {
+                        hideControlsTask?.cancel()
+                    }
+                }
+
+            if let errorMessage = playerController.playerErrorMessage {
+                VStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.title2)
+                        .foregroundStyle(.orange)
+                    Text(errorMessage)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.white)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+                    HStack(spacing: 12) {
+                        Button("Thử lại") {
+                            playerController.reloadCurrentVideo()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        Button("Thoát toàn màn hình") {
+                            isFullscreen = false
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color.black.opacity(0.85))
+            } else if showFullscreenControls {
+                VStack(spacing: 0) {
+                    // Top bar
+                    HStack(spacing: 12) {
+                        Text(item.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+
+                        Spacer()
+
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                isFullscreen = false
+                            }
+                        } label: {
+                            Image(systemName: "arrow.down.right.and.arrow.up.left")
+                                .font(.system(size: 16, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(10)
+                                .background(Color.black.opacity(0.65))
+                                .clipShape(Circle())
+                        }
+                        .accessibilityLabel("Thoát toàn màn hình")
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.top, 16)
+                    .padding(.bottom, 10)
+                    .background(
+                        LinearGradient(
+                            colors: [Color.black.opacity(0.78), Color.clear],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+
+                    Spacer()
+
+                    // Center transport controls (never overlaps bottom YouTube watermark/shelf)
+                    HStack(spacing: 34) {
+                        Button {
+                            playerController.seekBy(-10)
+                            scheduleAutoHideFullscreenControls()
+                        } label: {
+                            Image(systemName: "gobackward.10")
+                                .font(.system(size: 28, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .padding(12)
+                                .background(Color.black.opacity(0.5))
+                                .clipShape(Circle())
+                        }
+
+                        Button {
+                            playerController.togglePlayPause()
+                            scheduleAutoHideFullscreenControls()
+                        } label: {
+                            Image(systemName: playerController.isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                                .font(.system(size: 56))
+                                .foregroundStyle(.white)
+                                .shadow(color: .black.opacity(0.65), radius: 8)
+                        }
+
+                        Button {
+                            playerController.seekBy(10)
+                            scheduleAutoHideFullscreenControls()
+                        } label: {
+                            Image(systemName: "goforward.10")
+                                .font(.system(size: 28, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .padding(12)
+                                .background(Color.black.opacity(0.5))
+                                .clipShape(Circle())
+                        }
+                    }
+
+                    Spacer()
+
+                    // Dedicated opaque bottom dock for scrubber, time, mute, speed, PiP
+                    VStack(spacing: 6) {
+                        Slider(
+                            value: Binding(
+                                get: { displayedTime },
+                                set: { scrubValue = $0 }
+                            ),
+                            in: 0...maxDur,
+                            onEditingChanged: { editing in
+                                if editing {
+                                    scrubValue = playerController.currentTime
+                                    isScrubbing = true
+                                    hideControlsTask?.cancel()
+                                } else {
+                                    isScrubbing = false
+                                    playerController.seekTo(scrubValue)
+                                    scheduleAutoHideFullscreenControls()
+                                }
+                            }
+                        )
+                        .tint(PineTheme.crimson)
+
+                        HStack(spacing: 16) {
+                            Text("\(VaultPlaybackManager.formatTime(displayedTime)) / \(VaultPlaybackManager.formatTime(playerController.duration))")
+                                .font(.system(size: 12, weight: .medium).monospacedDigit())
+                                .foregroundStyle(.white.opacity(0.9))
+
+                            Spacer()
+
+                            Menu {
+                                ForEach(YouTubePlayerController.supportedRates, id: \.self) { rate in
+                                    Button {
+                                        playerController.setPlaybackRate(rate)
+                                        scheduleAutoHideFullscreenControls()
+                                    } label: {
+                                        HStack {
+                                            Text(formatRate(rate))
+                                            if abs(playerController.playbackRate - rate) < 0.01 {
+                                                Image(systemName: "checkmark")
+                                            }
+                                        }
+                                    }
+                                }
+                            } label: {
+                                Text(formatRate(playerController.playbackRate))
+                                    .font(.system(size: 12, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(Color.white.opacity(0.16))
+                                    .clipShape(Capsule())
+                            }
+
+                            Button {
+                                playerController.toggleMute()
+                                scheduleAutoHideFullscreenControls()
+                            } label: {
+                                Image(systemName: playerController.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                                    .font(.system(size: 17, weight: .medium))
+                                    .foregroundStyle(playerController.isMuted ? PineTheme.crimson : .white)
+                            }
+
+                            Button {
+                                playerController.requestPictureInPicture()
+                            } label: {
+                                Image(systemName: "pip.enter")
+                                    .font(.system(size: 17, weight: .medium))
+                                    .foregroundStyle(.white)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.top, 10)
+                    .padding(.bottom, 16)
+                    .background(Color.black.opacity(0.88))
                 }
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 12)
-            .background(Color.black.opacity(0.65))
-            .clipShape(Capsule())
-            .padding(.bottom, 26)
+        }
+        .frame(width: width, height: height)
+    }
+
+    private func syncActiveController(for item: YouTubeVideoItem) {
+        VaultPlaybackManager.shared.activeYouTubeController = playerController
+        playerController.setActiveMetadata(title: item.title, channel: item.channelTitle)
+    }
+
+    private func clearActiveController() {
+        if VaultPlaybackManager.shared.activeYouTubeController === playerController {
+            VaultPlaybackManager.shared.activeYouTubeController = nil
+        }
+        playerController.clearNowPlaying()
+    }
+
+    private func scheduleAutoHideFullscreenControls() {
+        hideControlsTask?.cancel()
+        hideControlsTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            if !Task.isCancelled && isFullscreen && playerController.isPlaying && !isScrubbing {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    showFullscreenControls = false
+                }
+            }
         }
     }
 
@@ -674,6 +895,9 @@ struct YouTubeWatchOverlay: View {
 
     private func closePlayer() {
         setSleepTimer(minutes: 0)
+        hideControlsTask?.cancel()
+        playerController.pause()
+        clearActiveController()
         isFullscreen = false
         isMinimized = false
         activeVideo = nil

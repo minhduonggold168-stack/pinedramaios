@@ -688,11 +688,11 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
         self.assertIn("isValidGmailAddress", vault_svc)
 
         vault_view = (REPO_ROOT / "ios" / "PineShield" / "VaultView.swift").read_text(encoding="utf-8")
-        for sym in ("oneTimeCode", "Mở hộp thư Gmail", "Gửi mã xác thực 6 số"):
+        for sym in ("oneTimeCode", "Mở Gmail để lấy mã OTP", "Gửi mã xác thực 6 số", "Text(verbatim:", "@FocusState"):
             self.assertIn(sym, vault_view)
 
         playback_mgr = (REPO_ROOT / "ios" / "PineShield" / "VaultPlaybackManager.swift").read_text(encoding="utf-8")
-        for sym in ("MPNowPlayingInfoCenter", "MPRemoteCommandCenter", "AVAudioSession", "playImmediately(atRate:"):
+        for sym in ("MPNowPlayingInfoCenter", "MPRemoteCommandCenter", "AVAudioSession", "playImmediately(atRate:", "activeYouTubeController"):
             self.assertIn(sym, playback_mgr)
 
         offline_store = (REPO_ROOT / "ios" / "PineShield" / "OfflineVideoStore.swift").read_text(encoding="utf-8")
@@ -711,17 +711,42 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
             "subscribedChannels",
             "media:description",
             "fetchChannelAvatars",
+            "recentSearches",
+            "ytInitialData",
+            "suggestedSearchKeywords",
         ):
             self.assertIn(sym, yt_svc)
 
         yt_embed = (REPO_ROOT / "ios" / "PineShield" / "YouTubeEmbedPlayerView.swift").read_text(encoding="utf-8")
-        for sym in ("iframe_api", "WeakScriptMessageHandler", "controls: 0", "iv_load_policy: 3", "fs: 0", "disablekb: 1"):
+        for sym in (
+            "iframe_api",
+            "WeakScriptMessageHandler",
+            "controls: 0",
+            "iv_load_policy: 3",
+            "fs: 0",
+            "disablekb: 1",
+            "modestbranding: 1",
+            "isCompilingRules",
+            "onError",
+            "MPNowPlayingInfoCenter",
+            "let controller: YouTubePlayerController",
+        ):
             self.assertIn(sym, yt_embed)
         self.assertNotIn("visibilityState", yt_embed)
         self.assertNotIn("visibilitychange", yt_embed)
 
         yt_watch = (REPO_ROOT / "ios" / "PineShield" / "YouTubeWatchView.swift").read_text(encoding="utf-8")
-        for sym in ("YouTubeWatchOverlay", "isDescriptionExpanded", '"Thích"', '"Lưu"', '"Xem sau"', '"Hẹn tắt"', '"Tốc độ"'):
+        for sym in (
+            "YouTubeWatchOverlay",
+            "isDescriptionExpanded",
+            "showFullscreenControls",
+            "reloadCurrentVideo",
+            '"Thích"',
+            '"Lưu"',
+            '"Xem sau"',
+            '"Hẹn tắt"',
+            '"Tốc độ"',
+        ):
             self.assertIn(sym, yt_watch)
         self.assertNotIn("Tắt màn hình YouTube sẽ tự tạm dừng", yt_watch)
         self.assertNotIn("youtube-nocookie.com", yt_watch)

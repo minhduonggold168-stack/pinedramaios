@@ -58,6 +58,8 @@ final class VaultPlaybackManager: ObservableObject {
     @Published var duration: Double = 0
     @Published var sleepRemainingSeconds: Int = 0
 
+    weak var activeYouTubeController: YouTubePlayerController?
+
     private var timeObserverToken: Any?
     private var endObserver: NSObjectProtocol?
     private var interruptionObserver: NSObjectProtocol?
@@ -249,7 +251,9 @@ final class VaultPlaybackManager: ObservableObject {
     func pause() {
         player.pause()
         isPlaying = false
-        updateNowPlayingInfo()
+        if currentEntry != nil {
+            updateNowPlayingInfo()
+        }
     }
 
     func togglePlayPause() {
@@ -271,7 +275,11 @@ final class VaultPlaybackManager: ObservableObject {
         currentTime = 0
         duration = 0
         setSleepTimer(minutes: 0)
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        if activeYouTubeController == nil {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        } else {
+            activeYouTubeController?.updateNowPlayingInfo(force: true)
+        }
     }
 
     func nextTrack() {
@@ -529,7 +537,12 @@ final class VaultPlaybackManager: ObservableObject {
         center.playCommand.isEnabled = true
         center.playCommand.addTarget { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.play()
+                guard let self else { return }
+                if self.currentEntry != nil {
+                    self.play()
+                } else {
+                    self.activeYouTubeController?.play()
+                }
             }
             return .success
         }
@@ -537,7 +550,12 @@ final class VaultPlaybackManager: ObservableObject {
         center.pauseCommand.isEnabled = true
         center.pauseCommand.addTarget { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.pause()
+                guard let self else { return }
+                if self.currentEntry != nil {
+                    self.pause()
+                } else {
+                    self.activeYouTubeController?.pause()
+                }
             }
             return .success
         }
@@ -545,7 +563,12 @@ final class VaultPlaybackManager: ObservableObject {
         center.togglePlayPauseCommand.isEnabled = true
         center.togglePlayPauseCommand.addTarget { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.togglePlayPause()
+                guard let self else { return }
+                if self.currentEntry != nil {
+                    self.togglePlayPause()
+                } else {
+                    self.activeYouTubeController?.togglePlayPause()
+                }
             }
             return .success
         }
@@ -567,21 +590,31 @@ final class VaultPlaybackManager: ObservableObject {
         }
 
         center.skipForwardCommand.isEnabled = true
-        center.skipForwardCommand.preferredIntervals = [15]
+        center.skipForwardCommand.preferredIntervals = [10, 15]
         center.skipForwardCommand.addTarget { [weak self] event in
-            let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 15
+            let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 10
             Task { @MainActor [weak self] in
-                self?.skip(by: interval)
+                guard let self else { return }
+                if self.currentEntry != nil {
+                    self.skip(by: interval)
+                } else {
+                    self.activeYouTubeController?.seekBy(interval)
+                }
             }
             return .success
         }
 
         center.skipBackwardCommand.isEnabled = true
-        center.skipBackwardCommand.preferredIntervals = [15]
+        center.skipBackwardCommand.preferredIntervals = [10, 15]
         center.skipBackwardCommand.addTarget { [weak self] event in
-            let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 15
+            let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 10
             Task { @MainActor [weak self] in
-                self?.skip(by: -interval)
+                guard let self else { return }
+                if self.currentEntry != nil {
+                    self.skip(by: -interval)
+                } else {
+                    self.activeYouTubeController?.seekBy(-interval)
+                }
             }
             return .success
         }
@@ -593,7 +626,12 @@ final class VaultPlaybackManager: ObservableObject {
             }
             let position = posEvent.positionTime
             Task { @MainActor [weak self] in
-                self?.seek(to: position)
+                guard let self else { return }
+                if self.currentEntry != nil {
+                    self.seek(to: position)
+                } else {
+                    self.activeYouTubeController?.seekTo(position)
+                }
             }
             return .success
         }
@@ -605,7 +643,11 @@ final class VaultPlaybackManager: ObservableObject {
         remoteCenter.previousTrackCommand.isEnabled = currentEntry != nil
 
         guard let video = currentVideo else {
-            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            if let yt = activeYouTubeController {
+                yt.updateNowPlayingInfo(force: true)
+            } else {
+                MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            }
             return
         }
 
