@@ -661,6 +661,7 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
             "ios/PineShield/YouTubeService.swift",
             "ios/PineShield/YouTubeEmbedPlayerView.swift",
             "ios/PineShield/YouTubeLiteView.swift",
+            "ios/PineShield/UnifiedAppView.swift",
             "ios/PinePlayLite/PinePlayLiteApp.swift",
         ]
         for rel in expected_ios:
@@ -669,7 +670,7 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
 
         # Every Swift file across ios/ must avoid invalid `\$` string escapes.
         swift_files = list((REPO_ROOT / "ios").rglob("*.swift"))
-        self.assertGreaterEqual(len(swift_files), 15)
+        self.assertGreaterEqual(len(swift_files), 16)
         for swift_path in swift_files:
             self.assertNotIn(r"\$", swift_path.read_text(encoding="utf-8"), msg=f"Invalid Swift escape in {swift_path}")
 
@@ -693,6 +694,17 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
         self.assertIn("iframe_api", yt_embed)
         self.assertIn("WeakScriptMessageHandler", yt_embed)
 
+        unified_view = (REPO_ROOT / "ios" / "PineShield" / "UnifiedAppView.swift").read_text(encoding="utf-8")
+        for sym in (
+            "UnifiedAppRootView",
+            "UnifiedHomeView",
+            "UnifiedLibraryView",
+            "UnifiedSettingsView",
+            "PINESHIELD_TUNNEL",
+            "pineshield-adguard.mobileconfig",
+        ):
+            self.assertIn(sym, unified_view)
+
         for plist_rel in ("ios/PineShield/Info.plist", "ios/PinePlayLite/Info.plist"):
             info_plist = plistlib.loads((REPO_ROOT / plist_rel).read_bytes())
             self.assertIn("audio", info_plist.get("UIBackgroundModes", []))
@@ -706,6 +718,7 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
         project_yml = (REPO_ROOT / "ios" / "project.yml").read_text(encoding="utf-8")
         self.assertIn("PinePlayLite:", project_yml)
         self.assertIn("com.pineshield.lite", project_yml)
+        self.assertIn("PINESHIELD_TUNNEL", project_yml)
         self.assertIn("excludes:", project_yml)
 
         ios_workflow = (REPO_ROOT / ".github" / "workflows" / "ios-build.yml").read_text(encoding="utf-8")

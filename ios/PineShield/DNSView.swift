@@ -1,35 +1,44 @@
 import SwiftUI
 
 struct DNSView: View {
+    var embeddedInNavigation: Bool = false
     @StateObject private var controller = TunnelController()
     @State private var newAllowDomain = ""
     @State private var probeDomain = "ads.tiktok.com"
     @State private var probeResult: DomainMatchResult?
 
     var body: some View {
-        NavigationStack {
-            List {
-                statusSection
-                modeSection
-                testerSection
-                allowlistSection
-                recentLogsSection
-                transparencySection
+        if embeddedInNavigation {
+            dnsListContent
+        } else {
+            NavigationStack {
+                dnsListContent
             }
-            .navigationTitle("PineShield DNS")
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        controller.refreshStats()
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    .accessibilityLabel("Làm mới thống kê")
+        }
+    }
+
+    private var dnsListContent: some View {
+        List {
+            statusSection
+            modeSection
+            testerSection
+            allowlistSection
+            recentLogsSection
+            transparencySection
+        }
+        .navigationTitle(embeddedInNavigation ? "Chi tiết lọc DNS" : "PineShield DNS")
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    controller.refreshStats()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
                 }
+                .accessibilityLabel("Làm mới thống kê")
             }
-            .onAppear {
-                controller.refreshStats()
-            }
+        }
+        .onAppear {
+            controller.refreshStats()
         }
     }
 

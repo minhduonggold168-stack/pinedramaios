@@ -38,22 +38,17 @@
 
 ---
 
-## Phần 4: Hai bản App iOS (`PinePlay Lite` & `PineShield`) và TestFlight Public Link
+## Phần 4: Trải nghiệm App iOS hợp nhất (All-in-One 3 Tab gọn nhẹ) & Chữ ký số
 
-Thư mục [`ios/`](ios/) biên dịch ra **2 ứng dụng riêng biệt** (target `iOS 18.0+`, chạy trọn iOS 18, 26, 27):
+Thư mục [`ios/`](ios/) sử dụng **một giao diện hợp nhất duy nhất** ([`UnifiedAppView.swift`](ios/PineShield/UnifiedAppView.swift)) cho cả 2 bản build (target `iOS 18.0+`, hỗ trợ trọn iOS 18, 26, 27) gồm 3 Tab tối giản:
 
-### 1. `PinePlay Lite` (`PinePlay-Lite-unsigned.ipa`) — **Khuyên dùng cho sideload miễn phí & TestFlight**
-- Gồm **2 Tab** (*Kho Video* + *YouTube Lite*), hoàn toàn **không chứa** `NetworkExtension` nên cài được ngay bằng **Apple ID miễn phí** (qua AltStore, SideStore hoặc Sideloadly).
-- **Kho Video phát nền như Spotify:**
-  - Tiếp tục phát âm thanh khi khóa màn hình hoặc chuyển sang app khác (`AVAudioSession .playback` + tách video layer khi xuống nền theo chuẩn Apple QA1668).
-  - Điều khiển ngay trên **Màn hình khóa, Trung tâm điều khiển & tai nghe AirPods** (`MPNowPlayingInfoCenter` + `MPRemoteCommandCenter`: Play/Pause, Next/Previous, tua ±15s, kéo thanh thời gian).
-  - **Mini-Player nổi**, **Danh sách phát tiếp (Queue)**, **Chế độ Chỉ nghe Audio** (tắt track hình để siêu tiết kiệm pin), **Lặp 1 bài / Lặp tất cả**, **Tốc độ 0.5x–2.0x**, **Hẹn giờ tắt ngủ**, và **Tải xem Offline** lưu trực tiếp vào máy.
-- **YouTube Lite nâng cấp:**
-  - Hỗ trợ **nhiều Playlist cá nhân**, **Hàng đợi xem tiếp (Watch Queue)** tự chuyển bài khi đang mở app, **Tốc độ 0.5x–2.0x**, tua **±10s**, **Hẹn giờ tắt** (tự đóng WebView để giải phóng RAM/pin), tích hợp chính thức `YouTube IFrame Player API` qua `youtube-nocookie.com`.
+1. **Trang chủ (`PinePlay`):** 1 thanh tìm kiếm/mở link YouTube chung, nút tải video lên nhanh, chế độ lướt dọc 0% quảng cáo, danh sách video Offline/Kho của bạn và video YouTube vừa xem.
+2. **Thư viện:** 1 nơi duy nhất với bộ lọc chip ngang (*Kho 10GB · Offline · Playlist · Hàng đợi · Yêu thích · Lịch sử*), phát nền khi tắt màn hình như Spotify (`AVAudioSession` + `MPNowPlayingInfoCenter` + Mini-Player nổi + hẹn giờ ngủ + 0.5x–2.0x) và chuyển bài YouTube Lite từ Hàng đợi/Playlist.
+3. **Cài đặt:** cấu hình 1 lần tài khoản Gmail 10 GB, bộ nhớ Offline, API Key YouTube (tùy chọn), và nút **cài hồ sơ lọc DNS 1 chạm qua Safari** (cộng thêm công tắc `NEPacketTunnelProvider` tích hợp khi bật `PINESHIELD_TUNNEL`).
 
-### 2. `PineShield` (`PineShield-unsigned.ipa`) — Bản Full 3 Tab
-- Bao gồm toàn bộ tính năng của `PinePlay Lite` **cộng thêm Tab 3: Lọc DNS (`NEPacketTunnelProvider`)**.
-- Yêu cầu tài khoản Apple Developer trả phí ($99/năm) để cấp quyền `NetworkExtension`.
+Hai file `.ipa` xuất ra từ [`ios-build.yml`](.github/workflows/ios-build.yml):
+- **`PinePlay-Lite-unsigned.ipa` (Khuyên dùng cho sideload miễn phí & TestFlight):** Gồm đầy đủ giao diện hợp nhất 3 Tab ở trên (kể cả cài DNS 1 chạm qua Safari), bỏ quyền `NetworkExtension` trả phí để cài được ngay bằng **Apple ID miễn phí** (AltStore / SideStore / Sideloadly).
+- **`PineShield-unsigned.ipa` (Full):** Gồm toàn bộ giao diện hợp nhất + extension `NEPacketTunnelProvider` tích hợp (yêu cầu chứng chỉ Apple Developer trả phí).
 
 ### Cách chia sẻ công khai cho người khác tải trực tiếp (TestFlight / Enterprise / Sideload)
 - **Chưa có chứng chỉ trả phí ($0):** Workflow [`.github/workflows/ios-build.yml`](.github/workflows/ios-build.yml) tự xuất sẵn cả `PinePlay-Lite-unsigned.ipa` và `PineShield-unsigned.ipa` lên GitHub Releases. Người dùng khác có thể tự sideload `PinePlay-Lite-unsigned.ipa` bằng AltStore / SideStore / Sideloadly với Apple ID miễn phí (tối đa 3 app / Apple ID miễn phí).

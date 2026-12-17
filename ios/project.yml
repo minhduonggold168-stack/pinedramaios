@@ -26,6 +26,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.pineshield.dns
         GENERATE_INFOPLIST_FILE: NO
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) PINESHIELD_TUNNEL"
     dependencies:
       - target: PineShieldTunnel
         embed: true
