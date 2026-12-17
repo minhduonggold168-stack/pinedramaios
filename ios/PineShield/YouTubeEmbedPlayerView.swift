@@ -156,9 +156,13 @@ final class YouTubePlayerController: ObservableObject {
     func activatePlaybackSession() {
         let session = AVAudioSession.sharedInstance()
         if !audioSessionConfigured || session.category != .playback {
-            try? session.setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay])
-            try? session.setActive(true)
-            audioSessionConfigured = true
+            do {
+                try session.setCategory(.playback, mode: .moviePlayback)
+                try session.setActive(true)
+                audioSessionConfigured = true
+            } catch {
+                audioSessionConfigured = false
+            }
         }
     }
 }
@@ -322,10 +326,13 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
         let initialRate = controller.playbackRate
 
         if context.coordinator.rulesApplied {
-            controller.playerErrorMessage = nil
-            controller.isBuffering = true
-            controller.currentTime = 0
-            controller.duration = 0
+            Task { @MainActor [weak ctrl = controller] in
+                guard let ctrl else { return }
+                ctrl.playerErrorMessage = nil
+                ctrl.isBuffering = true
+                ctrl.currentTime = 0
+                ctrl.duration = 0
+            }
             if context.coordinator.playerReady {
                 context.coordinator.loadedVideoID = videoID
                 uiView.evaluateJavaScript("window.pineYTLoadVideo && window.pineYTLoadVideo('\(videoID)', \(initialRate));")
@@ -339,8 +346,11 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
             return
         }
         context.coordinator.isCompilingRules = true
-        controller.isBuffering = true
-        controller.playerErrorMessage = nil
+        Task { @MainActor [weak ctrl = controller] in
+            guard let ctrl else { return }
+            ctrl.isBuffering = true
+            ctrl.playerErrorMessage = nil
+        }
 
         WKContentRuleListStore.default().compileContentRuleList(
             forIdentifier: YouTubeContentRules.identifier,
@@ -357,7 +367,7 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
                     Self.loadEmbedHTML(
                         in: uiView,
                         videoID: targetID,
-                        initialRate: controller.playbackRate,
+                        initialRate: initialRate,
                         coordinator: context.coordinator
                     )
                 }

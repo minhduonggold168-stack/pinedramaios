@@ -356,7 +356,7 @@ final class YouTubeService: ObservableObject {
         return trimmed.range(of: "^[A-Za-z0-9_-]{11}$", options: .regularExpression) != nil
     }
 
-    static func extractVideoID(from rawInput: String) -> String? {
+    nonisolated static func extractVideoID(from rawInput: String) -> String? {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         if isValidVideoID(trimmed) {
             return trimmed
@@ -919,7 +919,7 @@ final class YouTubeService: ObservableObject {
         return items.filter { seen.insert($0.id).inserted }
     }
 
-    private enum SearchFetchResult {
+    private enum SearchFetchResult: Sendable {
         case success([YouTubeVideoItem])
         case failure(String)
     }
