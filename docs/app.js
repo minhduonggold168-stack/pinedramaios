@@ -6,9 +6,8 @@
   const GITHUB_RELEASES_PAGE =
     "https://github.com/minhduonggold168-stack/pinedramaios/releases/latest";
 
-  // TODO: Dán URL endpoint `/config` của Cloudflare Worker `pineplay-bridge` sau khi deploy thư mục `bridge/`.
-  // Ví dụ: "https://pineplay-bridge.<subdomain-cua-ban>.workers.dev/config"
-  const BRIDGE_CONFIG_URL = "";
+  // URL endpoint `/config` của Cloudflare Worker `pineplay-bridge`.
+  const BRIDGE_CONFIG_URL = "https://pineplay-bridge.minhduonggold168.workers.dev/config";
 
   const STATE = {
     allowlist: new Set(),

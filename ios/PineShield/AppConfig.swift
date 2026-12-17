@@ -1,9 +1,8 @@
 import Foundation
 
 enum AppConfig {
-    /// TODO: Dán URL endpoint `/config` của Cloudflare Worker `pineplay-bridge` sau khi deploy thư mục `bridge/`.
-    /// Ví dụ: "https://pineplay-bridge.<subdomain-cua-ban>.workers.dev/config"
-    static let BRIDGE_CONFIG_URL = ""
+    /// URL endpoint `/config` của Cloudflare Worker `pineplay-bridge`.
+    static let BRIDGE_CONFIG_URL = "https://pineplay-bridge.minhduonggold168.workers.dev/config"
 
     /// URL máy chủ PineVault mặc định (nếu không dùng trạm điều phối PinePlay Bridge).
     /// Để trống nếu lấy động từ BRIDGE_CONFIG_URL hoặc nhập trong Cài đặt → Cấu hình nâng cao.

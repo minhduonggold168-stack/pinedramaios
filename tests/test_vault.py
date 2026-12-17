@@ -864,7 +864,10 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
         self.assertIn("start_pinevault.ps1", bat)
 
         app_cfg = (REPO_ROOT / "ios" / "PineShield" / "AppConfig.swift").read_text(encoding="utf-8")
-        self.assertIn('static let BRIDGE_CONFIG_URL = ""', app_cfg)
+        self.assertIn(
+            'static let BRIDGE_CONFIG_URL = "https://pineplay-bridge.minhduonggold168.workers.dev/config"',
+            app_cfg,
+        )
         self.assertIn("bridgeConfigURL", app_cfg)
 
         vault_svc = (REPO_ROOT / "ios" / "PineShield" / "VaultService.swift").read_text(encoding="utf-8")
@@ -911,7 +914,10 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
             self.assertIn(sym, docs_html)
 
         docs_js = (REPO_ROOT / "docs" / "app.js").read_text(encoding="utf-8")
-        self.assertIn('const BRIDGE_CONFIG_URL = "";', docs_js)
+        self.assertIn(
+            'const BRIDGE_CONFIG_URL = "https://pineplay-bridge.minhduonggold168.workers.dev/config";',
+            docs_js,
+        )
         self.assertIn("setupVaultStatusChecker", docs_js)
 
 
