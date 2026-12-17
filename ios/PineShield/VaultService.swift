@@ -1,14 +1,56 @@
+import AuthenticationServices
 import Foundation
 import PhotosUI
+import Security
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct VaultQuota: Codable, Equatable, Sendable {
     let usedBytes: Int64
+    let reservedBytes: Int64?
+    let activeUploads: Int?
     let limitBytes: Int64
     let remainingBytes: Int64
     let videoCount: Int
     let percentUsed: Double
+}
+
+struct VaultUser: Codable, Equatable, Sendable {
+    let id: String
+    let email: String
+    let displayName: String
+    let plan: String
+    let quotaBytes: Int64
+}
+
+struct VaultAuthConfig: Codable, Equatable, Sendable {
+    let googleEnabled: Bool
+    let otpEnabled: Bool
+    let allowedDomains: [String]
+    let defaultUserQuotaGb: Int
+    let globalQuotaGb: Int
+    let chunkSizeMb: Int
+}
+
+struct VaultAuthMeResponse: Codable {
+    let authenticated: Bool
+    let user: VaultUser?
+    let quota: VaultQuota?
+}
+
+struct OTPRequestResponse: Codable {
+    let ok: Bool
+    let email: String
+    let expiresInSeconds: Int
+    let devOtpPreview: String?
+}
+
+struct OTPVerifyResponse: Codable {
+    let ok: Bool
+    let token: String
+    let user: VaultUser
+    let quota: VaultQuota
 }
 
 struct VaultVideoItem: Codable, Identifiable, Equatable, Sendable {
@@ -78,6 +120,7 @@ enum VaultClientError: LocalizedError {
     case invalidServerURL
     case missingFileSize
     case quotaExceeded
+    case authCanceledOrFailed(String)
     case serverError(String)
 
     var errorDescription: String? {
@@ -87,9 +130,112 @@ enum VaultClientError: LocalizedError {
         case .missingFileSize:
             return "Không đọc được kích thước file video."
         case .quotaExceeded:
-            return "Kho lưu trữ đã đầy hạn mức 100 GB."
+            return "Không đủ dung lượng trong gói 10 GB miễn phí của tài khoản."
+        case .authCanceledOrFailed(let msg):
+            return msg
         case .serverError(let message):
             return message
+        }
+    }
+}
+
+enum KeychainTokenStore {
+    private static let service = "com.pineshield.dns.pinevault"
+    private static let account = "session_jwt"
+
+    static func saveToken(_ token: String) {
+        guard let data = token.data(using: .utf8) else { return }
+        clearToken()
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecValueData as String: data
+        ]
+        SecItemAdd(query as CFDictionary, nil)
+    }
+
+    static func loadToken() -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess, let data = item as? Data else {
+            return nil
+        }
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func clearToken() {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+}
+
+@MainActor
+final class GoogleWebAuthCoordinator: NSObject, ASWebAuthenticationPresentationContextProviding {
+    private var activeSession: ASWebAuthenticationSession?
+
+    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        for scene in scenes where scene.activationState == .foregroundActive {
+            if let window = scene.windows.first(where: { $0.isKeyWindow }) ?? scene.windows.first {
+                return window
+            }
+        }
+        return scenes.first?.windows.first ?? ASPresentationAnchor()
+    }
+
+    func authenticate(startURL: URL) async throws -> String {
+        try await withCheckedThrowingContinuation { continuation in
+            let session = ASWebAuthenticationSession(
+                url: startURL,
+                callbackURLScheme: "pineshield"
+            ) { [weak self] callbackURL, error in
+                Task { @MainActor [weak self] in
+                    self?.activeSession = nil
+                }
+                if let error {
+                    continuation.resume(
+                        throwing: VaultClientError.authCanceledOrFailed(
+                            "Đăng nhập Google đã bị hủy hoặc gặp lỗi: \(error.localizedDescription)"
+                        )
+                    )
+                    return
+                }
+                guard let callbackURL,
+                      let comps = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false),
+                      let token = comps.queryItems?.first(where: { $0.name == "token" })?.value,
+                      !token.isEmpty else {
+                    continuation.resume(
+                        throwing: VaultClientError.authCanceledOrFailed(
+                            "Không nhận được mã phiên đăng nhập từ Google."
+                        )
+                    )
+                    return
+                }
+                continuation.resume(returning: token)
+            }
+            session.presentationContextProvider = self
+            session.prefersEphemeralWebBrowserSession = false
+            self.activeSession = session
+            if !session.start() {
+                self.activeSession = nil
+                continuation.resume(
+                    throwing: VaultClientError.authCanceledOrFailed(
+                        "Không thể mở phiên đăng nhập Google."
+                    )
+                )
+            }
         }
     }
 }
@@ -98,7 +244,6 @@ enum VaultClientError: LocalizedError {
 final class VaultService: ObservableObject {
     private enum Keys {
         static let baseURL = "pinevault.baseURL"
-        static let accessKey = "pinevault.accessKey"
     }
 
     @Published var vaultBaseURL: String {
@@ -107,24 +252,24 @@ final class VaultService: ObservableObject {
         }
     }
 
-    @Published var vaultAccessKey: String {
-        didSet {
-            UserDefaults.standard.set(vaultAccessKey.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Keys.accessKey)
-        }
-    }
-
+    @Published var currentUser: VaultUser?
+    @Published var authConfig: VaultAuthConfig?
     @Published var videos: [VaultVideoItem] = []
     @Published var quota: VaultQuota?
     @Published var isLoading = false
+    @Published var isAuthenticating = false
     @Published var isUploading = false
     @Published var uploadProgress: VaultUploadProgress?
+    @Published var authMessage: String?
     @Published var errorMessage: String?
 
     private let session: URLSession
+    private var sessionToken: String?
+    private let googleCoordinator = GoogleWebAuthCoordinator()
 
     init() {
         self.vaultBaseURL = UserDefaults.standard.string(forKey: Keys.baseURL) ?? ""
-        self.vaultAccessKey = UserDefaults.standard.string(forKey: Keys.accessKey) ?? ""
+        self.sessionToken = KeychainTokenStore.loadToken()
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 60
         config.timeoutIntervalForResource = 600
@@ -133,6 +278,10 @@ final class VaultService: ObservableObject {
 
     var isConfigured: Bool {
         normalizedOriginURL() != nil
+    }
+
+    var isSignedIn: Bool {
+        currentUser != nil && sessionToken != nil
     }
 
     func normalizedOriginURL() -> URL? {
@@ -157,21 +306,166 @@ final class VaultService: ObservableObject {
 
     func streamURL(for video: VaultVideoItem) -> URL? {
         guard let origin = normalizedOriginURL() else { return nil }
-        guard var components = URLComponents(url: origin, resolvingAgainstBaseURL: false) else {
+        return URL(string: origin.absoluteString + video.streamPath)
+    }
+
+    func connectAndSync() async {
+        await fetchAuthConfig()
+        await fetchCurrentUser()
+        if isSignedIn {
+            await refreshLibrary()
+        }
+    }
+
+    func fetchAuthConfig() async {
+        guard let origin = normalizedOriginURL() else { return }
+        do {
+            let url = origin.appendingPathComponent("api/auth/config")
+            let (data, response) = try await session.data(from: url)
+            try validateHTTP(response: response, data: data)
+            self.authConfig = try JSONDecoder().decode(VaultAuthConfig.self, from: data)
+            self.errorMessage = nil
+        } catch {
+            self.errorMessage = error.localizedDescription
+        }
+    }
+
+    func fetchCurrentUser() async {
+        guard let origin = normalizedOriginURL() else { return }
+        guard let token = sessionToken, !token.isEmpty else {
+            self.currentUser = nil
+            return
+        }
+        do {
+            var req = URLRequest(url: origin.appendingPathComponent("api/auth/me"))
+            applyAuthHeader(to: &req)
+            let (data, response) = try await session.data(for: req)
+            try validateHTTP(response: response, data: data)
+            let decoded = try JSONDecoder().decode(VaultAuthMeResponse.self, from: data)
+            if decoded.authenticated, let user = decoded.user {
+                self.currentUser = user
+                if let q = decoded.quota {
+                    self.quota = q
+                }
+                self.errorMessage = nil
+            } else {
+                clearSessionState()
+            }
+        } catch {
+            self.errorMessage = error.localizedDescription
+        }
+    }
+
+    func requestOTP(email: String, displayName: String) async -> OTPRequestResponse? {
+        guard let origin = normalizedOriginURL() else {
+            errorMessage = VaultClientError.invalidServerURL.localizedDescription
             return nil
         }
-        let encodedKey = video.key.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? video.key
-        components.percentEncodedPath = "/stream/" + encodedKey
-        let trimmedKey = vaultAccessKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedKey.isEmpty {
-            components.queryItems = [URLQueryItem(name: "key", value: trimmedKey)]
+        isAuthenticating = true
+        authMessage = nil
+        errorMessage = nil
+        defer { isAuthenticating = false }
+
+        do {
+            var req = URLRequest(url: origin.appendingPathComponent("api/auth/otp/request"))
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: [
+                "email": email.trimmingCharacters(in: .whitespacesAndNewlines),
+                "displayName": displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            ])
+            let (data, response) = try await session.data(for: req)
+            try validateHTTP(response: response, data: data)
+            let decoded = try JSONDecoder().decode(OTPRequestResponse.self, from: data)
+            if let preview = decoded.devOtpPreview {
+                authMessage = "Mã OTP thử nghiệm cục bộ: \(preview)"
+            } else {
+                authMessage = "Đã gửi mã xác thực 6 số tới \(decoded.email)."
+            }
+            return decoded
+        } catch {
+            errorMessage = error.localizedDescription
+            return nil
         }
-        return components.url
+    }
+
+    func verifyOTP(email: String, code: String, displayName: String) async -> Bool {
+        guard let origin = normalizedOriginURL() else {
+            errorMessage = VaultClientError.invalidServerURL.localizedDescription
+            return false
+        }
+        isAuthenticating = true
+        authMessage = nil
+        errorMessage = nil
+        defer { isAuthenticating = false }
+
+        do {
+            var req = URLRequest(url: origin.appendingPathComponent("api/auth/otp/verify"))
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: [
+                "email": email.trimmingCharacters(in: .whitespacesAndNewlines),
+                "code": code.trimmingCharacters(in: .whitespacesAndNewlines),
+                "displayName": displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            ])
+            let (data, response) = try await session.data(for: req)
+            try validateHTTP(response: response, data: data)
+            let decoded = try JSONDecoder().decode(OTPVerifyResponse.self, from: data)
+            sessionToken = decoded.token
+            KeychainTokenStore.saveToken(decoded.token)
+            currentUser = decoded.user
+            quota = decoded.quota
+            await refreshLibrary()
+            return true
+        } catch {
+            errorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    func signInWithGoogle() async {
+        guard let origin = normalizedOriginURL() else {
+            errorMessage = VaultClientError.invalidServerURL.localizedDescription
+            return
+        }
+        isAuthenticating = true
+        authMessage = nil
+        errorMessage = nil
+        defer { isAuthenticating = false }
+
+        do {
+            var comps = URLComponents(
+                url: origin.appendingPathComponent("api/auth/google/start"),
+                resolvingAgainstBaseURL: false
+            )
+            comps?.queryItems = [URLQueryItem(name: "client", value: "ios")]
+            guard let startURL = comps?.url else {
+                throw VaultClientError.invalidServerURL
+            }
+            let token = try await googleCoordinator.authenticate(startURL: startURL)
+            sessionToken = token
+            KeychainTokenStore.saveToken(token)
+            await fetchCurrentUser()
+            if isSignedIn {
+                await refreshLibrary()
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func logout() async {
+        if let origin = normalizedOriginURL() {
+            var req = URLRequest(url: origin.appendingPathComponent("api/auth/logout"))
+            req.httpMethod = "POST"
+            applyAuthHeader(to: &req)
+            _ = try? await session.data(for: req)
+        }
+        clearSessionState()
     }
 
     func refreshLibrary() async {
-        guard let origin = normalizedOriginURL() else {
-            errorMessage = nil
+        guard let origin = normalizedOriginURL(), isSignedIn else {
             return
         }
         isLoading = true
@@ -182,6 +476,10 @@ final class VaultService: ObservableObject {
             var req = URLRequest(url: url)
             applyAuthHeader(to: &req)
             let (data, response) = try await session.data(for: req)
+            if let http = response as? HTTPURLResponse, http.statusCode == 401 {
+                clearSessionState()
+                return
+            }
             try validateHTTP(response: response, data: data)
             let decoded = try JSONDecoder().decode(VaultVideosResponse.self, from: data)
             self.videos = decoded.videos
@@ -193,7 +491,7 @@ final class VaultService: ObservableObject {
     }
 
     func deleteVideo(_ video: VaultVideoItem) async {
-        guard let origin = normalizedOriginURL() else { return }
+        guard let origin = normalizedOriginURL(), isSignedIn else { return }
         do {
             guard var components = URLComponents(url: origin, resolvingAgainstBaseURL: false) else {
                 throw VaultClientError.invalidServerURL
@@ -216,6 +514,10 @@ final class VaultService: ObservableObject {
     func uploadVideo(fileURL: URL, title: String) async {
         guard let origin = normalizedOriginURL() else {
             errorMessage = VaultClientError.invalidServerURL.localizedDescription
+            return
+        }
+        guard let token = sessionToken, !token.isEmpty else {
+            errorMessage = "Vui lòng đăng nhập Gmail trước khi tải video lên."
             return
         }
 
@@ -244,7 +546,8 @@ final class VaultService: ObservableObject {
                 ? filename
                 : title.trimmingCharacters(in: .whitespacesAndNewlines)
             let contentType = mimeType(forExtension: fileURL.pathExtension)
-            let defaultChunkSize = 8 * 1024 * 1024
+            let chunkMb = authConfig?.chunkSizeMb ?? 16
+            let defaultChunkSize = max(5, chunkMb) * 1024 * 1024
 
             if totalBytes <= Int64(defaultChunkSize) {
                 uploadProgress = VaultUploadProgress(
@@ -265,7 +568,7 @@ final class VaultService: ObservableObject {
                     cleanTitle.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? cleanTitle,
                     forHTTPHeaderField: "X-Video-Title"
                 )
-                applyAuthHeader(to: &req)
+                req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
 
                 let (data, response) = try await session.upload(for: req, from: bodyData)
                 try validateHTTP(response: response, data: data)
@@ -295,8 +598,8 @@ final class VaultService: ObservableObject {
             var initReq = URLRequest(url: origin.appendingPathComponent("api/uploads/init"))
             initReq.httpMethod = "POST"
             initReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            initReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             initReq.httpBody = try JSONSerialization.data(withJSONObject: initPayload)
-            applyAuthHeader(to: &initReq)
 
             let (initData, initResp) = try await session.data(for: initReq)
             try validateHTTP(response: initResp, data: initData)
@@ -309,8 +612,6 @@ final class VaultService: ObservableObject {
             var uploadedParts: [UploadedPartResponse] = []
             var uploadedBytes: Int64 = 0
             var partNumber = 1
-            let accessKeySnapshot = vaultAccessKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            let urlSession = self.session
 
             while true {
                 guard let chunkData = try handle.read(upToCount: chunkSize), !chunkData.isEmpty else {
@@ -343,11 +644,9 @@ final class VaultService: ObservableObject {
                 var partReq = URLRequest(url: partURL)
                 partReq.httpMethod = "PUT"
                 partReq.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-                if !accessKeySnapshot.isEmpty {
-                    partReq.setValue(accessKeySnapshot, forHTTPHeaderField: "X-Vault-Key")
-                }
+                partReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
 
-                let (partData, partResp) = try await urlSession.upload(for: partReq, from: chunkData)
+                let (partData, partResp) = try await session.upload(for: partReq, from: chunkData)
                 try validateHTTP(response: partResp, data: partData)
                 let uploadedPart = try JSONDecoder().decode(UploadedPartResponse.self, from: partData)
                 uploadedParts.append(uploadedPart)
@@ -377,8 +676,8 @@ final class VaultService: ObservableObject {
             var completeReq = URLRequest(url: origin.appendingPathComponent("api/uploads/complete"))
             completeReq.httpMethod = "POST"
             completeReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            completeReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             completeReq.httpBody = try JSONSerialization.data(withJSONObject: completeBody)
-            applyAuthHeader(to: &completeReq)
 
             let (completeData, completeResp) = try await session.data(for: completeReq)
             try validateHTTP(response: completeResp, data: completeData)
@@ -397,10 +696,18 @@ final class VaultService: ObservableObject {
         return String(format: "%.1f MB", mb)
     }
 
+    private func clearSessionState() {
+        sessionToken = nil
+        KeychainTokenStore.clearToken()
+        currentUser = nil
+        videos = []
+        quota = nil
+        authMessage = nil
+    }
+
     private func applyAuthHeader(to request: inout URLRequest) {
-        let trimmed = vaultAccessKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty {
-            request.setValue(trimmed, forHTTPHeaderField: "X-Vault-Key")
+        if let token = sessionToken, !token.isEmpty {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
     }
 

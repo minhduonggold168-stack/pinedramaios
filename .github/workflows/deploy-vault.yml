@@ -1,4 +1,4 @@
-name: Deploy PineVault 100 GB (Workers + R2)
+name: Deploy PineVault (Workers + D1 + R2)
 
 on:
   push:
@@ -33,16 +33,68 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Ensure R2 bucket exists and deploy PineVault Worker
+      - name: Provision R2 & D1, migrate database, deploy Worker, and sync secrets
         if: steps.check_token.outputs.has_token == 'true'
         working-directory: vault-worker
         env:
+          CI: "true"
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          VAULT_ACCESS_KEY: ${{ secrets.VAULT_ACCESS_KEY }}
+          SESSION_SECRET: ${{ secrets.SESSION_SECRET }}
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
         run: |
           npx --yes wrangler@latest r2 bucket create pineshield-vault || true
+          npx --yes wrangler@latest d1 create pinevault-db || true
+
+          D1_LIST_JSON=$(npx --yes wrangler@latest d1 list --json)
+          export D1_LIST_JSON
+          python3 - << 'PY'
+          import json, os, pathlib
+          items = json.loads(os.environ["D1_LIST_JSON"])
+          db_id = next((item["uuid"] for item in items if item.get("name") == "pinevault-db"), "")
+          if not db_id:
+              raise SystemExit("Could not find D1 database UUID for pinevault-db")
+          toml_path = pathlib.Path("wrangler.toml")
+          toml_path.write_text(
+              toml_path.read_text(encoding="utf-8").replace("REPLACE_WITH_D1_DATABASE_ID", db_id),
+              encoding="utf-8",
+          )
+          print(f"Configured D1 database_id={db_id}")
+          PY
+
+          npx --yes wrangler@latest d1 migrations apply pinevault-db --remote
           npx --yes wrangler@latest deploy
-          if [ -n "$VAULT_ACCESS_KEY" ]; then
-            printf '%s' "$VAULT_ACCESS_KEY" | npx --yes wrangler@latest secret put VAULT_ACCESS_KEY
+
+          SECRETS_JSON=$(npx --yes wrangler@latest secret list --format json || echo "[]")
+          export SECRETS_JSON
+          HAS_SESSION_SECRET=$(python3 - << 'PY'
+          import json, os
+          try:
+              arr = json.loads(os.environ.get("SECRETS_JSON") or "[]")
+              print("true" if any(item.get("name") == "SESSION_SECRET" for item in arr) else "false")
+          except Exception:
+              print("false")
+          PY
+          )
+
+          if [ -n "$SESSION_SECRET" ]; then
+            printf '%s' "$SESSION_SECRET" | npx --yes wrangler@latest secret put SESSION_SECRET
+          elif [ "$HAS_SESSION_SECRET" != "true" ]; then
+            openssl rand -hex 32 | tr -d '\n' | npx --yes wrangler@latest secret put SESSION_SECRET
+          fi
+
+          if [ -n "$RESEND_API_KEY" ]; then
+            printf '%s' "$RESEND_API_KEY" | npx --yes wrangler@latest secret put RESEND_API_KEY
+          fi
+          if [ -n "$EMAIL_FROM" ]; then
+            printf '%s' "$EMAIL_FROM" | npx --yes wrangler@latest secret put EMAIL_FROM
+          fi
+          if [ -n "$GOOGLE_CLIENT_ID" ]; then
+            printf '%s' "$GOOGLE_CLIENT_ID" | npx --yes wrangler@latest secret put GOOGLE_CLIENT_ID
+          fi
+          if [ -n "$GOOGLE_CLIENT_SECRET" ]; then
+            printf '%s' "$GOOGLE_CLIENT_SECRET" | npx --yes wrangler@latest secret put GOOGLE_CLIENT_SECRET
           fi

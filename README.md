@@ -48,21 +48,22 @@ Hồ sơ mặc định ở Phần 1 dùng AdGuard DNS / Mullvad DNS (đủ dùng
 
 ---
 
-## Phần 3: Kho Video 100 GB siêu tốc (`vault-worker/`) — Cloudflare Workers + R2 (Online 24/7)
+## Phần 3: Kho Video Multi-User 10 GB Free/Gmail (`vault-worker/`) — Cloudflare Workers + D1 + R2
 
-Thư mục [`vault-worker/`](vault-worker/) là web tải lên & phát lại video chuyên biệt, tối ưu hơn Google Drive cho video cá nhân:
-- **Chia mảnh song song 8 MB (`Multipart Upload` 4–6 luồng)** với nút tạm dừng/tiếp tục và tự nối lại khi rớt mạng.
-- **Tua video tức thì (`HTTP Range 206 Partial Content`)**, không phải chờ chuyển mã hay hàng đợi xử lý.
-- **Hạn mức cứng 100 GB** (kiểm tra trước khi upload, hiển thị phần trăm sử dụng và dung lượng còn lại).
-- **Chi phí Cloudflare R2:** Miễn phí **10 GB đầu**, **\$0 phí băng thông xem lại**, nếu dùng đủ **100 GB** chỉ tốn khoảng **\$1.35/tháng**.
+Thư mục [`vault-worker/`](vault-worker/) là nền tảng tải lên & phát lại video riêng tư cho nhiều người dùng:
+- **Đăng nhập bằng Gmail:** hỗ trợ cả **đăng ký/đăng nhập bằng mã OTP 6 số gửi qua Gmail** (Resend API) lẫn **đăng nhập trực tiếp bằng Gmail (Google OAuth)**.
+- **Mặc định 10 GB miễn phí cho mỗi tài khoản (Gói Free):** mỗi người dùng có thư mục riêng (`users/<user_id>/...`), không nhìn thấy hay xóa nhầm video của người khác.
+- **Chống tràn dung lượng đồng thời (`upload_reservations` trên Cloudflare D1):** giữ chỗ dung lượng ngay khi bắt đầu upload, tự hết hạn sau 6 giờ nếu bỏ dở; đồng thời giữ trần tổng hệ thống 100 GB (mảnh **16 MB** tải song song 2–6 luồng, tua video `HTTP Range 206`).
 
-### Cách bật PineVault 100 GB qua GitHub Actions:
-1. Đăng nhập [Cloudflare Dashboard](https://dash.cloudflare.com/) → bật dịch vụ **R2** (gói Free có sẵn 10 GB đầu).
+### Cách bật PineVault Multi-User qua GitHub Actions:
+1. Đăng nhập [Cloudflare Dashboard](https://dash.cloudflare.com/) → bật dịch vụ **R2** (10 GB đầu miễn phí, $0 egress; dùng đủ 100 GB khoảng $1.35/tháng) và **D1** (miễn phí).
 2. Vào GitHub Repo → **Settings → Secrets and variables → Actions**, thêm:
-   - `CLOUDFLARE_API_TOKEN` (quyền *Edit Cloudflare Workers* + *R2 Storage Edit*)
+   - `CLOUDFLARE_API_TOKEN` (quyền *Edit Cloudflare Workers*, *Workers R2 Storage Edit*, *D1 Edit*)
    - `CLOUDFLARE_ACCOUNT_ID`
-   - *(Tùy chọn)* `VAULT_ACCESS_KEY`: mật khẩu khóa quyền upload video của riêng bạn.
-3. Chạy workflow **Deploy PineVault 100 GB (Workers + R2)** trên tab **Actions** để deploy.
+   - **Gửi mã xác thực Gmail (OTP):** thêm `RESEND_API_KEY` (tạo miễn phí tại [resend.com](https://resend.com), 3.000 email/tháng) và tùy chọn `EMAIL_FROM` (ví dụ `PineVault <noreply@ten-mien-cua-ban.com>`).
+   - **Đăng nhập trực tiếp bằng Gmail (Google OAuth):** tạo OAuth 2.0 Client trên [Google Cloud Console](https://console.cloud.google.com/) (Authorized redirect URI: `https://pinevault-100gb.<ten-tai-khoan>.workers.dev/api/auth/google/callback`) rồi thêm `GOOGLE_CLIENT_ID` và `GOOGLE_CLIENT_SECRET`.
+   - *(Tùy chọn)* `SESSION_SECRET`: chuỗi ký token phiên (nếu bỏ trống, workflow sẽ tự sinh ngẫu nhiên 1 lần).
+3. Chạy workflow **Deploy PineVault (Workers + D1 + R2)** trên tab **Actions** (workflow tự tạo R2 bucket, D1 database, chạy migration `0001_init.sql` và deploy Worker).
 4. Mở link `https://pinevault-100gb.<ten-tai-khoan>.workers.dev` trên trình duyệt hoặc dán vào **Tab 1 (Kho 100GB)** trong app iOS!
 
 ---

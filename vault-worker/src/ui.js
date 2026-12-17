@@ -1,11 +1,11 @@
-export function renderVaultHtml({ quotaGb, chunkSizeMb, requiresAuth }) {
+export function renderVaultHtml({ defaultUserQuotaGb, globalQuotaGb, chunkSizeMb, googleEnabled }) {
   return `<!DOCTYPE html>
 <html lang="vi">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#070b18" />
-  <title>PineVault 100 GB — Tải lên &amp; Phát Video Siêu Tốc</title>
+  <title>PineVault — Kho Video Cá Nhân ${defaultUserQuotaGb} GB Miễn Phí (Gmail)</title>
   <style>
     :root {
       color-scheme: dark;
@@ -50,6 +50,7 @@ export function renderVaultHtml({ quotaGb, chunkSizeMb, requiresAuth }) {
       background: rgba(56, 189, 248, 0.16);
       color: #7dd3fc;
       margin-right: 6px;
+      margin-bottom: 4px;
     }
     .pill-green { background: rgba(34, 197, 94, 0.16); color: #86efac; }
     .quota-bar {
@@ -66,6 +67,7 @@ export function renderVaultHtml({ quotaGb, chunkSizeMb, requiresAuth }) {
       transition: width 0.25s ease;
     }
     .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    .col { display: flex; flex-direction: column; gap: 10px; }
     input, select {
       flex: 1 1 200px;
       min-width: 0;
@@ -78,6 +80,10 @@ export function renderVaultHtml({ quotaGb, chunkSizeMb, requiresAuth }) {
     }
     select { flex: 0 0 auto; }
     .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      text-decoration: none;
       border: 0;
       border-radius: 12px;
       padding: 11px 16px;
@@ -87,6 +93,12 @@ export function renderVaultHtml({ quotaGb, chunkSizeMb, requiresAuth }) {
       color: #fff;
       background: linear-gradient(135deg, #0ea5e9, var(--blue));
     }
+    .btn-google {
+      width: 100%;
+      background: #ffffff;
+      color: #0f172a;
+      padding: 13px 16px;
+    }
     .btn-secondary {
       background: rgba(148, 163, 184, 0.16);
       border: 1px solid var(--border);
@@ -95,6 +107,12 @@ export function renderVaultHtml({ quotaGb, chunkSizeMb, requiresAuth }) {
       background: rgba(239, 68, 68, 0.22);
       border: 1px solid rgba(248, 113, 113, 0.45);
       color: #fecaca;
+    }
+    .divider {
+      text-align: center;
+      color: var(--muted);
+      font-size: 0.85rem;
+      margin: 14px 0;
     }
     .dropzone {
       border: 2px dashed rgba(56, 189, 248, 0.45);
@@ -128,10 +146,7 @@ export function renderVaultHtml({ quotaGb, chunkSizeMb, requiresAuth }) {
       flex-direction: column;
       gap: 8px;
     }
-    .video-title {
-      font-weight: 600;
-      word-break: break-word;
-    }
+    .video-title { font-weight: 600; word-break: break-word; }
     .meta { font-size: 0.82rem; color: var(--muted); }
     .modal {
       position: fixed;
@@ -155,75 +170,117 @@ export function renderVaultHtml({ quotaGb, chunkSizeMb, requiresAuth }) {
     .hidden { display: none !important; }
     .error { color: var(--red); font-size: 0.9rem; margin-top: 8px; }
     .ok { color: var(--green); font-size: 0.9rem; margin-top: 8px; }
+    .info-box {
+      padding: 10px 12px;
+      border-radius: 12px;
+      background: rgba(56, 189, 248, 0.12);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      color: #bae6fd;
+      font-size: 0.88rem;
+      margin-top: 10px;
+    }
   </style>
 </head>
 <body>
   <main>
     <header class="card">
       <div>
-        <span class="pill">Hạn mức ${quotaGb} GB</span>
-        <span class="pill pill-green">Chia mảnh song song ${chunkSizeMb} MB · Tua tức thì HTTP Range</span>
+        <span class="pill">Gói Free · ${defaultUserQuotaGb} GB miễn phí / Gmail</span>
+        <span class="pill pill-green">Chia mảnh song song ${chunkSizeMb} MB · Trần hệ thống ${globalQuotaGb} GB</span>
       </div>
-      <h1>PineVault 100 GB</h1>
+      <h1>PineVault Cloud Video</h1>
       <p>
-        Kho lưu trữ &amp; phát video cá nhân trên Cloudflare R2 ($0 phí băng thông xem lại).
-        ${requiresAuth ? "Đang bật mã bảo vệ Vault." : "Bạn có thể đặt Secret VAULT_ACCESS_KEY trên Cloudflare để khóa quyền tải lên."}
+        Đăng nhập bằng tài khoản Gmail để sở hữu kho lưu trữ video riêng tư <strong>${defaultUserQuotaGb} GB miễn phí</strong>, tải lên đa luồng siêu tốc và phát mượt tức thì qua HTTP Range.
       </p>
-      <div class="quota-bar"><div id="quotaFill" class="quota-fill"></div></div>
-      <div class="row" style="justify-content:space-between;">
-        <span id="quotaText" class="meta">Đang tải thông tin dung lượng...</span>
-        <span id="videoCountText" class="meta"></span>
-      </div>
     </header>
 
-    <section class="card">
-      <h2>Mã truy cập Vault (tùy chọn)</h2>
-      <div class="row">
-        <input id="vaultKeyInput" type="password" placeholder="Nhập VAULT_ACCESS_KEY nếu bạn đã cài đặt" />
-        <button id="saveKeyBtn" class="btn btn-secondary" type="button">Lưu &amp; Tải lại</button>
+    <section id="authSection" class="card">
+      <h2>Đăng nhập / Đăng ký bằng Gmail</h2>
+      <div id="googleLoginBox" class="${googleEnabled ? "" : "hidden"}">
+        <a class="btn btn-google" href="/api/auth/google/start?client=web">
+          Đăng nhập trực tiếp bằng Gmail (Google)
+        </a>
+        <div class="divider">— hoặc nhận mã xác thực 6 số qua Gmail —</div>
       </div>
-    </section>
 
-    <section class="card">
-      <h2>Tải video lên siêu tốc (Multipart đa luồng + Tiếp tục khi rớt mạng)</h2>
-      <div id="dropZone" class="dropzone">
-        <strong>Chạm để chọn video hoặc kéo thả vào đây</strong>
-        <div class="meta" style="margin-top:4px;">Hỗ trợ MP4, MOV, M4V, WebM, MKV · Tự động chia mảnh ${chunkSizeMb} MB</div>
-        <input id="fileInput" type="file" accept="video/*,.mp4,.mov,.m4v,.webm,.mkv" class="hidden" />
-      </div>
-      <div class="row">
-        <input id="titleInput" type="text" placeholder="Tên hiển thị (để trống sẽ lấy tên file)" />
-        <select id="concurrencySelect" aria-label="Số luồng song song">
-          <option value="2">2 luồng</option>
-          <option value="4" selected>4 luồng (Khuyên dùng)</option>
-          <option value="6">6 luồng (Tối đa)</option>
-        </select>
-        <button id="startUploadBtn" class="btn" type="button">Bắt đầu tải lên</button>
-      </div>
-      <div id="selectedFileText" class="meta" style="margin-top:8px;">Chưa chọn file nào.</div>
-
-      <div id="progressBox" class="progress-box hidden">
-        <div class="row" style="justify-content:space-between;">
-          <strong id="progressStatus">Đang chuẩn bị...</strong>
-          <span id="progressStats" class="meta">0%</span>
-        </div>
-        <div class="quota-bar"><div id="uploadFill" class="quota-fill"></div></div>
+      <div id="otpStep1" class="col">
         <div class="row">
-          <button id="pauseBtn" class="btn btn-secondary" type="button">Tạm dừng</button>
-          <button id="cancelBtn" class="btn btn-danger" type="button">Hủy tải lên</button>
+          <input id="emailInput" type="email" inputmode="email" placeholder="ten-cua-ban@gmail.com" />
+          <input id="nameInput" type="text" placeholder="Tên hiển thị (tùy chọn)" />
+        </div>
+        <div class="row">
+          <button id="requestOtpBtn" class="btn" type="button">Gửi mã xác thực 6 số</button>
         </div>
       </div>
-      <div id="uploadFeedback"></div>
+
+      <div id="otpStep2" class="col hidden" style="margin-top:12px;">
+        <div class="row">
+          <input id="otpCodeInput" type="text" inputmode="numeric" maxlength="6" placeholder="Nhập 6 chữ số xác thực" />
+          <button id="verifyOtpBtn" class="btn" type="button">Xác thực &amp; Đăng nhập</button>
+          <button id="resendOtpBtn" class="btn btn-secondary" type="button" disabled>Gửi lại (60s)</button>
+        </div>
+      </div>
+
+      <div id="authFeedback"></div>
     </section>
 
-    <section class="card">
-      <div class="row" style="justify-content:space-between;margin-bottom:10px;">
-        <h2 style="margin:0;">Thư viện video</h2>
-        <button id="refreshBtn" class="btn btn-secondary" type="button">Làm mới</button>
-      </div>
-      <input id="searchInput" type="text" placeholder="Tìm video theo tên..." />
-      <div id="videoGrid" class="grid"></div>
-    </section>
+    <div id="dashboardSection" class="hidden">
+      <section class="card">
+        <div class="row" style="justify-content:space-between;">
+          <div>
+            <strong id="userEmailText"></strong>
+            <span class="pill pill-green" style="margin-left:6px;">Gói Free · ${defaultUserQuotaGb} GB miễn phí</span>
+          </div>
+          <button id="logoutBtn" class="btn btn-secondary" type="button">Đăng xuất</button>
+        </div>
+        <div class="quota-bar"><div id="quotaFill" class="quota-fill"></div></div>
+        <div class="row" style="justify-content:space-between;">
+          <span id="quotaText" class="meta">Đang tải thông tin dung lượng...</span>
+          <span id="videoCountText" class="meta"></span>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Tải video lên siêu tốc (Chia mảnh ${chunkSizeMb} MB · Tiếp tục khi rớt mạng)</h2>
+        <div id="dropZone" class="dropzone">
+          <strong>Chạm để chọn video hoặc kéo thả vào đây</strong>
+          <div class="meta" style="margin-top:4px;">Hỗ trợ MP4, MOV, M4V, WebM, MKV · Kho riêng tư theo tài khoản</div>
+          <input id="fileInput" type="file" accept="video/*,.mp4,.mov,.m4v,.webm,.mkv" class="hidden" />
+        </div>
+        <div class="row">
+          <input id="titleInput" type="text" placeholder="Tên hiển thị (để trống sẽ lấy tên file)" />
+          <select id="concurrencySelect" aria-label="Số luồng song song">
+            <option value="2">2 luồng</option>
+            <option value="4" selected>4 luồng (Khuyên dùng)</option>
+            <option value="6">6 luồng (Tối đa)</option>
+          </select>
+          <button id="startUploadBtn" class="btn" type="button">Bắt đầu tải lên</button>
+        </div>
+        <div id="selectedFileText" class="meta" style="margin-top:8px;">Chưa chọn file nào.</div>
+
+        <div id="progressBox" class="progress-box hidden">
+          <div class="row" style="justify-content:space-between;">
+            <strong id="progressStatus">Đang chuẩn bị...</strong>
+            <span id="progressStats" class="meta">0%</span>
+          </div>
+          <div class="quota-bar"><div id="uploadFill" class="quota-fill"></div></div>
+          <div class="row">
+            <button id="pauseBtn" class="btn btn-secondary" type="button">Tạm dừng</button>
+            <button id="cancelBtn" class="btn btn-danger" type="button">Hủy tải lên</button>
+          </div>
+        </div>
+        <div id="uploadFeedback"></div>
+      </section>
+
+      <section class="card">
+        <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+          <h2 style="margin:0;">Thư viện video của bạn</h2>
+          <button id="refreshBtn" class="btn btn-secondary" type="button">Làm mới</button>
+        </div>
+        <input id="searchInput" type="text" placeholder="Tìm video theo tên..." />
+        <div id="videoGrid" class="grid"></div>
+      </section>
+    </div>
   </main>
 
   <div id="playerModal" class="modal hidden">
@@ -241,28 +298,25 @@ export function renderVaultHtml({ quotaGb, chunkSizeMb, requiresAuth }) {
       const CHUNK_SIZE_MB = ${chunkSizeMb};
       const el = (id) => document.getElementById(id);
 
+      let currentUser = null;
       let selectedFile = null;
       let allVideos = [];
       let uploadState = null;
       let paused = false;
       let aborted = false;
       let activeControllers = new Set();
+      let cooldownTimer = null;
 
-      const keyInput = el("vaultKeyInput");
-      keyInput.value = localStorage.getItem("pinevault_access_key") || "";
-
-      function authHeaders(extra = {}) {
-        const headers = Object.assign({}, extra);
-        const key = (localStorage.getItem("pinevault_access_key") || "").trim();
-        if (key) headers["X-Vault-Key"] = key;
-        return headers;
-      }
-
-      function streamUrlFor(path) {
-        const key = (localStorage.getItem("pinevault_access_key") || "").trim();
-        const url = new URL(path, window.location.origin);
-        if (key) url.searchParams.set("key", key);
-        return url.href;
+      function setMsg(containerId, text, cls) {
+        const box = el(containerId);
+        if (!text) {
+          box.replaceChildren();
+          return;
+        }
+        const div = document.createElement("div");
+        div.className = cls;
+        div.textContent = text;
+        box.replaceChildren(div);
       }
 
       function formatBytes(bytes) {
@@ -272,13 +326,39 @@ export function renderVaultHtml({ quotaGb, chunkSizeMb, requiresAuth }) {
         return (bytes / (1024 * 1024)).toFixed(1) + " MB";
       }
 
+      function startCooldown(seconds) {
+        if (cooldownTimer) clearInterval(cooldownTimer);
+        let left = seconds;
+        const btn = el("resendOtpBtn");
+        btn.disabled = true;
+        btn.textContent = "Gửi lại (" + left + "s)";
+        cooldownTimer = setInterval(() => {
+          left -= 1;
+          if (left <= 0) {
+            clearInterval(cooldownTimer);
+            cooldownTimer = null;
+            btn.disabled = false;
+            btn.textContent = "Gửi lại mã";
+          } else {
+            btn.textContent = "Gửi lại (" + left + "s)";
+          }
+        }, 1000);
+      }
+
       function renderQuota(q) {
         if (!q) return;
+        const committed = Number(q.usedBytes || 0) + Number(q.reservedBytes || 0);
         el("quotaFill").style.width = q.percentUsed + "%";
-        el("quotaText").textContent =
-          "Đã dùng " + formatBytes(q.usedBytes) + " / " + formatBytes(q.limitBytes) +
-          " (" + q.percentUsed + "%, còn " + formatBytes(q.remainingBytes) + ")";
-        el("videoCountText").textContent = q.videoCount + " video";
+        let text = "Đã dùng " + formatBytes(q.usedBytes) + " / " + formatBytes(q.limitBytes);
+        if (q.reservedBytes > 0) {
+          text += " (đang giữ chỗ " + formatBytes(q.reservedBytes) + ")";
+        }
+        text += " · còn trống " + formatBytes(q.remainingBytes);
+        el("quotaText").textContent = text;
+        el("videoCountText").textContent = q.videoCount + " video (" + Math.min(100, q.percentUsed) + "%)";
+        if (committed > q.limitBytes) {
+          el("quotaFill").style.width = "100%";
+        }
       }
 
       function renderVideos() {
@@ -287,9 +367,12 @@ export function renderVaultHtml({ quotaGb, chunkSizeMb, requiresAuth }) {
         const filtered = allVideos.filter((v) =>
           (v.title + " " + v.filename).toLowerCase().includes(query)
         );
-        grid.innerHTML = "";
+        grid.replaceChildren();
         if (!filtered.length) {
-          grid.innerHTML = '<div class="meta">Chưa có video nào khớp.</div>';
+          const empty = document.createElement("div");
+          empty.className = "meta";
+          empty.textContent = "Chưa có video nào trong kho riêng của bạn.";
+          grid.appendChild(empty);
           return;
         }
         for (const v of filtered) {
@@ -319,7 +402,8 @@ export function renderVaultHtml({ quotaGb, chunkSizeMb, requiresAuth }) {
           copyBtn.textContent = "Copy link";
           copyBtn.onclick = async () => {
             try {
-              await navigator.clipboard.writeText(streamUrlFor(v.streamPath));
+              const abs = new URL(v.streamPath, window.location.origin).href;
+              await navigator.clipboard.writeText(abs);
               copyBtn.textContent = "Đã chép";
             } catch {
               copyBtn.textContent = "Lỗi chép";
@@ -333,7 +417,7 @@ export function renderVaultHtml({ quotaGb, chunkSizeMb, requiresAuth }) {
           delBtn.onclick = async () => {
             const res = await fetch("/api/videos/" + encodeURIComponent(v.key), {
               method: "DELETE",
-              headers: authHeaders(),
+              credentials: "same-origin",
             });
             if (res.ok) loadLibrary();
           };
@@ -346,9 +430,13 @@ export function renderVaultHtml({ quotaGb, chunkSizeMb, requiresAuth }) {
 
       async function loadLibrary() {
         try {
-          const res = await fetch("/api/videos", { headers: authHeaders() });
+          const res = await fetch("/api/videos", { credentials: "same-origin" });
+          if (res.status === 401) {
+            showAuth();
+            return;
+          }
           if (!res.ok) {
-            el("quotaText").textContent = "Không tải được thư viện (kiểm tra lại mã Vault).";
+            el("quotaText").textContent = "Không tải được thư viện video.";
             return;
           }
           const data = await res.json();
@@ -360,10 +448,109 @@ export function renderVaultHtml({ quotaGb, chunkSizeMb, requiresAuth }) {
         }
       }
 
+      function showAuth() {
+        currentUser = null;
+        el("authSection").classList.remove("hidden");
+        el("dashboardSection").classList.add("hidden");
+      }
+
+      function showDashboard(user, quota) {
+        currentUser = user;
+        el("userEmailText").textContent = user.email;
+        el("authSection").classList.add("hidden");
+        el("dashboardSection").classList.remove("hidden");
+        if (quota) renderQuota(quota);
+        loadLibrary();
+      }
+
+      async function checkSession() {
+        const params = new URLSearchParams(window.location.search);
+        const oauthErr = params.get("auth_error");
+        if (oauthErr) {
+          setMsg("authFeedback", "Đăng nhập Google thất bại: " + oauthErr, "error");
+          window.history.replaceState({}, "", "/");
+        }
+        try {
+          const res = await fetch("/api/auth/me", { credentials: "same-origin" });
+          const data = await res.json();
+          if (data.authenticated && data.user) {
+            showDashboard(data.user, data.quota);
+          } else {
+            showAuth();
+          }
+        } catch {
+          showAuth();
+        }
+      }
+
+      async function handleRequestOtp() {
+        const email = el("emailInput").value.trim();
+        const displayName = el("nameInput").value.trim();
+        setMsg("authFeedback", "", "");
+        try {
+          const res = await fetch("/api/auth/otp/request", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            credentials: "same-origin",
+            body: JSON.stringify({ email, displayName }),
+          });
+          const data = await res.json();
+          if (!res.ok) {
+            setMsg("authFeedback", data.error || "Không gửi được mã OTP.", "error");
+            return;
+          }
+          el("otpStep2").classList.remove("hidden");
+          startCooldown(60);
+          if (data.devOtpPreview) {
+            setMsg(
+              "authFeedback",
+              "Chế độ thử nghiệm cục bộ — Mã OTP của bạn là: " + data.devOtpPreview,
+              "info-box"
+            );
+          } else {
+            setMsg("authFeedback", "Đã gửi mã 6 chữ số tới " + data.email + ". Hãy kiểm tra hộp thư (kể cả Spam).", "ok");
+          }
+        } catch {
+          setMsg("authFeedback", "Lỗi kết nối khi gửi mã OTP.", "error");
+        }
+      }
+
+      el("requestOtpBtn").onclick = handleRequestOtp;
+      el("resendOtpBtn").onclick = handleRequestOtp;
+
+      el("verifyOtpBtn").onclick = async () => {
+        const email = el("emailInput").value.trim();
+        const displayName = el("nameInput").value.trim();
+        const code = el("otpCodeInput").value.trim();
+        setMsg("authFeedback", "", "");
+        try {
+          const res = await fetch("/api/auth/otp/verify", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            credentials: "same-origin",
+            body: JSON.stringify({ email, code, displayName }),
+          });
+          const data = await res.json();
+          if (!res.ok) {
+            setMsg("authFeedback", data.error || "Mã xác thực không đúng.", "error");
+            return;
+          }
+          showDashboard(data.user, data.quota);
+        } catch {
+          setMsg("authFeedback", "Lỗi kết nối khi xác thực OTP.", "error");
+        }
+      };
+
+      el("logoutBtn").onclick = async () => {
+        await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" }).catch(() => {});
+        allVideos = [];
+        showAuth();
+      };
+
       function openPlayer(video) {
         el("modalTitle").textContent = video.title;
         const vid = el("modalVideo");
-        vid.src = streamUrlFor(video.streamPath);
+        vid.src = new URL(video.streamPath, window.location.origin).href;
         el("playerModal").classList.remove("hidden");
         vid.play().catch(() => {});
       }
@@ -376,10 +563,6 @@ export function renderVaultHtml({ quotaGb, chunkSizeMb, requiresAuth }) {
         el("playerModal").classList.add("hidden");
       };
 
-      el("saveKeyBtn").onclick = () => {
-        localStorage.setItem("pinevault_access_key", keyInput.value.trim());
-        loadLibrary();
-      };
       el("refreshBtn").onclick = loadLibrary;
       el("searchInput").addEventListener("input", renderVideos);
 
@@ -391,9 +574,7 @@ export function renderVaultHtml({ quotaGb, chunkSizeMb, requiresAuth }) {
       dropZone.ondrop = (e) => {
         e.preventDefault();
         dropZone.classList.remove("drag");
-        if (e.dataTransfer.files && e.dataTransfer.files[0]) {
-          selectFile(e.dataTransfer.files[0]);
-        }
+        if (e.dataTransfer.files && e.dataTransfer.files[0]) selectFile(e.dataTransfer.files[0]);
       };
       fileInput.onchange = () => {
         if (fileInput.files && fileInput.files[0]) selectFile(fileInput.files[0]);
@@ -408,7 +589,8 @@ export function renderVaultHtml({ quotaGb, chunkSizeMb, requiresAuth }) {
       }
 
       function resumeStorageKey(file) {
-        return "pinevault_resume:" + file.name + ":" + file.size + ":" + file.lastModified;
+        const uid = currentUser ? currentUser.id : "anon";
+        return "pinevault_resume:" + uid + ":" + file.name + ":" + file.size + ":" + file.lastModified;
       }
 
       async function uploadPartWithRetry(key, uploadId, partNumber, blob) {
@@ -423,14 +605,13 @@ export function renderVaultHtml({ quotaGb, chunkSizeMb, requiresAuth }) {
               "&partNumber=" + partNumber;
             const res = await fetch(url, {
               method: "PUT",
-              headers: authHeaders({ "Content-Type": "application/octet-stream" }),
+              credentials: "same-origin",
+              headers: { "Content-Type": "application/octet-stream" },
               body: blob,
               signal: ctrl.signal,
             });
             activeControllers.delete(ctrl);
-            if (!res.ok) {
-              throw new Error("HTTP " + res.status);
-            }
+            if (!res.ok) throw new Error("HTTP " + res.status);
             return await res.json();
           } catch (err) {
             activeControllers.delete(ctrl);
@@ -442,14 +623,14 @@ export function renderVaultHtml({ quotaGb, chunkSizeMb, requiresAuth }) {
 
       async function runUpload() {
         if (!selectedFile) {
-          el("uploadFeedback").innerHTML = '<div class="error">Vui lòng chọn một file video trước.</div>';
+          setMsg("uploadFeedback", "Vui lòng chọn một file video trước.", "error");
           return;
         }
         paused = false;
         aborted = false;
         el("pauseBtn").textContent = "Tạm dừng";
         el("progressBox").classList.remove("hidden");
-        el("uploadFeedback").innerHTML = "";
+        setMsg("uploadFeedback", "", "");
 
         const file = selectedFile;
         const title = el("titleInput").value.trim() || file.name;
@@ -462,11 +643,12 @@ export function renderVaultHtml({ quotaGb, chunkSizeMb, requiresAuth }) {
             el("uploadFill").style.width = "35%";
             const res = await fetch("/api/uploads/simple", {
               method: "PUT",
-              headers: authHeaders({
+              credentials: "same-origin",
+              headers: {
                 "Content-Type": contentType,
                 "X-Video-Filename": encodeURIComponent(file.name),
                 "X-Video-Title": encodeURIComponent(title),
-              }),
+              },
               body: file,
             });
             if (!res.ok) {
@@ -475,7 +657,7 @@ export function renderVaultHtml({ quotaGb, chunkSizeMb, requiresAuth }) {
             }
             el("uploadFill").style.width = "100%";
             el("progressStatus").textContent = "Hoàn tất!";
-            el("uploadFeedback").innerHTML = '<div class="ok">Tải video lên thành công!</div>';
+            setMsg("uploadFeedback", "Tải video lên thành công!", "ok");
             loadLibrary();
             return;
           }
@@ -491,7 +673,8 @@ export function renderVaultHtml({ quotaGb, chunkSizeMb, requiresAuth }) {
             el("progressStatus").textContent = "Đang khởi tạo phiên tải đa luồng...";
             const initRes = await fetch("/api/uploads/init", {
               method: "POST",
-              headers: authHeaders({ "Content-Type": "application/json" }),
+              credentials: "same-origin",
+              headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
                 filename: file.name,
                 title,
@@ -572,7 +755,8 @@ export function renderVaultHtml({ quotaGb, chunkSizeMb, requiresAuth }) {
 
           const completeRes = await fetch("/api/uploads/complete", {
             method: "POST",
-            headers: authHeaders({ "Content-Type": "application/json" }),
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               key: session.key,
               uploadId: session.uploadId,
@@ -588,22 +772,18 @@ export function renderVaultHtml({ quotaGb, chunkSizeMb, requiresAuth }) {
           uploadState = null;
           el("uploadFill").style.width = "100%";
           el("progressStatus").textContent = "Hoàn tất!";
-          el("uploadFeedback").innerHTML = '<div class="ok">Tải video lên thành công!</div>';
+          setMsg("uploadFeedback", "Tải video lên thành công!", "ok");
           loadLibrary();
         } catch (err) {
           if (paused) {
             el("progressStatus").textContent = "Đã tạm dừng (bấm Tiếp tục để tải tiếp phần còn lại).";
           } else if (!aborted) {
-            const errDiv = document.createElement("div");
-            errDiv.className = "error";
-            errDiv.textContent = err.message || "Tải lên thất bại";
-            el("uploadFeedback").replaceChildren(errDiv);
+            setMsg("uploadFeedback", err.message || "Tải lên thất bại.", "error");
           }
         }
       }
 
       el("startUploadBtn").onclick = runUpload;
-
       el("pauseBtn").onclick = () => {
         if (!uploadState) return;
         if (!paused) {
@@ -624,15 +804,15 @@ export function renderVaultHtml({ quotaGb, chunkSizeMb, requiresAuth }) {
           localStorage.removeItem(storageKey);
           await fetch(
             "/api/uploads/abort?key=" + encodeURIComponent(session.key) + "&uploadId=" + encodeURIComponent(session.uploadId),
-            { method: "DELETE", headers: authHeaders() }
+            { method: "DELETE", credentials: "same-origin" }
           ).catch(() => {});
           uploadState = null;
         }
         el("progressBox").classList.add("hidden");
-        el("uploadFeedback").innerHTML = '<div class="meta">Đã hủy phiên tải lên.</div>';
+        setMsg("uploadFeedback", "Đã hủy phiên tải lên.", "meta");
       };
 
-      loadLibrary();
+      checkSession();
     })();
   </script>
 </body>

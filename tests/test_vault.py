@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Automated unit & integration tests for PineVault 100 GB and 3-tab iOS app."""
+"""Automated tests for Multi-User PineVault (Gmail OTP, Google OAuth, 10 GB quota, D1 reservations)."""
 
 from __future__ import annotations
 
 import hashlib
+import http.cookiejar
 import json
 import os
 import plistlib
 import shutil
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -135,42 +137,83 @@ def scan_js_delimiters(path: Path) -> None:
         raise AssertionError(f"Unclosed delimiters {stack} in {path}")
 
 
-class VaultHTTPTestMixin:
-    base_url: str
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
-    def _req(
+
+class MultiUserVaultClient:
+    def __init__(self, base_url: str) -> None:
+        self.base_url = base_url
+        self.cj = http.cookiejar.CookieJar()
+        self.opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(self.cj),
+            NoRedirect(),
+        )
+        self.token: str | None = None
+
+    def req(
         self,
         method: str,
         path: str,
         *,
         data: bytes | None = None,
         headers: dict[str, str] | None = None,
+        use_bearer: bool = False,
     ) -> tuple[int, dict[str, str], bytes]:
-        req = urllib.request.Request(
-            f"{self.base_url}{path}",
-            data=data,
-            method=method,
-            headers=headers or {},
-        )
+        hdrs = dict(headers or {})
+        if use_bearer and self.token:
+            hdrs["Authorization"] = f"Bearer {self.token}"
+        request = urllib.request.Request(f"{self.base_url}{path}", data=data, method=method, headers=hdrs)
         try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            with self.opener.open(request, timeout=10) as resp:
                 return resp.status, dict(resp.headers), resp.read()
         except urllib.error.HTTPError as err:
             with err:
                 return err.code, dict(err.headers), err.read()
 
+    def login_otp(self, email: str, display_name: str = "") -> dict:
+        status, _, raw = self.req(
+            "POST",
+            "/api/auth/otp/request",
+            data=json.dumps({"email": email, "displayName": display_name}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        assert status == 200, (status, raw)
+        otp = json.loads(raw.decode("utf-8"))["devOtpPreview"]
+        status, _, vraw = self.req(
+            "POST",
+            "/api/auth/otp/verify",
+            data=json.dumps({"email": email, "code": otp, "displayName": display_name}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        assert status == 200, (status, vraw)
+        data = json.loads(vraw.decode("utf-8"))
+        self.token = data["token"]
+        return data
 
-class VaultMultipartAndStreamingTests(unittest.TestCase, VaultHTTPTestMixin):
+
+class MultiUserAuthAndQuotaTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp_dir = Path(tempfile.mkdtemp(prefix="pinevault-test-"))
-        self.quota_bytes = 2 * 1024 * 1024  # 2 MiB test quota
-        self.chunk_size = 512 * 1024        # 512 KiB test chunk
+        self.tmp_dir = Path(tempfile.mkdtemp(prefix="pinevault-multi-"))
+        self.google_profiles: dict[str, dict] = {
+            "code-web-1": {
+                "sub": "google-sub-101",
+                "email": "nguoidung.oauth@gmail.com",
+                "email_verified": True,
+                "name": "Google OAuth User",
+            }
+        }
         self.server = vault_dev_server.create_vault_server(
             host="127.0.0.1",
             port=0,
             storage_dir=self.tmp_dir,
-            quota_bytes=self.quota_bytes,
-            chunk_size_bytes=self.chunk_size,
+            default_user_quota_bytes=2 * 1024 * 1024,  # 2 MiB test quota for reservation checks
+            global_quota_bytes=3 * 1024 * 1024,        # 3 MiB global cap across users
+            chunk_size_bytes=512 * 1024,               # 512 KiB chunk size
+            allow_dev_otp_preview=True,
+            google_enabled=True,
+            google_exchange_fn=lambda code: self.google_profiles.get(code),
             quiet=True,
         )
         self.base_url = f"http://127.0.0.1:{self.server.server_address[1]}"
@@ -179,227 +222,286 @@ class VaultMultipartAndStreamingTests(unittest.TestCase, VaultHTTPTestMixin):
 
     def tearDown(self) -> None:
         self.server.shutdown()
+        self.server.store.close()
         self.server.server_close()
         shutil.rmtree(self.tmp_dir, ignore_errors=True)
 
-    def test_ui_and_health(self) -> None:
-        status, _, body = self._req("GET", "/")
-        self.assertEqual(status, 200)
-        html = body.decode("utf-8")
-        self.assertIn("PineVault 100 GB", html)
+    def test_migration_sql_executes_cleanly_and_default_user_quota_is_10gb(self) -> None:
+        sql = (REPO_ROOT / "vault-worker" / "migrations" / "0001_init.sql").read_text(encoding="utf-8")
+        mem = sqlite3.connect(":memory:")
+        mem.executescript(sql)
+        tables = {
+            r[0] for r in mem.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        self.assertTrue({"users", "otp_codes", "videos", "upload_reservations"}.issubset(tables))
+        mem.close()
 
-        status, _, body = self._req("GET", "/api/health")
-        self.assertEqual(status, 200)
-        health = json.loads(body.decode("utf-8"))
-        self.assertTrue(health["ok"])
-        self.assertTrue(health["bucketBound"])
+        # Verify production default constant is exactly 10 GiB.
+        self.assertEqual(vault_dev_server.DEFAULT_USER_QUOTA_BYTES, 10 * 1024 * 1024 * 1024)
 
-    def test_multipart_out_of_order_range_streaming_and_delete(self) -> None:
-        payload = os.urandom(900 * 1024)  # 900 KiB across 2 parts
+    def test_gmail_domain_enforcement_and_otp_lockout(self) -> None:
+        client = MultiUserVaultClient(self.base_url)
+
+        # Unauthenticated video endpoints must return 401
+        status, _, _ = client.req("GET", "/api/videos")
+        self.assertEqual(status, 401)
+
+        # Non-Gmail rejected
+        status, _, raw = client.req(
+            "POST",
+            "/api/auth/otp/request",
+            data=json.dumps({"email": "user@yahoo.com"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("Gmail", json.loads(raw.decode("utf-8"))["error"])
+
+        # Gmail accepted
+        status, _, raw = client.req(
+            "POST",
+            "/api/auth/otp/request",
+            data=json.dumps({"email": "TestUser@Gmail.com", "displayName": "Test User"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 200)
+        valid_otp = json.loads(raw.decode("utf-8"))["devOtpPreview"]
+        self.assertRegex(valid_otp, r"^\d{6}$")
+
+        # Cooldown rate limit blocks immediate duplicate request
+        status, _, _ = client.req(
+            "POST",
+            "/api/auth/otp/request",
+            data=json.dumps({"email": "testuser@gmail.com"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 429)
+
+        # 5 wrong attempts lock out the OTP code
+        wrong_otp = "000000" if valid_otp != "000000" else "999999"
+        for _ in range(5):
+            st, _, _ = client.req(
+                "POST",
+                "/api/auth/otp/verify",
+                data=json.dumps({"email": "testuser@gmail.com", "code": wrong_otp}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st, 401)
+
+        # 6th attempt even with right OTP is locked (429)
+        st, _, _ = client.req(
+            "POST",
+            "/api/auth/otp/verify",
+            data=json.dumps({"email": "testuser@gmail.com", "code": valid_otp}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st, 429)
+
+    def test_google_oauth_web_and_ios_callbacks(self) -> None:
+        client = MultiUserVaultClient(self.base_url)
+
+        # Web OAuth start
+        st, hdrs, _ = client.req("GET", "/api/auth/google/start?client=web")
+        self.assertEqual(st, 302)
+        loc = urllib.parse.urlparse(hdrs["Location"])
+        state = urllib.parse.parse_qs(loc.query)["state"][0]
+
+        # Callback with invalid state fails cleanly
+        st, hdrs, _ = client.req("GET", "/api/auth/google/callback?code=code-web-1&state=tampered")
+        self.assertEqual(st, 302)
+        self.assertIn("auth_error=invalid_oauth_state", hdrs["Location"])
+
+        # Callback with valid state sets HttpOnly session cookie and provisions Gmail user
+        st, hdrs, _ = client.req("GET", f"/api/auth/google/callback?code=code-web-1&state={urllib.parse.quote(state)}")
+        self.assertEqual(st, 302)
+        self.assertTrue(hdrs["Location"].endswith("/"))
+
+        st, _, me_raw = client.req("GET", "/api/auth/me")
+        self.assertEqual(st, 200)
+        me = json.loads(me_raw.decode("utf-8"))
+        self.assertTrue(me["authenticated"])
+        self.assertEqual(me["user"]["email"], "nguoidung.oauth@gmail.com")
+        self.assertEqual(me["user"]["plan"], "free")
+
+        # iOS OAuth start -> callback redirects to pineshield://auth?token=...
+        st, hdrs, _ = client.req("GET", "/api/auth/google/start?client=ios")
+        self.assertEqual(st, 302)
+        ios_state = urllib.parse.parse_qs(urllib.parse.urlparse(hdrs["Location"]).query)["state"][0]
+        st, hdrs, _ = client.req(
+            "GET", f"/api/auth/google/callback?code=code-web-1&state={urllib.parse.quote(ios_state)}"
+        )
+        self.assertEqual(st, 302)
+        self.assertTrue(hdrs["Location"].startswith("pineshield://auth?token="))
+
+    def test_multi_user_isolation_reservations_streaming_and_global_cap(self) -> None:
+        user_a = MultiUserVaultClient(self.base_url)
+        user_b = MultiUserVaultClient(self.base_url)
+
+        a_login = user_a.login_otp("usera@gmail.com", "User A")
+        b_login = user_b.login_otp("userb@gmail.com", "User B")
+        self.assertEqual(a_login["user"]["plan"], "free")
+        self.assertEqual(b_login["user"]["plan"], "free")
+
+        # User A performs a 900 KiB multipart upload (2 parts, uploaded out of order)
+        payload = os.urandom(900 * 1024)
         expected_sha = hashlib.sha256(payload).hexdigest()
-        part1 = payload[: self.chunk_size]
-        part2 = payload[self.chunk_size :]
+        part1 = payload[: 512 * 1024]
+        part2 = payload[512 * 1024 :]
 
-        init_body = json.dumps({
-            "filename": "clip-test.mp4",
-            "title": "Short Drama Tap 1",
-            "contentType": "video/mp4",
-            "size": len(payload),
-        }).encode("utf-8")
-        status, _, raw = self._req("POST", "/api/uploads/init", data=init_body, headers={"Content-Type": "application/json"})
-        self.assertEqual(status, 200)
+        st, _, raw = user_a.req(
+            "POST",
+            "/api/uploads/init",
+            data=json.dumps({"filename": "drama.mp4", "title": "Tap 1", "contentType": "video/mp4", "size": len(payload)}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            use_bearer=True,
+        )
+        self.assertEqual(st, 200)
         init_res = json.loads(raw.decode("utf-8"))
         key = init_res["key"]
         upload_id = init_res["uploadId"]
+        self.assertTrue(key.startswith(f"users/{a_login['user']['id']}/"))
 
-        # Upload part 2 BEFORE part 1 to verify server-side ordering.
-        q2 = urllib.parse.urlencode({"key": key, "uploadId": upload_id, "partNumber": 2})
-        status, _, raw2 = self._req("PUT", f"/api/uploads/part?{q2}", data=part2)
-        self.assertEqual(status, 200)
-        res2 = json.loads(raw2.decode("utf-8"))
+        # Reservation immediately reduces remainingBytes before upload completes
+        st, _, q_raw = user_a.req("GET", "/api/quota", use_bearer=True)
+        q_mid = json.loads(q_raw.decode("utf-8"))
+        self.assertEqual(q_mid["reservedBytes"], len(payload))
+        self.assertEqual(q_mid["activeUploads"], 1)
 
-        q1 = urllib.parse.urlencode({"key": key, "uploadId": upload_id, "partNumber": 1})
-        status, _, raw1 = self._req("PUT", f"/api/uploads/part?{q1}", data=part1)
-        self.assertEqual(status, 200)
-        res1 = json.loads(raw1.decode("utf-8"))
-
-        complete_body = json.dumps({
-            "key": key,
-            "uploadId": upload_id,
-            "parts": [res2, res1],
-        }).encode("utf-8")
-        status, _, raw_comp = self._req(
-            "POST", "/api/uploads/complete", data=complete_body, headers={"Content-Type": "application/json"}
+        # User A tries reserving another 1.5 MiB while 900 KiB is reserved -> 413 (exceeds 2 MiB limit)
+        st, _, _ = user_a.req(
+            "POST",
+            "/api/uploads/init",
+            data=json.dumps({"filename": "big.mp4", "contentType": "video/mp4", "size": 1500 * 1024}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            use_bearer=True,
         )
-        self.assertEqual(status, 200)
-        comp = json.loads(raw_comp.decode("utf-8"))
-        self.assertTrue(comp["ok"])
-        self.assertEqual(comp["size"], len(payload))
+        self.assertEqual(st, 413)
+
+        # User B cannot upload a part into User A's upload session
+        st, _, _ = user_b.req(
+            "PUT",
+            f"/api/uploads/part?{urllib.parse.urlencode({'key': key, 'uploadId': upload_id, 'partNumber': 1})}",
+            data=part1,
+            use_bearer=True,
+        )
+        self.assertIn(st, (400, 403, 404))
+
+        # User A uploads part 2 then part 1 and completes
+        st, _, r2 = user_a.req(
+            "PUT",
+            f"/api/uploads/part?{urllib.parse.urlencode({'key': key, 'uploadId': upload_id, 'partNumber': 2})}",
+            data=part2,
+            use_bearer=True,
+        )
+        self.assertEqual(st, 200)
+        st, _, r1 = user_a.req(
+            "PUT",
+            f"/api/uploads/part?{urllib.parse.urlencode({'key': key, 'uploadId': upload_id, 'partNumber': 1})}",
+            data=part1,
+            use_bearer=True,
+        )
+        self.assertEqual(st, 200)
+
+        st, _, comp_raw = user_a.req(
+            "POST",
+            "/api/uploads/complete",
+            data=json.dumps({"key": key, "uploadId": upload_id, "parts": [json.loads(r2), json.loads(r1)]}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            use_bearer=True,
+        )
+        self.assertEqual(st, 200)
+        comp = json.loads(comp_raw.decode("utf-8"))
         stream_path = comp["streamPath"]
 
-        # HEAD check
-        status, headers, _ = self._req("HEAD", stream_path)
-        self.assertEqual(status, 200)
-        self.assertEqual(headers.get("Accept-Ranges"), "bytes")
-        self.assertEqual(int(headers.get("Content-Length", "0")), len(payload))
+        # Signed stream URL works without cookies (for AVPlayer!) + Range 206 + HEAD + 416
+        anon = MultiUserVaultClient(self.base_url)
+        st, hdrs, _ = anon.req("HEAD", stream_path)
+        self.assertEqual(st, 200)
+        self.assertEqual(hdrs.get("Accept-Ranges"), "bytes")
 
-        # Full GET SHA-256 verification
-        status, _, full_bytes = self._req("GET", stream_path)
-        self.assertEqual(status, 200)
-        self.assertEqual(hashlib.sha256(full_bytes).hexdigest(), expected_sha)
+        st, _, full_data = anon.req("GET", stream_path)
+        self.assertEqual(st, 200)
+        self.assertEqual(hashlib.sha256(full_data).hexdigest(), expected_sha)
 
-        # Range 0-1023
-        status, headers, r1 = self._req("GET", stream_path, headers={"Range": "bytes=0-1023"})
-        self.assertEqual(status, 206)
-        self.assertEqual(r1, payload[:1024])
-        self.assertEqual(headers.get("Content-Range"), f"bytes 0-1023/{len(payload)}")
+        st, hdrs, slice_data = anon.req("GET", stream_path, headers={"Range": "bytes=100-599"})
+        self.assertEqual(st, 206)
+        self.assertEqual(slice_data, payload[100:600])
 
-        # Middle Range 500-999
-        status, headers, r2 = self._req("GET", stream_path, headers={"Range": "bytes=500-999"})
-        self.assertEqual(status, 206)
-        self.assertEqual(r2, payload[500:1000])
-        self.assertEqual(headers.get("Content-Range"), f"bytes 500-999/{len(payload)}")
+        st, _, _ = anon.req("GET", stream_path, headers={"Range": "bytes=99999999-"})
+        self.assertEqual(st, 416)
 
-        # Invalid Range -> 416
-        status, _, _ = self._req("GET", stream_path, headers={"Range": "bytes=9999999-"})
-        self.assertEqual(status, 416)
+        # Unsigned stream access by User B is rejected (401)
+        plain_stream = f"/stream/{urllib.parse.quote(key, safe='')}"
+        st, _, _ = user_b.req("GET", plain_stream, use_bearer=True)
+        self.assertEqual(st, 401)
 
-        # List & Quota verification
-        status, _, list_raw = self._req("GET", "/api/videos")
-        self.assertEqual(status, 200)
-        listed = json.loads(list_raw.decode("utf-8"))
-        self.assertEqual(len(listed["videos"]), 1)
-        self.assertEqual(listed["quota"]["usedBytes"], len(payload))
+        # User B's list is empty and User B cannot delete User A's video
+        st, _, b_list_raw = user_b.req("GET", "/api/videos", use_bearer=True)
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(b_list_raw.decode("utf-8"))["videos"], [])
 
-        # Delete & verify quota returns to 0
-        status, _, _ = self._req("DELETE", f"/api/videos/{urllib.parse.quote(key, safe='')}")
-        self.assertEqual(status, 200)
-        status, _, q_raw = self._req("GET", "/api/quota")
-        self.assertEqual(status, 200)
-        self.assertEqual(json.loads(q_raw.decode("utf-8"))["usedBytes"], 0)
+        st, _, _ = user_b.req("DELETE", f"/api/videos/{urllib.parse.quote(key, safe='')}", use_bearer=True)
+        self.assertEqual(st, 403)
 
-    def test_simple_upload_quota_abort_and_extension_validation(self) -> None:
-        small_video = b"ftypmp42" + b"\x00" * 4096
-        status, _, raw = self._req(
+        # Global cap enforcement: User A has 900 KiB used.
+        # User B uploads 1.5 MiB -> succeeds (total 2.4 MiB <= 3 MiB global cap).
+        st, _, _ = user_b.req(
             "PUT",
             "/api/uploads/simple",
-            data=small_video,
-            headers={
-                "Content-Type": "video/mp4",
-                "X-Video-Filename": "mini.mp4",
-                "X-Video-Title": "Mini Clip",
-            },
+            data=b"v" * (1500 * 1024),
+            headers={"Content-Type": "video/mp4", "X-Video-Filename": "b1.mp4"},
+            use_bearer=True,
         )
-        self.assertEqual(status, 200)
-        self.assertTrue(json.loads(raw.decode("utf-8"))["ok"])
+        self.assertEqual(st, 200)
 
-        # Exceed remaining quota (2 MiB total -> 3 MiB rejected with 413)
-        over_quota_init = json.dumps({
-            "filename": "huge.mp4",
-            "contentType": "video/mp4",
-            "size": 3 * 1024 * 1024,
-        }).encode("utf-8")
-        status, _, _ = self._req(
-            "POST", "/api/uploads/init", data=over_quota_init, headers={"Content-Type": "application/json"}
+        # Now only ~672 KiB remains globally -> User A reserving 900 KiB fails with 507 Insufficient Storage
+        st, _, _ = user_a.req(
+            "POST",
+            "/api/uploads/init",
+            data=json.dumps({"filename": "overglobal.mp4", "contentType": "video/mp4", "size": 900 * 1024}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            use_bearer=True,
         )
-        self.assertEqual(status, 413)
+        self.assertEqual(st, 507)
 
-        # Disallowed file extension rejected
-        bad_init = json.dumps({
-            "filename": "malware.html",
-            "contentType": "text/html",
-            "size": 1024,
-        }).encode("utf-8")
-        status, _, _ = self._req(
-            "POST", "/api/uploads/init", data=bad_init, headers={"Content-Type": "application/json"}
+        # User A deletes own video -> quota resets to 0
+        st, _, _ = user_a.req("DELETE", f"/api/videos/{urllib.parse.quote(key, safe='')}", use_bearer=True)
+        self.assertEqual(st, 200)
+        st, _, q_after = user_a.req("GET", "/api/quota", use_bearer=True)
+        self.assertEqual(json.loads(q_after.decode("utf-8"))["usedBytes"], 0)
+
+        # User A initiates and aborts an upload -> reservation immediately returns to 0
+        st, _, abort_init_raw = user_a.req(
+            "POST",
+            "/api/uploads/init",
+            data=json.dumps({"filename": "cancel.mp4", "contentType": "video/mp4", "size": 500 * 1024}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            use_bearer=True,
         )
-        self.assertEqual(status, 400)
-
-        # Multipart abort cleans staging directory
-        ok_init = json.dumps({
-            "filename": "abort-me.mov",
-            "contentType": "video/quicktime",
-            "size": 1024,
-        }).encode("utf-8")
-        status, _, raw_ok = self._req(
-            "POST", "/api/uploads/init", data=ok_init, headers={"Content-Type": "application/json"}
+        self.assertEqual(st, 200)
+        abort_init = json.loads(abort_init_raw.decode("utf-8"))
+        st, _, q_res_raw = user_a.req("GET", "/api/quota", use_bearer=True)
+        self.assertEqual(json.loads(q_res_raw.decode("utf-8"))["reservedBytes"], 500 * 1024)
+        st, _, _ = user_a.req(
+            "DELETE",
+            f"/api/uploads/abort?{urllib.parse.urlencode({'key': abort_init['key'], 'uploadId': abort_init['uploadId']})}",
+            use_bearer=True,
         )
-        self.assertEqual(status, 200)
-        init_obj = json.loads(raw_ok.decode("utf-8"))
-        q = urllib.parse.urlencode({"key": init_obj["key"], "uploadId": init_obj["uploadId"], "partNumber": 1})
-        status, _, _ = self._req("PUT", f"/api/uploads/part?{q}", data=b"chunkdata")
-        self.assertEqual(status, 200)
-        self.assertTrue((self.tmp_dir / "staging" / init_obj["uploadId"]).is_dir())
-
-        qa = urllib.parse.urlencode({"key": init_obj["key"], "uploadId": init_obj["uploadId"]})
-        status, _, _ = self._req("DELETE", f"/api/uploads/abort?{qa}")
-        self.assertEqual(status, 200)
-        self.assertFalse((self.tmp_dir / "staging" / init_obj["uploadId"]).exists())
-
-
-class VaultAuthTests(unittest.TestCase, VaultHTTPTestMixin):
-    def setUp(self) -> None:
-        self.tmp_dir = Path(tempfile.mkdtemp(prefix="pinevault-auth-"))
-        self.secret = "my-secret-key-123"
-        self.server = vault_dev_server.create_vault_server(
-            host="127.0.0.1",
-            port=0,
-            storage_dir=self.tmp_dir,
-            access_key=self.secret,
-            require_auth_for_read=True,
-            quiet=True,
-        )
-        self.base_url = f"http://127.0.0.1:{self.server.server_address[1]}"
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
-
-    def tearDown(self) -> None:
-        self.server.shutdown()
-        self.server.server_close()
-        shutil.rmtree(self.tmp_dir, ignore_errors=True)
-
-    def test_auth_required_for_write_and_read(self) -> None:
-        status, _, _ = self._req("GET", "/api/videos")
-        self.assertEqual(status, 401)
-
-        status, _, _ = self._req(
-            "PUT",
-            "/api/uploads/simple",
-            data=b"1234",
-            headers={"Content-Type": "video/mp4", "X-Video-Filename": "a.mp4"},
-        )
-        self.assertEqual(status, 401)
-
-        status, _, _ = self._req(
-            "PUT",
-            "/api/uploads/simple",
-            data=b"1234",
-            headers={
-                "Content-Type": "video/mp4",
-                "X-Video-Filename": "a.mp4",
-                "X-Vault-Key": self.secret,
-            },
-        )
-        self.assertEqual(status, 200)
-
-        status, _, body = self._req("GET", "/api/videos", headers={"X-Vault-Key": self.secret})
-        self.assertEqual(status, 200)
-        stream_path = json.loads(body.decode("utf-8"))["videos"][0]["streamPath"]
-
-        status, _, _ = self._req("GET", stream_path)
-        self.assertEqual(status, 401)
-
-        status, _, data = self._req("GET", f"{stream_path}?key={self.secret}")
-        self.assertEqual(status, 200)
-        self.assertEqual(data, b"1234")
+        self.assertEqual(st, 200)
+        st, _, q_aborted_raw = user_a.req("GET", "/api/quota", use_bearer=True)
+        self.assertEqual(json.loads(q_aborted_raw.decode("utf-8"))["reservedBytes"], 0)
 
 
 class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
-    def test_vault_worker_js_balanced_delimiters(self) -> None:
+    def test_vault_worker_js_balanced_delimiters_and_prod_safety(self) -> None:
         js_files = list((REPO_ROOT / "vault-worker" / "src").glob("*.js"))
         self.assertEqual(len(js_files), 5)
         for path in js_files:
             scan_js_delimiters(path)
+
+        wrangler = (REPO_ROOT / "vault-worker" / "wrangler.toml").read_text(encoding="utf-8")
+        self.assertIn('DEFAULT_USER_QUOTA_GB = "10"', wrangler)
+        self.assertIn("d1_databases", wrangler)
+        self.assertNotIn("ALLOW_DEV_OTP_PREVIEW", wrangler)
 
     def test_upgraded_ios_files_and_workflows_exist(self) -> None:
         expected_ios = [
@@ -413,19 +515,25 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
             "ios/PineShield/YouTubeLiteView.swift",
         ]
         for rel in expected_ios:
-            self.assertTrue((REPO_ROOT / rel).is_file(), msg=f"Missing Swift file: {rel}")
+            path = REPO_ROOT / rel
+            self.assertTrue(path.is_file(), msg=f"Missing Swift file: {rel}")
+            self.assertNotIn(r"\$", path.read_text(encoding="utf-8"), msg=f"Invalid Swift escape in {rel}")
 
-        # Verify no Swift invalid escape \$ accidentally exists
-        for rel in expected_ios:
-            content = (REPO_ROOT / rel).read_text(encoding="utf-8")
-            self.assertNotIn(r"\$", content, msg=f"Invalid Swift escape \\$ found in {rel}")
+        vault_svc = (REPO_ROOT / "ios" / "PineShield" / "VaultService.swift").read_text(encoding="utf-8")
+        self.assertIn("ASWebAuthenticationSession", vault_svc)
+        self.assertIn("KeychainTokenStore", vault_svc)
 
         info_plist = plistlib.loads((REPO_ROOT / "ios" / "PineShield" / "Info.plist").read_bytes())
         self.assertIn("audio", info_plist.get("UIBackgroundModes", []))
+        url_schemes = [
+            scheme
+            for entry in info_plist.get("CFBundleURLTypes", [])
+            for scheme in entry.get("CFBundleURLSchemes", [])
+        ]
+        self.assertIn("pineshield", url_schemes)
 
-        deploy_vault = REPO_ROOT / ".github" / "workflows" / "deploy-vault.yml"
-        self.assertTrue(deploy_vault.is_file())
-        self.assertIn("wrangler", deploy_vault.read_text(encoding="utf-8"))
+        deploy_vault = (REPO_ROOT / ".github" / "workflows" / "deploy-vault.yml").read_text(encoding="utf-8")
+        self.assertIn("d1 migrations apply", deploy_vault)
 
 
 if __name__ == "__main__":

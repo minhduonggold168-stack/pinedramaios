@@ -1,5 +1,7 @@
 import { corsHeaders } from "./auth.js";
 
+const SAFE_USER_KEY_RE = /^users\/[A-Za-z0-9_-]+\/[A-Za-z0-9._-]+$/;
+
 export function parseByteRange(rangeHeader, totalSize) {
   if (!rangeHeader || typeof rangeHeader !== "string") {
     return null;
@@ -60,18 +62,18 @@ export function parseByteRange(rangeHeader, totalSize) {
   };
 }
 
-function isSafeVideoKey(key) {
+export function isSafeUserVideoKey(key) {
   return (
     typeof key === "string" &&
-    key.startsWith("videos/") &&
     !key.includes("..") &&
-    !key.includes("\\")
+    !key.includes("\\") &&
+    SAFE_USER_KEY_RE.test(key)
   );
 }
 
 export async function handleVideoStream(request, bucket, key) {
-  const baseCors = corsHeaders();
-  if (!isSafeVideoKey(key)) {
+  const baseCors = corsHeaders(request);
+  if (!isSafeUserVideoKey(key)) {
     return new Response("Invalid video key", { status: 400, headers: baseCors });
   }
 
@@ -85,7 +87,7 @@ export async function handleVideoStream(request, bucket, key) {
     headers.set("Content-Length", String(head.size));
     headers.set("Content-Type", (head.httpMetadata && head.httpMetadata.contentType) || "video/mp4");
     if (head.httpEtag) headers.set("ETag", head.httpEtag);
-    headers.set("Cache-Control", "public, max-age=31536000, immutable");
+    headers.set("Cache-Control", "private, max-age=3600");
     return new Response(null, { status: 200, headers });
   }
 
@@ -119,7 +121,7 @@ export async function handleVideoStream(request, bucket, key) {
     headers.set("Content-Length", String(parsed.length));
     headers.set("Content-Type", (head.httpMetadata && head.httpMetadata.contentType) || "video/mp4");
     if (head.httpEtag) headers.set("ETag", head.httpEtag);
-    headers.set("Cache-Control", "public, max-age=31536000, immutable");
+    headers.set("Cache-Control", "private, max-age=3600");
     return new Response(obj.body, { status: 206, headers });
   }
 
@@ -133,6 +135,6 @@ export async function handleVideoStream(request, bucket, key) {
   headers.set("Content-Length", String(obj.size));
   headers.set("Content-Type", (obj.httpMetadata && obj.httpMetadata.contentType) || "video/mp4");
   if (obj.httpEtag) headers.set("ETag", obj.httpEtag);
-  headers.set("Cache-Control", "public, max-age=31536000, immutable");
+  headers.set("Cache-Control", "private, max-age=3600");
   return new Response(obj.body, { status: 200, headers });
 }

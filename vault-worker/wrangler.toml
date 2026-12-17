@@ -3,10 +3,20 @@ main = "src/index.js"
 compatibility_date = "2026-01-01"
 
 [vars]
-QUOTA_GB = "100"
-CHUNK_SIZE_MB = "8"
-REQUIRE_AUTH_FOR_READ = "false"
+DEFAULT_USER_QUOTA_GB = "10"
+GLOBAL_QUOTA_GB = "100"
+MAX_FILE_SIZE_GB = "10"
+CHUNK_SIZE_MB = "16"
+MAX_ACTIVE_UPLOADS_PER_USER = "2"
+RESERVATION_TTL_HOURS = "6"
+ALLOWED_EMAIL_DOMAINS = "gmail.com,googlemail.com"
 
 [[r2_buckets]]
 binding = "VIDEO_BUCKET"
 bucket_name = "pineshield-vault"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "pinevault-db"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+migrations_dir = "migrations"
