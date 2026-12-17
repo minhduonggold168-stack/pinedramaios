@@ -10,6 +10,8 @@ struct YouTubeVideoItem: Codable, Identifiable, Equatable, Sendable {
     var viewCountText: String? = nil
     var durationText: String? = nil
     var category: String? = nil
+    var descriptionText: String? = nil
+    var channelAvatarURL: String? = nil
 }
 
 enum YouTubeFeedCategory: String, CaseIterable, Identifiable, Codable, Sendable {
@@ -53,12 +55,31 @@ private struct YouTubeSearchAPIResponse: Codable {
                 let `default`: Thumb?
             }
             let title: String
+            let description: String?
             let channelTitle: String
             let channelId: String?
             let publishedAt: String
             let thumbnails: Thumbnails
         }
         let id: VideoID
+        let snippet: Snippet
+    }
+    let items: [Item]
+}
+
+private struct YouTubeChannelsAPIResponse: Codable {
+    struct Item: Codable {
+        struct Snippet: Codable {
+            struct Thumbnails: Codable {
+                struct Thumb: Codable {
+                    let url: String
+                }
+                let `default`: Thumb?
+                let medium: Thumb?
+            }
+            let thumbnails: Thumbnails
+        }
+        let id: String
         let snippet: Snippet
     }
     let items: [Item]
@@ -78,6 +99,7 @@ private struct YouTubePopularVideosAPIResponse: Codable {
                 let `default`: Thumb?
             }
             let title: String
+            let description: String?
             let channelTitle: String
             let channelId: String?
             let publishedAt: String
@@ -116,6 +138,7 @@ private final class YouTubeAtomFeedParser: NSObject, XMLParserDelegate {
     private var entryPublished = ""
     private var entryThumbURL = ""
     private var entryViewsRaw = ""
+    private var entryDescription = ""
 
     init(categoryName: String, fallbackChannelName: String) {
         self.categoryName = categoryName
@@ -157,6 +180,7 @@ private final class YouTubeAtomFeedParser: NSObject, XMLParserDelegate {
             entryPublished = ""
             entryThumbURL = ""
             entryViewsRaw = ""
+            entryDescription = ""
         } else if inEntry && elementName == "author" {
             inAuthor = true
         } else if inEntry && elementName == "media:thumbnail" {
@@ -207,6 +231,8 @@ private final class YouTubeAtomFeedParser: NSObject, XMLParserDelegate {
             inAuthor = false
         case "published":
             entryPublished = text
+        case "media:description":
+            entryDescription = text
         case "entry":
             inEntry = false
             let vid = entryVideoID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -220,6 +246,9 @@ private final class YouTubeAtomFeedParser: NSObject, XMLParserDelegate {
                 let viewsText = Int64(entryViewsRaw).flatMap {
                     $0 > 0 ? YouTubeService.formatViewCount($0) : nil
                 }
+                let cleanDesc = entryDescription.isEmpty
+                    ? nil
+                    : YouTubeService.decodeHTMLEntities(entryDescription)
                 items.append(
                     YouTubeVideoItem(
                         id: vid,
@@ -230,7 +259,8 @@ private final class YouTubeAtomFeedParser: NSObject, XMLParserDelegate {
                         channelId: entryChannelID.isEmpty ? nil : entryChannelID,
                         viewCountText: viewsText,
                         durationText: nil,
-                        category: categoryName
+                        category: categoryName,
+                        descriptionText: cleanDesc
                     )
                 )
             }
@@ -254,6 +284,7 @@ final class YouTubeService: ObservableObject {
         static let feedUpdatedAt = "pineshield.youtube.feedUpdatedAt.v1"
         static let subscriptions = "pineshield.youtube.subscriptions.v1"
         static let affinity = "pineshield.youtube.affinity.v1"
+        static let channelAvatars = "pineshield.youtube.channelAvatars.v1"
     }
 
     private struct CuratedChannel: Sendable {
@@ -287,6 +318,7 @@ final class YouTubeService: ObservableObject {
     @Published var watchQueue: [YouTubeVideoItem] = []
     @Published var subscribedChannels: [YouTubeSubscribedChannel] = []
     @Published var categoryAffinity: [String: Int] = [:]
+    @Published var channelAvatars: [String: String] = [:]
     @Published var isLoadingFeed = false
     @Published var isSearching = false
     @Published var errorMessage: String?
@@ -302,6 +334,7 @@ final class YouTubeService: ObservableObject {
         self.watchQueue = Self.loadStoredValue([YouTubeVideoItem].self, forKey: Keys.watchQueue) ?? []
         self.subscribedChannels = Self.loadStoredValue([YouTubeSubscribedChannel].self, forKey: Keys.subscriptions) ?? []
         self.categoryAffinity = Self.loadStoredValue([String: Int].self, forKey: Keys.affinity) ?? [:]
+        self.channelAvatars = Self.loadStoredValue([String: String].self, forKey: Keys.channelAvatars) ?? [:]
     }
 
     nonisolated static func isValidVideoID(_ id: String) -> Bool {
@@ -422,7 +455,36 @@ final class YouTubeService: ObservableObject {
             homeFeed = merged
             Self.saveStoredValue(merged, forKey: Keys.feedCache)
             UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Keys.feedUpdatedAt)
+            await fetchChannelAvatars(for: merged.compactMap(\.channelId))
         }
+    }
+
+    func avatarURL(for channelId: String?) -> String? {
+        guard let channelId, !channelId.isEmpty else { return nil }
+        return channelAvatars[channelId]
+    }
+
+    func fetchChannelAvatars(for channelIds: [String]) async {
+        let cleanKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanKey.isEmpty else { return }
+
+        var missing: [String] = []
+        var seen: Set<String> = []
+        for cid in channelIds where !cid.isEmpty && seen.insert(cid).inserted {
+            if channelAvatars[cid] == nil {
+                missing.append(cid)
+            }
+        }
+        guard !missing.isEmpty else { return }
+
+        let batch = Array(missing.prefix(25))
+        let fetched = await Self.fetchChannelAvatarURLs(channelIds: batch, apiKey: cleanKey)
+        guard !fetched.isEmpty else { return }
+
+        for (cid, urlString) in fetched {
+            channelAvatars[cid] = urlString
+        }
+        Self.saveStoredValue(channelAvatars, forKey: Keys.channelAvatars)
     }
 
     func videos(for category: YouTubeFeedCategory) -> [YouTubeVideoItem] {
@@ -546,19 +608,24 @@ final class YouTubeService: ObservableObject {
                     ?? item.snippet.thumbnails.medium?.url
                     ?? item.snippet.thumbnails.default?.url
                     ?? "https://i.ytimg.com/vi/\(videoId)/hqdefault.jpg"
+                let cleanDesc = item.snippet.description.flatMap {
+                    $0.isEmpty ? nil : Self.decodeHTMLEntities($0)
+                }
                 return YouTubeVideoItem(
                     id: videoId,
                     title: Self.decodeHTMLEntities(item.snippet.title),
                     channelTitle: Self.decodeHTMLEntities(item.snippet.channelTitle),
                     thumbnailURL: thumb,
                     publishedAt: item.snippet.publishedAt,
-                    channelId: item.snippet.channelId
+                    channelId: item.snippet.channelId,
+                    descriptionText: cleanDesc
                 )
             }
             let combined = deduplicateVideos(mapped + localMatches)
             cache[cacheKey] = combined
             self.searchResults = combined
             self.errorMessage = combined.isEmpty ? "Không tìm thấy video phù hợp." : nil
+            await fetchChannelAvatars(for: combined.compactMap(\.channelId))
         } catch {
             self.searchResults = localMatches
             if localMatches.isEmpty {
@@ -863,6 +930,9 @@ final class YouTubeService: ObservableObject {
                     ?? "https://i.ytimg.com/vi/\(item.id)/hqdefault.jpg"
                 let views = item.statistics?.viewCount.flatMap { Int64($0) }.map { formatViewCount($0) }
                 let dur = item.contentDetails?.duration.flatMap { formatISO8601Duration($0) }
+                let cleanDesc = item.snippet.description.flatMap {
+                    $0.isEmpty ? nil : decodeHTMLEntities($0)
+                }
                 return YouTubeVideoItem(
                     id: item.id,
                     title: decodeHTMLEntities(item.snippet.title),
@@ -872,11 +942,46 @@ final class YouTubeService: ObservableObject {
                     channelId: item.snippet.channelId,
                     viewCountText: views,
                     durationText: dur,
-                    category: mapCategoryName(categoryId: item.snippet.categoryId)
+                    category: mapCategoryName(categoryId: item.snippet.categoryId),
+                    descriptionText: cleanDesc
                 )
             }
         } catch {
             return []
+        }
+    }
+
+    private nonisolated static func fetchChannelAvatarURLs(
+        channelIds: [String],
+        apiKey: String
+    ) async -> [String: String] {
+        guard !channelIds.isEmpty else { return [:] }
+        var components = URLComponents(string: "https://www.googleapis.com/youtube/v3/channels")
+        components?.queryItems = [
+            URLQueryItem(name: "part", value: "snippet"),
+            URLQueryItem(name: "id", value: channelIds.joined(separator: ",")),
+            URLQueryItem(name: "key", value: apiKey)
+        ]
+        guard let url = components?.url else { return [:] }
+
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 8
+
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                return [:]
+            }
+            let decoded = try JSONDecoder().decode(YouTubeChannelsAPIResponse.self, from: data)
+            var result: [String: String] = [:]
+            for item in decoded.items {
+                if let urlStr = item.snippet.thumbnails.medium?.url ?? item.snippet.thumbnails.default?.url {
+                    result[item.id] = urlStr
+                }
+            }
+            return result
+        } catch {
+            return [:]
         }
     }
 

@@ -651,6 +651,7 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
 
     def test_upgraded_ios_files_and_workflows_exist(self) -> None:
         expected_ios = [
+            "ios/PineShield/AppConfig.swift",
             "ios/PineShield/ContentView.swift",
             "ios/PineShield/DNSView.swift",
             "ios/PineShield/VaultService.swift",
@@ -660,8 +661,10 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
             "ios/PineShield/VaultPlaybackManager.swift",
             "ios/PineShield/YouTubeService.swift",
             "ios/PineShield/YouTubeEmbedPlayerView.swift",
+            "ios/PineShield/YouTubeWatchView.swift",
             "ios/PineShield/YouTubeLiteView.swift",
             "ios/PineShield/UnifiedAppView.swift",
+            "ios/PineShield/UnifiedSettingsView.swift",
             "ios/PinePlayLite/PinePlayLiteApp.swift",
         ]
         for rel in expected_ios:
@@ -670,13 +673,23 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
 
         # Every Swift file across ios/ must avoid invalid `\$` string escapes.
         swift_files = list((REPO_ROOT / "ios").rglob("*.swift"))
-        self.assertGreaterEqual(len(swift_files), 16)
+        self.assertGreaterEqual(len(swift_files), 19)
         for swift_path in swift_files:
             self.assertNotIn(r"\$", swift_path.read_text(encoding="utf-8"), msg=f"Invalid Swift escape in {swift_path}")
+
+        app_cfg = (REPO_ROOT / "ios" / "PineShield" / "AppConfig.swift").read_text(encoding="utf-8")
+        self.assertIn("DEFAULT_VAULT_SERVER_URL", app_cfg)
+        self.assertIn("googlegmail://", app_cfg)
+        self.assertIn("pineshield-adguard.mobileconfig", app_cfg)
 
         vault_svc = (REPO_ROOT / "ios" / "PineShield" / "VaultService.swift").read_text(encoding="utf-8")
         self.assertIn("ASWebAuthenticationSession", vault_svc)
         self.assertIn("KeychainTokenStore", vault_svc)
+        self.assertIn("isValidGmailAddress", vault_svc)
+
+        vault_view = (REPO_ROOT / "ios" / "PineShield" / "VaultView.swift").read_text(encoding="utf-8")
+        for sym in ("oneTimeCode", "Mở hộp thư Gmail", "Gửi mã xác thực 6 số"):
+            self.assertIn(sym, vault_view)
 
         playback_mgr = (REPO_ROOT / "ios" / "PineShield" / "VaultPlaybackManager.swift").read_text(encoding="utf-8")
         for sym in ("MPNowPlayingInfoCenter", "MPRemoteCommandCenter", "AVAudioSession", "playImmediately(atRate:"):
@@ -687,30 +700,53 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
         self.assertIn("SHA256", offline_store)
 
         yt_svc = (REPO_ROOT / "ios" / "PineShield" / "YouTubeService.swift").read_text(encoding="utf-8")
-        for sym in ("YouTubePlaylist", "watchQueue", "YouTubeAtomFeedParser", "feeds/videos.xml", "YouTubeFeedCategory", "loadHomeFeed", "mostPopular", "subscribedChannels"):
+        for sym in (
+            "YouTubePlaylist",
+            "watchQueue",
+            "YouTubeAtomFeedParser",
+            "feeds/videos.xml",
+            "YouTubeFeedCategory",
+            "loadHomeFeed",
+            "mostPopular",
+            "subscribedChannels",
+            "media:description",
+            "fetchChannelAvatars",
+        ):
             self.assertIn(sym, yt_svc)
 
         yt_embed = (REPO_ROOT / "ios" / "PineShield" / "YouTubeEmbedPlayerView.swift").read_text(encoding="utf-8")
-        self.assertIn("iframe_api", yt_embed)
-        self.assertIn("WeakScriptMessageHandler", yt_embed)
+        for sym in ("iframe_api", "WeakScriptMessageHandler", "controls: 0", "iv_load_policy: 3", "fs: 0", "disablekb: 1"):
+            self.assertIn(sym, yt_embed)
+        self.assertNotIn("visibilityState", yt_embed)
+        self.assertNotIn("visibilitychange", yt_embed)
+
+        yt_watch = (REPO_ROOT / "ios" / "PineShield" / "YouTubeWatchView.swift").read_text(encoding="utf-8")
+        for sym in ("YouTubeWatchOverlay", "isDescriptionExpanded", '"Thích"', '"Lưu"', '"Xem sau"', '"Hẹn tắt"', '"Tốc độ"'):
+            self.assertIn(sym, yt_watch)
+        self.assertNotIn("Tắt màn hình YouTube sẽ tự tạm dừng", yt_watch)
+        self.assertNotIn("youtube-nocookie.com", yt_watch)
 
         unified_view = (REPO_ROOT / "ios" / "PineShield" / "UnifiedAppView.swift").read_text(encoding="utf-8")
         for sym in (
             "UnifiedAppRootView",
             "UnifiedHomeView",
             "UnifiedLibraryView",
-            "UnifiedSettingsView",
-            "PINESHIELD_TUNNEL",
-            "pineshield-adguard.mobileconfig",
+            "YouTubeWatchOverlay",
             "preferredColorScheme(.dark)",
             "FloatingGlassDock",
         ):
             self.assertIn(sym, unified_view)
 
+        settings_view = (REPO_ROOT / "ios" / "PineShield" / "UnifiedSettingsView.swift").read_text(encoding="utf-8")
+        for sym in ("UnifiedSettingsView", "Bộ nhớ Offline", "Cấu hình nâng cao", "DisclosureGroup", "PINESHIELD_TUNNEL", "adguardDNSProfileURL"):
+            self.assertIn(sym, settings_view)
+        self.assertNotIn("Phạm vi chính thống", settings_view)
+
         for plist_rel in ("ios/PineShield/Info.plist", "ios/PinePlayLite/Info.plist"):
             info_plist = plistlib.loads((REPO_ROOT / plist_rel).read_bytes())
             self.assertIn("UILaunchScreen", info_plist, msg=f"Missing UILaunchScreen in {plist_rel}")
             self.assertIn("audio", info_plist.get("UIBackgroundModes", []))
+            self.assertIn("googlegmail", info_plist.get("LSApplicationQueriesSchemes", []))
             url_schemes = [
                 scheme
                 for entry in info_plist.get("CFBundleURLTypes", [])
@@ -731,6 +767,7 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
         self.assertIn("ASC_KEY_ID", ios_workflow)
         self.assertIn("xcrun altool", ios_workflow)
         self.assertIn("Verify built IPA Info.plist payloads", ios_workflow)
+        self.assertIn("googlegmail", ios_workflow)
 
         scan_js_delimiters(REPO_ROOT / "docs" / "app.js")
 

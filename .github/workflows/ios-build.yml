@@ -413,6 +413,7 @@ jobs:
                   pl = plistlib.loads(zf.read(app_plists[0]))
                   assert "UILaunchScreen" in pl, f"{ipa.name} missing UILaunchScreen"
                   assert "audio" in pl.get("UIBackgroundModes", []), f"{ipa.name} missing audio background mode"
+                  assert "googlegmail" in pl.get("LSApplicationQueriesSchemes", []), f"{ipa.name} missing googlegmail query scheme"
                   schemes = [s for entry in pl.get("CFBundleURLTypes", []) for s in entry.get("CFBundleURLSchemes", [])]
                   assert "pineshield" in schemes, f"{ipa.name} missing pineshield URL scheme"
                   assert pl.get("CFBundleDisplayName"), f"{ipa.name} missing CFBundleDisplayName"

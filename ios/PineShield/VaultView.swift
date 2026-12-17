@@ -1,120 +1,43 @@
 import PhotosUI
 import SwiftUI
+import UIKit
 
 struct AccountSetupSheet: View {
     @ObservedObject var vault: VaultService
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
 
     @State private var emailInput = ""
     @State private var displayNameInput = ""
     @State private var otpCodeInput = ""
-    @State private var otpRequested = false
+    @State private var resendSecondsRemaining = 0
+    @State private var resendTask: Task<Void, Never>?
+    @State private var localValidationError: String?
+    @State private var showServerEditor = false
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("Máy chủ Kho Video (10 GB Free)") {
-                    TextField("https://pinevault-100gb.ten-ban.workers.dev", text: $vault.vaultBaseURL)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-
-                    HStack {
-                        Button("Kết nối máy chủ") {
-                            Task { await vault.connectAndSync() }
+                if let user = vault.currentUser {
+                    Section("Đã đăng nhập") {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(user.email)
+                                .font(.headline)
+                            Text("Gói Free · 10 GB miễn phí · Phát nền như Spotify")
+                                .font(.caption)
+                                .foregroundStyle(.green)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(!vault.isConfigured || vault.isLoading)
-
-                        if vault.isLoading || vault.isAuthenticating {
-                            Spacer()
-                            ProgressView()
+                        Button("Đăng xuất", role: .destructive) {
+                            Task { await vault.logout() }
                         }
                     }
-
-                    if let errorMessage = vault.errorMessage {
-                        Text(errorMessage)
-                            .font(.footnote)
-                            .foregroundStyle(.red)
-                    }
-                }
-
-                if vault.isConfigured {
-                    if let user = vault.currentUser {
-                        Section("Đã đăng nhập") {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(user.email)
-                                    .font(.headline)
-                                Text("Gói Free · 10 GB miễn phí · Phát nền như Spotify")
-                                    .font(.caption)
-                                    .foregroundStyle(.green)
-                            }
-                            Button("Đăng xuất", role: .destructive) {
-                                Task { await vault.logout() }
-                            }
-                        }
-                    } else {
-                        Section("Đăng nhập / Đăng ký bằng Gmail") {
-                            if vault.authConfig?.googleEnabled ?? false {
-                                Button {
-                                    Task { await vault.signInWithGoogle() }
-                                } label: {
-                                    Label("Đăng nhập trực tiếp bằng Gmail", systemImage: "g.circle.fill")
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 6)
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .disabled(vault.isAuthenticating)
-                            }
-
-                            TextField("Nhập Gmail (ten-ban@gmail.com)", text: $emailInput)
-                                .keyboardType(.emailAddress)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-
-                            TextField("Tên hiển thị (tùy chọn)", text: $displayNameInput)
-
-                            Button("Gửi mã xác thực 6 số qua Gmail") {
-                                Task {
-                                    if await vault.requestOTP(email: emailInput, displayName: displayNameInput) != nil {
-                                        otpRequested = true
-                                    }
-                                }
-                            }
-                            .buttonStyle(.bordered)
-                            .disabled(emailInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || vault.isAuthenticating)
-
-                            if otpRequested {
-                                TextField("Nhập mã 6 số", text: $otpCodeInput)
-                                    .keyboardType(.numberPad)
-
-                                Button("Xác thực & Nhận 10 GB Free") {
-                                    Task {
-                                        let ok = await vault.verifyOTP(
-                                            email: emailInput,
-                                            code: otpCodeInput,
-                                            displayName: displayNameInput
-                                        )
-                                        if ok {
-                                            otpCodeInput = ""
-                                            otpRequested = false
-                                        }
-                                    }
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .disabled(otpCodeInput.trimmingCharacters(in: .whitespacesAndNewlines).count != 6 || vault.isAuthenticating)
-                            }
-
-                            if let authMessage = vault.authMessage {
-                                Text(authMessage)
-                                    .font(.footnote)
-                                    .foregroundStyle(.blue)
-                            }
-                        }
-                    }
+                } else {
+                    gmailAndOTPSection
+                    googleOAuthSection
+                    serverFallbackSection
                 }
             }
-            .navigationTitle("Tài khoản Kho Video")
+            .navigationTitle("Đăng nhập Gmail")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -123,13 +46,242 @@ struct AccountSetupSheet: View {
                     }
                 }
             }
+            .task {
+                if vault.isConfigured && vault.authConfig == nil {
+                    await vault.fetchAuthConfig()
+                }
+            }
             .onChange(of: vault.isSignedIn) { _, isSignedIn in
                 if isSignedIn {
+                    resendTask?.cancel()
                     dismiss()
                 }
             }
+            .onDisappear {
+                resendTask?.cancel()
+            }
         }
         .preferredColorScheme(.dark)
+    }
+
+    private var gmailAndOTPSection: some View {
+        Section {
+            if !vault.isConfigured {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Chưa có URL máy chủ PineVault.")
+                            .font(.caption.bold())
+                            .foregroundStyle(.orange)
+                        Text("Bạn cần cấu hình URL máy chủ (Cài đặt → Cấu hình nâng cao) trước khi gửi OTP.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            TextField("Nhập Gmail (ten-ban@gmail.com)", text: $emailInput)
+                .keyboardType(.emailAddress)
+                .textContentType(.emailAddress)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .onChange(of: emailInput) { _, _ in
+                    localValidationError = nil
+                }
+
+            TextField("Tên hiển thị (tùy chọn)", text: $displayNameInput)
+                .textContentType(.name)
+
+            Button {
+                handleSendOTP()
+            } label: {
+                HStack {
+                    if vault.isAuthenticating && resendSecondsRemaining == 0 {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("Đang gửi mã xác thực...")
+                    } else if resendSecondsRemaining > 0 {
+                        Label("Gửi lại mã sau \(resendSecondsRemaining)s", systemImage: "clock")
+                    } else {
+                        Label("Gửi mã xác thực 6 số", systemImage: "envelope.badge.fill")
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 4)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(vault.isAuthenticating || resendSecondsRemaining > 0)
+
+            TextField("Mã OTP 6 số", text: $otpCodeInput)
+                .keyboardType(.numberPad)
+                .textContentType(.oneTimeCode)
+                .onChange(of: otpCodeInput) { _, newValue in
+                    let digitsOnly = String(newValue.filter(\.isNumber).prefix(6))
+                    if digitsOnly != newValue {
+                        otpCodeInput = digitsOnly
+                    }
+                    localValidationError = nil
+                }
+
+            Button {
+                handleVerifyOTP()
+            } label: {
+                Text("Xác nhận")
+                    .fontWeight(.semibold)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 4)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.green)
+            .disabled(vault.isAuthenticating)
+
+            Button {
+                openGmailInbox()
+            } label: {
+                Label("Mở hộp thư Gmail", systemImage: "envelope.open.fill")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+
+            if let localValidationError {
+                Text(localValidationError)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+            }
+
+            if let errorMessage = vault.errorMessage {
+                Text(errorMessage)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+            }
+
+            if let authMessage = vault.authMessage {
+                Text(authMessage)
+                    .font(.footnote)
+                    .foregroundStyle(.blue)
+            }
+        } header: {
+            Text("Nhận ngay 10 GB miễn phí qua Gmail")
+        }
+    }
+
+    @ViewBuilder
+    private var googleOAuthSection: some View {
+        if vault.authConfig?.googleEnabled == true {
+            Section("Hoặc đăng nhập 1 chạm") {
+                Button {
+                    Task { await vault.signInWithGoogle() }
+                } label: {
+                    Label("Đăng nhập trực tiếp bằng Google", systemImage: "g.circle.fill")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 4)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(vault.isAuthenticating)
+            }
+        }
+    }
+
+    private var serverFallbackSection: some View {
+        Section {
+            DisclosureGroup("Cấu hình URL máy chủ PineVault", isExpanded: $showServerEditor) {
+                TextField("https://pinevault-100gb.ten-ban.workers.dev", text: $vault.vaultBaseURL)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+
+                HStack {
+                    Button("Kết nối máy chủ") {
+                        localValidationError = nil
+                        Task { await vault.connectAndSync() }
+                    }
+                    .buttonStyle(.bordered)
+
+                    Spacer()
+
+                    if vault.isLoading {
+                        ProgressView()
+                    }
+                }
+            }
+        }
+    }
+
+    private func handleSendOTP() {
+        localValidationError = nil
+        vault.errorMessage = nil
+
+        guard vault.isConfigured else {
+            showServerEditor = true
+            localValidationError = "Chưa có URL máy chủ PineVault hoặc URL không hợp lệ (phải là https://...). Nhập URL ở mục phía dưới hoặc Cài đặt → Cấu hình nâng cao."
+            return
+        }
+        guard VaultService.isValidGmailAddress(emailInput) else {
+            localValidationError = "Vui lòng nhập Gmail hợp lệ (kết thúc bằng @gmail.com)."
+            return
+        }
+
+        Task {
+            if await vault.requestOTP(email: emailInput, displayName: displayNameInput) != nil {
+                startResendCooldown(seconds: 60)
+            }
+        }
+    }
+
+    private func handleVerifyOTP() {
+        localValidationError = nil
+        vault.errorMessage = nil
+
+        guard vault.isConfigured else {
+            showServerEditor = true
+            localValidationError = "Chưa kết nối tới máy chủ PineVault. Hãy cấu hình URL máy chủ trước."
+            return
+        }
+        guard VaultService.isValidGmailAddress(emailInput) else {
+            localValidationError = "Vui lòng nhập đúng địa chỉ Gmail đã nhận mã."
+            return
+        }
+        let cleanCode = otpCodeInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cleanCode.count == 6 else {
+            localValidationError = "Vui lòng nhập đủ 6 chữ số của mã OTP."
+            return
+        }
+
+        Task {
+            let ok = await vault.verifyOTP(
+                email: emailInput,
+                code: cleanCode,
+                displayName: displayNameInput
+            )
+            if ok {
+                otpCodeInput = ""
+                resendTask?.cancel()
+                resendSecondsRemaining = 0
+            }
+        }
+    }
+
+    private func openGmailInbox() {
+        if UIApplication.shared.canOpenURL(AppConfig.gmailAppURL) {
+            openURL(AppConfig.gmailAppURL)
+        } else {
+            openURL(AppConfig.gmailWebFallbackURL)
+        }
+    }
+
+    private func startResendCooldown(seconds: Int) {
+        resendTask?.cancel()
+        resendSecondsRemaining = seconds
+        resendTask = Task { @MainActor in
+            while !Task.isCancelled && resendSecondsRemaining > 0 {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                if Task.isCancelled { break }
+                if resendSecondsRemaining > 0 {
+                    resendSecondsRemaining -= 1
+                }
+            }
+        }
     }
 }
 
@@ -151,7 +303,7 @@ struct QuickUploadSheet: View {
                             systemImage: "person.crop.circle.badge.exclamationmark",
                             description: Text("Đăng nhập bằng Gmail để nhận 10 GB miễn phí và tải video lên lưu trữ.")
                         )
-                        Button("Kết nối & Đăng nhập Gmail") {
+                        Button("Đăng nhập Gmail ngay") {
                             dismiss()
                             onRequestAuth()
                         }
@@ -252,7 +404,7 @@ struct VaultView: View {
             List {
                 if !vault.isSignedIn {
                     Section {
-                        Button("Kết nối & Đăng nhập Gmail (10 GB Free)") {
+                        Button("Đăng nhập Gmail (10 GB Free)") {
                             showAccountSheet = true
                         }
                         .buttonStyle(.borderedProminent)

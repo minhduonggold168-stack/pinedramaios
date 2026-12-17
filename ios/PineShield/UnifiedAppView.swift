@@ -37,6 +37,7 @@ struct UnifiedAppRootView: View {
     @State private var selectedTab: UnifiedTab = .home
     @State private var selectedCategory: YouTubeFeedCategory = .all
     @State private var activeYouTubeVideo: YouTubeVideoItem?
+    @State private var isYouTubeMinimized = false
     @State private var libraryDetail: LibraryDetailDestination?
 
     @State private var showSearchOverlay = false
@@ -61,6 +62,16 @@ struct UnifiedAppRootView: View {
         return result
     }
 
+    private var ytMiniBottomClearance: CGFloat {
+        playback.currentVideo != nil ? 142 : 76
+    }
+
+    private var scrollBottomInset: CGFloat {
+        105
+            + (playback.currentVideo != nil ? 70 : 0)
+            + ((activeYouTubeVideo != nil && isYouTubeMinimized) ? 76 : 0)
+    }
+
     var body: some View {
         ZStack(alignment: .bottom) {
             PineTheme.bg.ignoresSafeArea()
@@ -77,6 +88,7 @@ struct UnifiedAppRootView: View {
                         showUploadSheet: $showUploadSheet,
                         showAccountSheet: $showAccountSheet,
                         videoToAddToPlaylist: $videoToAddToPlaylist,
+                        bottomInset: scrollBottomInset,
                         onOpenYouTube: openYouTube
                     )
                 case .library:
@@ -90,6 +102,7 @@ struct UnifiedAppRootView: View {
                         showAccountSheet: $showAccountSheet,
                         showNewPlaylistAlert: $showNewPlaylistAlert,
                         videoToAddToPlaylist: $videoToAddToPlaylist,
+                        bottomInset: scrollBottomInset,
                         onOpenYouTube: openYouTube
                     )
                 case .settings:
@@ -109,26 +122,30 @@ struct UnifiedAppRootView: View {
                     selectedTab: $selectedTab,
                     userDisplayName: vault.currentUser?.displayName ?? "PinePlay",
                     isSignedIn: vault.isSignedIn,
-                    onTapShorts: { showVerticalFeed = true },
+                    onTapShorts: {
+                        ytPlayer.pause()
+                        showVerticalFeed = true
+                    },
                     onTapAdd: { showCreateMenuSheet = true }
                 )
             }
+
+            YouTubeWatchOverlay(
+                activeVideo: $activeYouTubeVideo,
+                isMinimized: $isYouTubeMinimized,
+                service: youtube,
+                playerController: ytPlayer,
+                bottomDockClearance: ytMiniBottomClearance
+            )
         }
         .preferredColorScheme(.dark)
+        .onChange(of: playback.isPlaying) { _, isPlaying in
+            if isPlaying {
+                ytPlayer.pause()
+            }
+        }
         .sheet(isPresented: $playback.isSheetPresented) {
             VaultPlayerSheet()
-        }
-        .fullScreenCover(
-            isPresented: Binding(
-                get: { activeYouTubeVideo != nil },
-                set: { if !$0 { activeYouTubeVideo = nil } }
-            )
-        ) {
-            YouTubePlayerSheet(
-                activeVideo: $activeYouTubeVideo,
-                service: youtube,
-                playerController: ytPlayer
-            )
         }
         .fullScreenCover(isPresented: $showSearchOverlay) {
             UnifiedSearchOverlay(
@@ -275,6 +292,7 @@ struct UnifiedAppRootView: View {
 
     private func openYouTube(_ item: YouTubeVideoItem) {
         VaultPlaybackManager.shared.pause()
+        isYouTubeMinimized = false
         youtube.recordPlay(item)
         activeYouTubeVideo = item
     }
@@ -384,6 +402,7 @@ struct UnifiedHomeView: View {
     @Binding var showUploadSheet: Bool
     @Binding var showAccountSheet: Bool
     @Binding var videoToAddToPlaylist: YouTubeVideoItem?
+    var bottomInset: CGFloat = 105
     let onOpenYouTube: (YouTubeVideoItem) -> Void
 
     private var combinedVaultVideos: [VaultVideoItem] {
@@ -409,7 +428,7 @@ struct UnifiedHomeView: View {
                     }
                 }
                 .padding(.top, 8)
-                .padding(.bottom, playback.currentVideo != nil ? 175 : 105)
+                .padding(.bottom, bottomInset)
             }
             .refreshable {
                 await youtube.loadHomeFeed(forceRefresh: true)
@@ -764,6 +783,7 @@ struct UnifiedLibraryView: View {
     @Binding var showAccountSheet: Bool
     @Binding var showNewPlaylistAlert: Bool
     @Binding var videoToAddToPlaylist: YouTubeVideoItem?
+    var bottomInset: CGFloat = 105
     let onOpenYouTube: (YouTubeVideoItem) -> Void
 
     private var profileTitle: String {
@@ -792,7 +812,7 @@ struct UnifiedLibraryView: View {
                     libraryPlaylistsSection
                 }
                 .padding(.top, 4)
-                .padding(.bottom, playback.currentVideo != nil ? 175 : 105)
+                .padding(.bottom, bottomInset)
             }
         }
         .background(PineTheme.bg)
@@ -1715,255 +1735,3 @@ private struct VerticalEmptySheet: View {
         .preferredColorScheme(.dark)
     }
 }
-
-struct UnifiedSettingsView: View {
-    @ObservedObject var vault: VaultService
-    @ObservedObject var youtube: YouTubeService
-    @ObservedObject private var offlineStore = OfflineVideoStore.shared
-    @Environment(\.openURL) private var openURL
-    @Environment(\.dismiss) private var dismiss
-
-    @Binding var showAccountSheet: Bool
-    @Binding var showUploadSheet: Bool
-    var showsCloseButton: Bool = false
-
-    @AppStorage("pineshield.dns.workerURL") private var customWorkerDNS = ""
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                accountAndStorageSection
-                dnsProtectionSection
-                youtubeSettingsSection
-                offlineAndTransparencySection
-            }
-            .navigationTitle("Cài đặt")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                if showsCloseButton {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button("Xong") {
-                            dismiss()
-                        }
-                    }
-                }
-            }
-        }
-        .preferredColorScheme(.dark)
-    }
-
-    private var accountAndStorageSection: some View {
-        Section("Tài khoản & Kho 10 GB Free") {
-            if let user = vault.currentUser {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(user.email)
-                        .font(.headline)
-                    Text("Gói Free · 10 GB miễn phí · Phát nền như Spotify")
-                        .font(.caption)
-                        .foregroundStyle(PineTheme.emerald)
-                }
-
-                if let quota = vault.quota {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ProgressView(value: min(1.0, quota.percentUsed / 100.0))
-                            .tint(quota.percentUsed > 90 ? .red : .blue)
-                        HStack {
-                            Text("Đã dùng \(VaultService.formatBytes(quota.usedBytes)) / \(VaultService.formatBytes(quota.limitBytes))")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Text("\(quota.videoCount) video")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-
-                Button("Tải video mới lên") {
-                    if showsCloseButton {
-                        dismiss()
-                        Task {
-                            try? await Task.sleep(nanoseconds: 320_000_000)
-                            showUploadSheet = true
-                        }
-                    } else {
-                        showUploadSheet = true
-                    }
-                }
-
-                Button("Làm mới thư viện") {
-                    Task { await vault.refreshLibrary() }
-                }
-
-                Button("Đổi máy chủ / Tài khoản") {
-                    if showsCloseButton {
-                        dismiss()
-                        Task {
-                            try? await Task.sleep(nanoseconds: 320_000_000)
-                            showAccountSheet = true
-                        }
-                    } else {
-                        showAccountSheet = true
-                    }
-                }
-
-                Button("Đăng xuất", role: .destructive) {
-                    Task { await vault.logout() }
-                }
-            } else {
-                Text("Kết nối máy chủ PineVault và đăng nhập Gmail để nhận ngay 10 GB lưu trữ video riêng tư miễn phí.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                Button {
-                    if showsCloseButton {
-                        dismiss()
-                        Task {
-                            try? await Task.sleep(nanoseconds: 320_000_000)
-                            showAccountSheet = true
-                        }
-                    } else {
-                        showAccountSheet = true
-                    }
-                } label: {
-                    Label("Kết nối & Đăng nhập Gmail", systemImage: "person.badge.key.fill")
-                }
-                .buttonStyle(.borderedProminent)
-            }
-        }
-    }
-
-    private var dnsProtectionSection: some View {
-        Section("Chặn Quảng Cáo DNS (iOS 18–27)") {
-            #if PINESHIELD_TUNNEL
-            BuiltInDNSSettingsBlock()
-            #endif
-
-            Button {
-                if let url = URL(string: "https://github.com/minhduonggold168-stack/pinedramaios/releases/download/latest/pineshield-adguard.mobileconfig") {
-                    openURL(url)
-                }
-            } label: {
-                Label("Cài hồ sơ DNS 1 chạm qua Safari (Miễn phí)", systemImage: "safari.fill")
-            }
-
-            Button {
-                if let url = URL(string: "https://github.com/minhduonggold168-stack/pinedramaios/releases/download/latest/pineshield-mullvad.mobileconfig") {
-                    openURL(url)
-                }
-            } label: {
-                Label("Hồ sơ dự phòng Mullvad AdBlock DNS", systemImage: "shield.lefthalf.filled")
-            }
-
-            VStack(alignment: .leading, spacing: 6) {
-                TextField("URL Cloudflare Worker DNS riêng (tùy chọn)", text: $customWorkerDNS)
-                    .keyboardType(.URL)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-
-                if let workerProfileURL = sanitizedWorkerProfileURL(mode: "standard") {
-                    Button {
-                        openURL(workerProfileURL)
-                    } label: {
-                        Label("Cài hồ sơ Cloudflare Worker trên Safari", systemImage: "arrow.up.right.square")
-                    }
-                    .font(.caption.bold())
-                }
-            }
-
-            Text("Hồ sơ .mobileconfig hoạt động ngay trên iOS 18–27 sau khi bấm Cho phép và Cài đặt trong Cài đặt iPhone, không cần chứng chỉ trả phí.")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-        }
-    }
-
-    private var youtubeSettingsSection: some View {
-        Section("YouTube Data API v3 (Tùy chọn)") {
-            SecureField("AIzaSy...", text: $youtube.apiKey)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-
-            Text("Trang chủ đã tự đề xuất video mới từ RSS chính thức của YouTube mà không cần API Key. Thêm API Key miễn phí để mở rộng Trending Việt Nam và tìm kiếm toàn YouTube.")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-        }
-    }
-
-    private var offlineAndTransparencySection: some View {
-        Section("Bộ nhớ Offline & Phạm vi chính thống") {
-            HStack {
-                Text("Dung lượng Offline đã tải")
-                Spacer()
-                Text("\(offlineStore.offlineVideos.count) video · \(VaultService.formatBytes(offlineStore.totalOfflineBytes))")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            if !offlineStore.offlineVideos.isEmpty {
-                Button("Xóa toàn bộ video Offline", role: .destructive) {
-                    offlineStore.clearAllOffline()
-                }
-            }
-
-            Text(
-                "Ứng dụng sử dụng hoàn toàn API chính thống của Apple (AVPlayer, MPNowPlayingInfoCenter, DNS DoH) và nguồn chính thức của YouTube (Atom RSS, Data API v3, youtube-nocookie.com). " +
-                "Chỉ video cá nhân trong Kho 10 GB hỗ trợ tắt màn hình nghe nền như Spotify và lưu Offline."
-            )
-            .font(.caption2)
-            .foregroundStyle(.secondary)
-        }
-    }
-
-    private func sanitizedWorkerProfileURL(mode: String) -> URL? {
-        let trimmed = customWorkerDNS.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              let parsed = URLComponents(string: trimmed),
-              parsed.scheme?.lowercased() == "https",
-              let host = parsed.host, !host.isEmpty else {
-            return nil
-        }
-        var clean = URLComponents()
-        clean.scheme = "https"
-        clean.host = host
-        clean.port = parsed.port
-        clean.path = "/profile/\(mode).mobileconfig"
-        return clean.url
-    }
-}
-
-#if PINESHIELD_TUNNEL
-private struct BuiltInDNSSettingsBlock: View {
-    @StateObject private var controller = TunnelController()
-
-    var body: some View {
-        Toggle(
-            isOn: Binding(
-                get: { controller.isConnectedOrConnecting },
-                set: { wantOn in
-                    if wantOn != controller.isConnectedOrConnecting {
-                        controller.toggleTunnel()
-                    }
-                }
-            )
-        ) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Bật lọc DNS tích hợp (NetworkExtension)")
-                Text(controller.statusLabel)
-                    .font(.caption)
-                    .foregroundStyle(controller.isConnectedOrConnecting ? PineTheme.emerald : .secondary)
-            }
-        }
-        .disabled(controller.isBusy)
-
-        if let err = controller.errorMessage {
-            Text(err)
-                .font(.caption2)
-                .foregroundStyle(.red)
-        }
-
-        NavigationLink("Chi tiết bộ lọc & Nhật ký DNS") {
-            DNSView(embeddedInNavigation: true)
-        }
-    }
-}
-#endif

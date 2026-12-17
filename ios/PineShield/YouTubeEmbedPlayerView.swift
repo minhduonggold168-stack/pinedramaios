@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import SwiftUI
 import WebKit
@@ -42,10 +43,14 @@ final class YouTubePlayerController: ObservableObject {
     weak var webView: WKWebView?
     @Published var isPlayerReady: Bool = false
     @Published var isPlaying: Bool = false
+    @Published var isMuted: Bool = false
+    @Published var currentTime: Double = 0
+    @Published var duration: Double = 0
     @Published var playbackRate: Double = 1.0
     var onVideoEnded: (() -> Void)?
 
     func play() {
+        activatePlaybackSession()
         webView?.evaluateJavaScript("window.pineYTPlay && window.pineYTPlay();")
     }
 
@@ -61,8 +66,16 @@ final class YouTubePlayerController: ObservableObject {
         }
     }
 
+    func seekTo(_ seconds: Double) {
+        let clamped = max(0.0, seconds)
+        currentTime = clamped
+        webView?.evaluateJavaScript("window.pineYTSeekTo && window.pineYTSeekTo(\(clamped));")
+    }
+
     func seekBy(_ seconds: Double) {
         let clamped = max(-300.0, min(300.0, seconds))
+        let target = max(0.0, currentTime + clamped)
+        currentTime = target
         webView?.evaluateJavaScript("window.pineYTSeekBy && window.pineYTSeekBy(\(clamped));")
     }
 
@@ -70,6 +83,22 @@ final class YouTubePlayerController: ObservableObject {
         let clamped = max(0.25, min(2.0, rate))
         playbackRate = clamped
         webView?.evaluateJavaScript("window.pineYTSetRate && window.pineYTSetRate(\(clamped));")
+    }
+
+    func toggleMute() {
+        let nextMuted = !isMuted
+        isMuted = nextMuted
+        webView?.evaluateJavaScript("window.pineYTSetMuted && window.pineYTSetMuted(\(nextMuted ? "true" : "false"));")
+    }
+
+    func requestPictureInPicture() {
+        webView?.evaluateJavaScript("window.pineYTRequestPiP && window.pineYTRequestPiP();")
+    }
+
+    func activatePlaybackSession() {
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .moviePlayback)
+        try? session.setActive(true)
     }
 }
 
@@ -102,6 +131,9 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
                 return
             }
             let stateCode = (payload["state"] as? NSNumber)?.intValue
+            let cur = (payload["currentTime"] as? NSNumber)?.doubleValue
+            let dur = (payload["duration"] as? NSNumber)?.doubleValue
+            let muted = (payload["muted"] as? NSNumber)?.boolValue
 
             Task { @MainActor [weak self] in
                 guard let self, let controller = self.controller else { return }
@@ -109,10 +141,27 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
                 case "ready":
                     self.playerReady = true
                     controller.isPlayerReady = true
+                    if let dur, dur.isFinite, dur > 0 {
+                        controller.duration = dur
+                    }
+                case "timeUpdate":
+                    if let cur, cur.isFinite, cur >= 0 {
+                        controller.currentTime = cur
+                    }
+                    if let dur, dur.isFinite, dur > 0 {
+                        controller.duration = dur
+                    }
+                    if let muted {
+                        controller.isMuted = muted
+                    }
+                    if let stateCode {
+                        controller.isPlaying = (stateCode == 1)
+                    }
                 case "stateChange":
                     guard let stateCode else { return }
                     switch stateCode {
                     case 1:
+                        controller.activatePlaybackSession()
                         controller.isPlaying = true
                     case 2, 3, -1:
                         controller.isPlaying = false
@@ -148,6 +197,7 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
         webView.scrollView.isScrollEnabled = false
         webView.scrollView.bounces = false
         controller.webView = webView
+        controller.activatePlaybackSession()
         return webView
     }
 
@@ -199,6 +249,8 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
             }
             ctrl.isPlayerReady = false
             ctrl.isPlaying = false
+            ctrl.currentTime = 0
+            ctrl.duration = 0
         }
         uiView.configuration.userContentController.removeScriptMessageHandler(forName: "pineYT")
         uiView.stopLoading()
@@ -240,6 +292,8 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
             var pinePlayer = null;
             var pinePendingVideoId = "\(videoID)";
             var pinePendingRate = \(safeRate);
+            var pineTickTimer = null;
+
             function pineNotify(payload) {
               try {
                 if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.pineYT) {
@@ -247,6 +301,21 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
                 }
               } catch (e) {}
             }
+
+            function startTicking() {
+              if (pineTickTimer) return;
+              pineTickTimer = setInterval(function () {
+                if (!pinePlayer || !pinePlayer.getCurrentTime) return;
+                try {
+                  var cur = Number(pinePlayer.getCurrentTime() || 0);
+                  var dur = Number(pinePlayer.getDuration ? (pinePlayer.getDuration() || 0) : 0);
+                  var muted = Boolean(pinePlayer.isMuted && pinePlayer.isMuted());
+                  var state = Number(pinePlayer.getPlayerState ? pinePlayer.getPlayerState() : -1);
+                  pineNotify({ event: 'timeUpdate', currentTime: cur, duration: dur, muted: muted, state: state });
+                } catch (err) {}
+              }, 500);
+            }
+
             function onYouTubeIframeAPIReady() {
               pinePlayer = new YT.Player('player', {
                 host: 'https://www.youtube-nocookie.com',
@@ -254,8 +323,12 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
                 width: '100%',
                 height: '100%',
                 playerVars: {
+                  controls: 0,
                   playsinline: 1,
                   rel: 0,
+                  iv_load_policy: 3,
+                  fs: 0,
+                  disablekb: 1,
                   modestbranding: 1,
                   autoplay: 1,
                   enablejsapi: 1,
@@ -266,7 +339,10 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
                     if (pinePendingRate && pinePendingRate !== 1) {
                       try { e.target.setPlaybackRate(pinePendingRate); } catch (err) {}
                     }
-                    pineNotify({ event: 'ready' });
+                    var dur = 0;
+                    try { dur = Number(e.target.getDuration() || 0); } catch (err) {}
+                    pineNotify({ event: 'ready', duration: dur });
+                    startTicking();
                   },
                   onStateChange: function (e) {
                     pineNotify({ event: 'stateChange', state: e.data });
@@ -274,11 +350,15 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
                 }
               });
             }
+
             window.pineYTPlay = function () {
               if (pinePlayer && pinePlayer.playVideo) pinePlayer.playVideo();
             };
             window.pineYTPause = function () {
               if (pinePlayer && pinePlayer.pauseVideo) pinePlayer.pauseVideo();
+            };
+            window.pineYTSeekTo = function (sec) {
+              if (pinePlayer && pinePlayer.seekTo) pinePlayer.seekTo(Math.max(0, Number(sec || 0)), true);
             };
             window.pineYTSeekBy = function (delta) {
               if (pinePlayer && pinePlayer.getCurrentTime && pinePlayer.seekTo) {
@@ -293,6 +373,23 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
                 pinePlayer.setPlaybackRate(pinePendingRate);
               }
             };
+            window.pineYTSetMuted = function (shouldMute) {
+              if (!pinePlayer) return;
+              if (shouldMute && pinePlayer.mute) pinePlayer.mute();
+              if (!shouldMute && pinePlayer.unMute) pinePlayer.unMute();
+            };
+            window.pineYTRequestPiP = function () {
+              try {
+                var iframe = document.querySelector('#player iframe') || document.querySelector('iframe');
+                var doc = iframe && iframe.contentDocument ? iframe.contentDocument : document;
+                var video = doc.querySelector('video');
+                if (video && video.webkitSetPresentationMode) {
+                  video.webkitSetPresentationMode(
+                    video.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture'
+                  );
+                }
+              } catch (err) {}
+            };
             window.pineYTLoadVideo = function (vid, rate) {
               pinePendingVideoId = vid;
               if (rate) pinePendingRate = Number(rate);
@@ -303,6 +400,12 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
                 }
               }
             };
+            window.addEventListener('beforeunload', function () {
+              if (pineTickTimer) {
+                clearInterval(pineTickTimer);
+                pineTickTimer = null;
+              }
+            });
           </script>
           <script src="https://www.youtube.com/iframe_api"></script>
         </body>

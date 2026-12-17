@@ -126,7 +126,7 @@ enum VaultClientError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .invalidServerURL:
-            return "URL Worker Vault không hợp lệ. Vui lòng nhập URL bắt đầu bằng https://."
+            return "Chưa cấu hình URL máy chủ PineVault. Hãy vào Cài đặt → Cấu hình nâng cao để nhập URL máy chủ (https://...)."
         case .missingFileSize:
             return "Không đọc được kích thước file video."
         case .quotaExceeded:
@@ -199,7 +199,7 @@ final class GoogleWebAuthCoordinator: NSObject, ASWebAuthenticationPresentationC
         try await withCheckedThrowingContinuation { continuation in
             let session = ASWebAuthenticationSession(
                 url: startURL,
-                callbackURLScheme: "pineshield"
+                callbackURLScheme: AppConfig.oauthCallbackScheme
             ) { [weak self] callbackURL, error in
                 Task { @MainActor [weak self] in
                     self?.activeSession = nil
@@ -268,12 +268,27 @@ final class VaultService: ObservableObject {
     private let googleCoordinator = GoogleWebAuthCoordinator()
 
     init() {
-        self.vaultBaseURL = UserDefaults.standard.string(forKey: Keys.baseURL) ?? ""
+        let saved = UserDefaults.standard.string(forKey: Keys.baseURL)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.vaultBaseURL = saved.isEmpty ? AppConfig.DEFAULT_VAULT_SERVER_URL : saved
         self.sessionToken = KeychainTokenStore.loadToken()
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 60
         config.timeoutIntervalForResource = 600
         self.session = URLSession(configuration: config)
+    }
+
+    static func isValidGmailAddress(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let parts = trimmed.split(separator: "@", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return false }
+        let local = String(parts[0])
+        let domain = String(parts[1])
+        guard !local.isEmpty, local.count <= 64,
+              domain == "gmail.com" || domain == "googlemail.com" else {
+            return false
+        }
+        return local.range(of: "^[a-z0-9._+-]+$", options: .regularExpression) != nil
     }
 
     var isConfigured: Bool {
@@ -357,6 +372,10 @@ final class VaultService: ObservableObject {
     }
 
     func requestOTP(email: String, displayName: String) async -> OTPRequestResponse? {
+        guard Self.isValidGmailAddress(email) else {
+            errorMessage = "Vui lòng nhập địa chỉ Gmail hợp lệ (ví dụ: tenban@gmail.com)."
+            return nil
+        }
         guard let origin = normalizedOriginURL() else {
             errorMessage = VaultClientError.invalidServerURL.localizedDescription
             return nil
