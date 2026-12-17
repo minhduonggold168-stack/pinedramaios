@@ -45,3 +45,17 @@ jobs:
           node --check vault-worker/src/streaming.js
           node --check vault-worker/src/ui.js
           node --check docs/app.js
+
+      - name: Verify Docker VPS image builds and passes health check
+        run: |
+          docker build -t pinevault-vps-ci .
+          docker run -d --name pinevault-ci-test -p 127.0.0.1:8090:8090 -e SESSION_SECRET=ci-test-secret pinevault-vps-ci
+          trap "docker rm -f pinevault-ci-test >/dev/null 2>&1 || true" EXIT
+          for i in $(seq 1 15); do
+            if curl -fsS http://127.0.0.1:8090/api/health; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs pinevault-ci-test
+          exit 1

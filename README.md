@@ -68,6 +68,31 @@ Thư mục [`vault-worker/`](vault-worker/) là nền tảng tải lên & phát 
 
 ---
 
+## Phần 3B: Triển khai Online 24/7 Miễn Phí (160–200 GB trên Oracle Cloud Always Free / VPS Linux)
+
+Nếu muốn **miễn phí hoàn toàn dung lượng ~160–200 GB** (không cần trả phí lưu trữ R2) bằng 1 VPS miễn phí trọn đời (như Oracle Cloud Always Free ARM64) hoặc bất kỳ VPS Linux nào (Ubuntu/Debian):
+
+1. Tạo 1 máy ảo Ubuntu trên Oracle Cloud Always Free (cấp sẵn tối đa 200 GB ổ đĩa miễn phí + 10 TB băng thông/tháng).
+2. Trong **Oracle Cloud Console → Networking → VCN → Security List**, mở cổng **TCP 80** và **TCP 443** (`0.0.0.0/0`).
+3. SSH vào VPS và chạy đúng các lệnh sau:
+   ```bash
+   git clone https://github.com/minhduonggold168-stack/pinedramaios.git
+   cd pinedramaios
+   bash deploy/vps/install.sh
+   ```
+   Script sẽ tự cài Docker, tự sinh `SESSION_SECRET`, tự tạo chứng chỉ **HTTPS miễn phí** (qua `sslip.io` + Caddy), và chạy container online 24/7 với hạn mức mặc định **10 GB Free / tài khoản Gmail** (tổng kho **160 GB**).
+4. Nếu Ubuntu trên Oracle mặc định chặn tường lửa `iptables`, mở thêm 2 dòng này:
+   ```bash
+   sudo iptables -I INPUT 6 -m state --state NEW -p tcp --dport 80 -j ACCEPT
+   sudo iptables -I INPUT 6 -m state --state NEW -p tcp --dport 443 -j ACCEPT
+   ```
+5. Điền `RESEND_API_KEY` (gửi mã xác thực Gmail) và/hoặc `GOOGLE_CLIENT_ID` + `GOOGLE_CLIENT_SECRET` (đăng nhập trực tiếp bằng Gmail) vào file `deploy/vps/.env`, sau đó khởi động lại:
+   ```bash
+   cd ~/pinedramaios/deploy/vps && docker compose --env-file .env up -d
+   ```
+
+---
+
 ## Phần 4: App iOS 3 trong 1 & Ký `.ipa` khi có chứng chỉ Apple Developer
 
 Thư mục [`ios/`](ios/) chứa ứng dụng SwiftUI native (target `iOS 18.0+`, hỗ trợ trọn iOS 18, 26, 27) gồm 3 tab:

@@ -490,6 +490,152 @@ class MultiUserAuthAndQuotaTests(unittest.TestCase):
         st, _, q_aborted_raw = user_a.req("GET", "/api/quota", use_bearer=True)
         self.assertEqual(json.loads(q_aborted_raw.decode("utf-8"))["reservedBytes"], 0)
 
+    def test_multimegabyte_streaming_and_expired_cleanup(self) -> None:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="pinevault-stream-"))
+        srv = vault_dev_server.create_vault_server(
+            host="127.0.0.1",
+            port=0,
+            storage_dir=tmp_dir,
+            default_user_quota_bytes=10 * 1024 * 1024,
+            global_quota_bytes=20 * 1024 * 1024,
+            chunk_size_bytes=1024 * 1024,
+            allow_dev_otp_preview=True,
+            quiet=True,
+        )
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            client = MultiUserVaultClient(base)
+            client.login_otp("streamtest@gmail.com", "Stream Tester")
+
+            # 2.3 MiB file across 3 parts -> exercises >1 MiB streaming loops in part, assembly, and HTTP Range.
+            payload = os.urandom(2 * 1024 * 1024 + 321_000)
+            expected_sha = hashlib.sha256(payload).hexdigest()
+            st, _, init_raw = client.req(
+                "POST",
+                "/api/uploads/init",
+                data=json.dumps({"filename": "stream.mp4", "contentType": "video/mp4", "size": len(payload)}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                use_bearer=True,
+            )
+            self.assertEqual(st, 200)
+            init_obj = json.loads(init_raw.decode("utf-8"))
+
+            parts = []
+            part_size = 900 * 1024
+            for idx, offset in enumerate(range(0, len(payload), part_size), start=1):
+                chunk = payload[offset : offset + part_size]
+                q = urllib.parse.urlencode({"key": init_obj["key"], "uploadId": init_obj["uploadId"], "partNumber": idx})
+                pst, _, praw = client.req("PUT", f"/api/uploads/part?{q}", data=chunk, use_bearer=True)
+                self.assertEqual(pst, 200)
+                parts.append(json.loads(praw.decode("utf-8")))
+
+            cst, _, craw = client.req(
+                "POST",
+                "/api/uploads/complete",
+                data=json.dumps({"key": init_obj["key"], "uploadId": init_obj["uploadId"], "parts": parts}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                use_bearer=True,
+            )
+            self.assertEqual(cst, 200)
+            stream_path = json.loads(craw.decode("utf-8"))["streamPath"]
+
+            fst, _, full_bytes = client.req("GET", stream_path)
+            self.assertEqual(fst, 200)
+            self.assertEqual(hashlib.sha256(full_bytes).hexdigest(), expected_sha)
+
+            rst, _, mid_slice = client.req("GET", stream_path, headers={"Range": "bytes=1048570-1548575"})
+            self.assertEqual(rst, 206)
+            self.assertEqual(mid_slice, payload[1048570:1548576])
+
+            # Test expired reservation cleanup removes staging folders cleanly.
+            st2, _, init2_raw = client.req(
+                "POST",
+                "/api/uploads/init",
+                data=json.dumps({"filename": "stale.mp4", "contentType": "video/mp4", "size": 256 * 1024}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                use_bearer=True,
+            )
+            self.assertEqual(st2, 200)
+            stale_id = json.loads(init2_raw.decode("utf-8"))["uploadId"]
+            self.assertTrue((tmp_dir / "staging" / stale_id).is_dir())
+            with srv.store.lock:
+                srv.store.conn.execute(
+                    "UPDATE upload_reservations SET expires_at = '2020-01-01T00:00:00+00:00' WHERE upload_id = ?",
+                    (stale_id,),
+                )
+                srv.store.conn.commit()
+            cleaned = srv.store.cleanup_expired_staging()
+            self.assertEqual(cleaned, 1)
+            self.assertFalse((tmp_dir / "staging" / stale_id).exists())
+        finally:
+            srv.shutdown()
+            srv.store.close()
+            srv.server_close()
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def test_reverse_proxy_https_cookies_and_prod_otp_safety(self) -> None:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="pinevault-proxy-"))
+        srv = vault_dev_server.create_vault_server(
+            host="127.0.0.1",
+            port=0,
+            storage_dir=tmp_dir,
+            allow_dev_otp_preview=False,
+            resend_api_key="",
+            google_enabled=True,
+            google_exchange_fn=lambda code: {
+                "sub": "sub-https-1",
+                "email": "proxyuser@gmail.com",
+                "email_verified": True,
+                "name": "Proxy User",
+            },
+            quiet=True,
+        )
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            client = MultiUserVaultClient(base)
+
+            # In production mode without RESEND_API_KEY, OTP request returns 503 and never exposes devOtpPreview.
+            st, _, raw = client.req(
+                "POST",
+                "/api/auth/otp/request",
+                data=json.dumps({"email": "proxyuser@gmail.com"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st, 503)
+            self.assertNotIn("devOtpPreview", raw.decode("utf-8"))
+
+            # Behind Caddy HTTPS proxy headers, Google start & callback use https:// and Secure cookies.
+            proxy_hdrs = {
+                "X-Forwarded-Proto": "https",
+                "X-Forwarded-Host": "vault.example.com",
+            }
+            st, hdrs, _ = client.req("GET", "/api/auth/google/start?client=web", headers=proxy_hdrs)
+            self.assertEqual(st, 302)
+            google_query = urllib.parse.parse_qs(urllib.parse.urlparse(hdrs["Location"]).query)
+            self.assertEqual(google_query["redirect_uri"][0], "https://vault.example.com/api/auth/google/callback")
+            state = google_query["state"][0]
+
+            st, hdrs, _ = client.req(
+                "GET",
+                f"/api/auth/google/callback?code=ok&state={urllib.parse.quote(state)}",
+                headers=proxy_hdrs,
+            )
+            self.assertEqual(st, 302)
+            self.assertEqual(hdrs["Location"], "https://vault.example.com/")
+            set_cookie = hdrs.get("Set-Cookie", "")
+            self.assertIn("HttpOnly", set_cookie)
+            self.assertIn("SameSite=Lax", set_cookie)
+            self.assertIn("Secure", set_cookie)
+        finally:
+            srv.shutdown()
+            srv.store.close()
+            srv.server_close()
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
 
 class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
     def test_vault_worker_js_balanced_delimiters_and_prod_safety(self) -> None:
@@ -534,6 +680,30 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
 
         deploy_vault = (REPO_ROOT / ".github" / "workflows" / "deploy-vault.yml").read_text(encoding="utf-8")
         self.assertIn("d1 migrations apply", deploy_vault)
+
+    def test_vps_docker_deployment_bundle_exists(self) -> None:
+        expected_files = [
+            "Dockerfile",
+            ".dockerignore",
+            "deploy/vps/Caddyfile",
+            "deploy/vps/docker-compose.yml",
+            "deploy/vps/env.example",
+            "deploy/vps/install.sh",
+        ]
+        for rel in expected_files:
+            self.assertTrue((REPO_ROOT / rel).is_file(), msg=f"Missing VPS file: {rel}")
+
+        dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("ALLOW_DEV_OTP_PREVIEW=false", dockerfile)
+        self.assertIn("scripts/vault_dev_server.py", dockerfile)
+
+        caddyfile = (REPO_ROOT / "deploy" / "vps" / "Caddyfile").read_text(encoding="utf-8")
+        self.assertIn("flush_interval -1", caddyfile)
+        self.assertIn("reverse_proxy pinevault:8090", caddyfile)
+
+        compose = (REPO_ROOT / "deploy" / "vps" / "docker-compose.yml").read_text(encoding="utf-8")
+        self.assertIn("pinevault_data:/data", compose)
+        self.assertIn("caddy:2-alpine", compose)
 
 
 if __name__ == "__main__":

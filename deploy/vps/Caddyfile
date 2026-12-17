@@ -1,0 +1,9 @@
+{$VAULT_DOMAIN::80} {
+	request_body {
+		max_size 64MB
+	}
+
+	reverse_proxy pinevault:8090 {
+		flush_interval -1
+	}
+}

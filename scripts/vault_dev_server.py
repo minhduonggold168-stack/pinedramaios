@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local pure-Python SQLite + disk simulator of Multi-User PineVault (D1 + R2)."""
+"""Production-ready Python SQLite + disk server for Multi-User PineVault (local & Docker VPS)."""
 
 from __future__ import annotations
 
@@ -9,14 +9,18 @@ import datetime
 import hashlib
 import hmac
 import json
+import os
 import re
 import secrets
 import shutil
+import signal
 import sqlite3
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,11 +33,12 @@ ALLOWED_EXTENSIONS = {".mp4", ".mov", ".m4v", ".webm", ".mkv", ".m3u8"}
 EMAIL_RE = re.compile(r"^[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}$")
 SAFE_USER_KEY_RE = re.compile(r"^users/[A-Za-z0-9_-]+/[A-Za-z0-9._-]+$")
 DEFAULT_USER_QUOTA_BYTES = 10 * 1024 * 1024 * 1024
-DEFAULT_GLOBAL_QUOTA_BYTES = 100 * 1024 * 1024 * 1024
+DEFAULT_GLOBAL_QUOTA_BYTES = 160 * 1024 * 1024 * 1024
 DEFAULT_MAX_FILE_BYTES = 10 * 1024 * 1024 * 1024
 DEFAULT_CHUNK_SIZE_BYTES = 16 * 1024 * 1024
 DEFAULT_MAX_ACTIVE_UPLOADS = 2
 DEFAULT_RESERVATION_TTL_SECONDS = 6 * 3600
+STREAM_CHUNK_SIZE = 1024 * 1024  # 1 MiB bounded I/O buffer
 SESSION_COOKIE_NAME = "pinevault_session"
 
 
@@ -163,7 +168,7 @@ def parse_byte_range(range_header: str, total_size: int) -> dict[str, Any] | Non
     if not match:
         return {"invalid": True}
     start_str, end_str = match.groups()
-    if not start_str and not end_str or total_size <= 0:
+    if (not start_str and not end_str) or total_size <= 0:
         return {"invalid": True}
 
     if not start_str:
@@ -183,8 +188,81 @@ def parse_byte_range(range_header: str, total_size: int) -> dict[str, Any] | Non
     return {"invalid": False, "offset": start, "length": end - start + 1, "start": start, "end": end}
 
 
+def send_otp_email_resend(*, email: str, code: str, api_key: str, email_from: str) -> tuple[bool, str]:
+    payload = json.dumps(
+        {
+            "from": email_from,
+            "to": [email],
+            "subject": f"Mã xác thực PineVault của bạn: {code}",
+            "html": (
+                '<div style="font-family:sans-serif;line-height:1.6">'
+                "<h2>Mã xác thực đăng nhập PineVault</h2>"
+                "<p>Sử dụng mã 6 chữ số bên dưới để đăng nhập vào kho video miễn phí 10 GB của bạn:</p>"
+                f'<p style="font-size:28px;font-weight:bold;letter-spacing:6px;color:#2563eb">{code}</p>'
+                "<p>Mã có hiệu lực trong <strong>10 phút</strong>.</p>"
+                "</div>"
+            ),
+            "text": f"Mã xác thực PineVault của bạn là {code} (có hiệu lực trong 10 phút).",
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        "https://api.resend.com/emails",
+        data=payload,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "pinevault-server/1.0",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            if 200 <= resp.status < 300:
+                return True, ""
+            return False, f"resend_http_{resp.status}"
+    except urllib.error.HTTPError as err:
+        with err:
+            return False, f"resend_http_{err.code}"
+    except (urllib.error.URLError, TimeoutError) as exc:
+        return False, str(exc)
+
+
+def exchange_google_oauth_code(
+    *, code: str, client_id: str, client_secret: str, redirect_uri: str
+) -> dict[str, Any] | None:
+    token_body = urllib.parse.urlencode(
+        {
+            "code": code,
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "redirect_uri": redirect_uri,
+            "grant_type": "authorization_code",
+        }
+    ).encode("utf-8")
+    token_req = urllib.request.Request(
+        "https://oauth2.googleapis.com/token",
+        data=token_body,
+        method="POST",
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    try:
+        with urllib.request.urlopen(token_req, timeout=10) as resp:
+            token_data = json.loads(resp.read().decode("utf-8"))
+        access_token = token_data.get("access_token")
+        if not access_token:
+            return None
+        info_req = urllib.request.Request(
+            "https://openidconnect.googleapis.com/v1/userinfo",
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
+        with urllib.request.urlopen(info_req, timeout=10) as info_resp:
+            return json.loads(info_resp.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
 class MultiUserVaultStore:
-    """Thread-safe SQLite + local disk simulator matching D1 + R2 semantics."""
+    """Thread-safe SQLite (WAL) + streaming disk store matching D1 + R2 semantics."""
 
     def __init__(
         self,
@@ -217,9 +295,16 @@ class MultiUserVaultStore:
 
         self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA journal_mode=WAL;")
+        self.conn.execute("PRAGMA synchronous=NORMAL;")
+        self.conn.execute("PRAGMA busy_timeout=5000;")
         self.conn.execute("PRAGMA foreign_keys = ON;")
         self.conn.executescript(MIGRATION_SQL_PATH.read_text(encoding="utf-8"))
         self.conn.commit()
+
+        with self.lock:
+            self._expire_stale_locked()
+            self._cleanup_orphan_staging_locked()
 
     def close(self) -> None:
         with self.lock:
@@ -242,13 +327,39 @@ class MultiUserVaultStore:
             raise ValueError("uploadId escapes staging_dir")
         return path
 
-    def _expire_stale_locked(self) -> None:
+    def _expire_stale_locked(self) -> list[str]:
         now = _now_iso()
-        self.conn.execute(
-            "UPDATE upload_reservations SET status = 'expired' WHERE status = 'active' AND expires_at <= ?",
+        rows = self.conn.execute(
+            "SELECT upload_id FROM upload_reservations WHERE status = 'active' AND expires_at <= ?",
             (now,),
-        )
-        self.conn.commit()
+        ).fetchall()
+        expired_ids = [r["upload_id"] for r in rows]
+        if expired_ids:
+            self.conn.execute(
+                "UPDATE upload_reservations SET status = 'expired' WHERE status = 'active' AND expires_at <= ?",
+                (now,),
+            )
+            self.conn.commit()
+            for uid in expired_ids:
+                shutil.rmtree(self.staging_dir / uid, ignore_errors=True)
+        return expired_ids
+
+    def _cleanup_orphan_staging_locked(self) -> None:
+        active_ids = {
+            r["upload_id"]
+            for r in self.conn.execute(
+                "SELECT upload_id FROM upload_reservations WHERE status = 'active'"
+            ).fetchall()
+        }
+        for entry in self.staging_dir.iterdir():
+            if entry.is_dir() and entry.name not in active_ids:
+                shutil.rmtree(entry, ignore_errors=True)
+
+    def cleanup_expired_staging(self) -> int:
+        with self.lock:
+            expired = self._expire_stale_locked()
+            self._cleanup_orphan_staging_locked()
+            return len(expired)
 
     def get_user(self, user_id: str) -> dict[str, Any] | None:
         with self.lock:
@@ -258,7 +369,6 @@ class MultiUserVaultStore:
     def upsert_gmail_user(self, email: str, display_name: str = "", google_sub: str | None = None) -> dict[str, Any]:
         with self.lock:
             now = _now_iso()
-            row = None
             if google_sub:
                 row = self.conn.execute(
                     "SELECT * FROM users WHERE google_sub = ? OR email = ?", (google_sub, email)
@@ -454,18 +564,16 @@ class MultiUserVaultStore:
             self.conn.commit()
             return 200, {"key": key, "uploadId": upload_id, "chunkSizeBytes": self.chunk_size_bytes}
 
-    def upload_part(self, user_id: str, key: str, upload_id: str, part_number: int, chunk: bytes) -> tuple[int, dict[str, Any]]:
+    def check_active_reservation(self, user_id: str, key: str, upload_id: str) -> bool:
         with self.lock:
             res = self.conn.execute(
                 "SELECT upload_id FROM upload_reservations WHERE upload_id = ? AND user_id = ? AND video_key = ? AND status = 'active' AND expires_at > ?",
                 (upload_id, user_id, key, _now_iso()),
             ).fetchone()
-            if not res:
-                return 404, {"error": "Phiên tải lên không tồn tại hoặc đã hết hạn."}
-            sdir = self._staging_path(upload_id)
-            (sdir / f"part-{part_number:05d}").write_bytes(chunk)
-            etag = hashlib.md5(chunk).hexdigest()
-            return 200, {"partNumber": part_number, "etag": etag}
+            return res is not None
+
+    def get_part_staging_path(self, upload_id: str, part_number: int) -> Path:
+        return self._staging_path(upload_id) / f"part-{part_number:05d}"
 
     def complete_multipart(
         self, user_id: str, key: str, upload_id: str, parts: list[dict[str, Any]]
@@ -477,44 +585,82 @@ class MultiUserVaultStore:
             ).fetchone()
             if not res:
                 return 404, {"error": "Không tìm thấy phiên tải lên đang hoạt động."}
-
+            res_dict = dict(res)
             sdir = self._staging_path(upload_id)
-            sorted_parts = sorted(parts, key=lambda p: int(p["partNumber"]))
             target = self._object_path(key)
-            hasher = hashlib.md5()
-            total_written = 0
 
-            with target.open("wb") as fp:
+        sorted_parts = sorted(parts, key=lambda p: int(p["partNumber"]))
+        temp_target = target.with_name(f".{target.name}.{secrets.token_hex(6)}.tmp")
+        hasher = hashlib.md5()
+        total_written = 0
+
+        try:
+            with temp_target.open("wb") as out_fp:
                 for p in sorted_parts:
                     pfile = sdir / f"part-{int(p['partNumber']):05d}"
                     if not pfile.is_file():
+                        temp_target.unlink(missing_ok=True)
                         return 400, {"error": f"Missing part {p['partNumber']}"}
-                    raw = pfile.read_bytes()
-                    if hashlib.md5(raw).hexdigest() != str(p["etag"]):
+                    part_hasher = hashlib.md5()
+                    with pfile.open("rb") as part_fp:
+                        while True:
+                            buf = part_fp.read(STREAM_CHUNK_SIZE)
+                            if not buf:
+                                break
+                            part_hasher.update(buf)
+                            hasher.update(buf)
+                            out_fp.write(buf)
+                            total_written += len(buf)
+                    if part_hasher.hexdigest() != str(p["etag"]):
+                        temp_target.unlink(missing_ok=True)
                         return 400, {"error": f"ETag mismatch for part {p['partNumber']}"}
-                    fp.write(raw)
-                    hasher.update(raw)
-                    total_written += len(raw)
 
-            if total_written > int(res["reserved_bytes"]):
-                target.unlink(missing_ok=True)
-                self.conn.execute("UPDATE upload_reservations SET status = 'aborted' WHERE upload_id = ?", (upload_id,))
-                self.conn.commit()
+            if total_written > int(res_dict["reserved_bytes"]):
+                temp_target.unlink(missing_ok=True)
+                with self.lock:
+                    self.conn.execute(
+                        "UPDATE upload_reservations SET status = 'aborted' WHERE upload_id = ?", (upload_id,)
+                    )
+                    self.conn.commit()
+                shutil.rmtree(sdir, ignore_errors=True)
                 return 413, {"error": "Kích thước thực tế vượt quá phần dung lượng đã giữ chỗ."}
 
-            etag = hasher.hexdigest()
-            now = _now_iso()
-            self.conn.execute(
-                "INSERT INTO videos (key, user_id, title, filename, content_type, size_bytes, etag, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (key, user_id, res["title"], res["filename"], res["content_type"], total_written, etag, now),
-            )
-            self.conn.execute("UPDATE upload_reservations SET status = 'completed' WHERE upload_id = ?", (upload_id,))
-            self.conn.commit()
-            shutil.rmtree(sdir, ignore_errors=True)
-            st = sign_jwt({"typ": "stream", "uid": user_id, "key": key}, self.session_secret, 21600)
-            stream_path = f"/stream/{urllib.parse.quote(key, safe='')}?st={urllib.parse.quote(st, safe='')}"
-            return 200, {"ok": True, "key": key, "etag": etag, "size": total_written, "streamPath": stream_path}
+            with self.lock:
+                still_active = self.conn.execute(
+                    "SELECT status FROM upload_reservations WHERE upload_id = ? AND status = 'active'",
+                    (upload_id,),
+                ).fetchone()
+                if not still_active:
+                    temp_target.unlink(missing_ok=True)
+                    return 404, {"error": "Phiên tải lên không còn hiệu lực."}
+                os.replace(temp_target, target)
+                etag = hasher.hexdigest()
+                now = _now_iso()
+                self.conn.execute(
+                    "INSERT INTO videos (key, user_id, title, filename, content_type, size_bytes, etag, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        key,
+                        user_id,
+                        res_dict["title"],
+                        res_dict["filename"],
+                        res_dict["content_type"],
+                        total_written,
+                        etag,
+                        now,
+                    ),
+                )
+                self.conn.execute(
+                    "UPDATE upload_reservations SET status = 'completed' WHERE upload_id = ?", (upload_id,)
+                )
+                self.conn.commit()
+        finally:
+            temp_target.unlink(missing_ok=True)
+
+        shutil.rmtree(sdir, ignore_errors=True)
+        st = sign_jwt({"typ": "stream", "uid": user_id, "key": key}, self.session_secret, 21600)
+        stream_path = f"/stream/{urllib.parse.quote(key, safe='')}?st={urllib.parse.quote(st, safe='')}"
+        return 200, {"ok": True, "key": key, "etag": etag, "size": total_written, "streamPath": stream_path}
 
     def abort_multipart(self, user_id: str, key: str, upload_id: str) -> tuple[int, dict[str, Any]]:
         with self.lock:
@@ -529,28 +675,38 @@ class MultiUserVaultStore:
             shutil.rmtree(self._staging_path(upload_id), ignore_errors=True)
             return 200, {"aborted": True, "key": key}
 
-    def put_simple(
-        self, user: dict[str, Any], key: str, title: str, filename: str, content_type: str, data: bytes
+    def check_simple_upload_quota(self, user: dict[str, Any], byte_length: int) -> tuple[int, dict[str, Any] | None]:
+        with self.lock:
+            uq = self._get_user_quota_locked(user)
+            if byte_length > uq["remainingBytes"]:
+                return 413, {"error": "Vượt quá hạn mức 10 GB miễn phí của tài khoản."}
+            if byte_length > self._get_global_remaining_locked():
+                return 507, {"error": "Kho lưu trữ hệ thống tạm thời đạt giới hạn dung lượng tổng."}
+            return 200, None
+
+    def commit_simple_upload(
+        self, user: dict[str, Any], key: str, title: str, filename: str, content_type: str, temp_path: Path, size: int, etag: str
     ) -> tuple[int, dict[str, Any]]:
         with self.lock:
             uq = self._get_user_quota_locked(user)
-            if len(data) > uq["remainingBytes"]:
+            if size > uq["remainingBytes"]:
+                temp_path.unlink(missing_ok=True)
                 return 413, {"error": "Vượt quá hạn mức 10 GB miễn phí của tài khoản."}
-            if len(data) > self._get_global_remaining_locked():
+            if size > self._get_global_remaining_locked():
+                temp_path.unlink(missing_ok=True)
                 return 507, {"error": "Kho lưu trữ hệ thống tạm thời đạt giới hạn dung lượng tổng."}
             target = self._object_path(key)
-            target.write_bytes(data)
-            etag = hashlib.md5(data).hexdigest()
+            os.replace(temp_path, target)
             now = _now_iso()
             self.conn.execute(
                 "INSERT INTO videos (key, user_id, title, filename, content_type, size_bytes, etag, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (key, user["id"], title, filename, content_type, len(data), etag, now),
+                (key, user["id"], title, filename, content_type, size, etag, now),
             )
             self.conn.commit()
-            st = sign_jwt({"typ": "stream", "uid": user["id"], "key": key}, self.session_secret, 21600)
-            stream_path = f"/stream/{urllib.parse.quote(key, safe='')}?st={urllib.parse.quote(st, safe='')}"
-            return 200, {"ok": True, "key": key, "size": len(data), "etag": etag, "streamPath": stream_path}
+        st = sign_jwt({"typ": "stream", "uid": user["id"], "key": key}, self.session_secret, 21600)
+        stream_path = f"/stream/{urllib.parse.quote(key, safe='')}?st={urllib.parse.quote(st, safe='')}"
+        return 200, {"ok": True, "key": key, "size": size, "etag": etag, "streamPath": stream_path}
 
     def head_video(self, key: str) -> dict[str, Any] | None:
         with self.lock:
@@ -577,17 +733,36 @@ class VaultHTTPServer(ThreadingHTTPServer):
         handler_cls: type[BaseHTTPRequestHandler],
         *,
         store: MultiUserVaultStore,
+        public_base_url: str = "",
         allow_dev_otp_preview: bool = True,
-        google_enabled: bool = False,
+        resend_api_key: str = "",
+        email_from: str = "PineVault <onboarding@resend.dev>",
+        google_client_id: str = "",
+        google_client_secret: str = "",
+        google_enabled: bool | None = None,
         google_exchange_fn: Callable[[str], dict[str, Any] | None] | None = None,
         quiet: bool = False,
     ) -> None:
         self.store = store
+        self.public_base_url = public_base_url.strip().rstrip("/")
         self.allow_dev_otp_preview = allow_dev_otp_preview
-        self.google_enabled = google_enabled
+        self.resend_api_key = resend_api_key.strip()
+        self.email_from = email_from.strip() or "PineVault <onboarding@resend.dev>"
+        self.google_client_id = google_client_id.strip()
+        self.google_client_secret = google_client_secret.strip()
+        if google_enabled is None:
+            self.google_enabled = Boolean_oauth(
+                self.google_client_id, self.google_client_secret, google_exchange_fn
+            )
+        else:
+            self.google_enabled = google_enabled
         self.google_exchange_fn = google_exchange_fn
         self.quiet = quiet
         super().__init__(server_address, handler_cls)
+
+
+def Boolean_oauth(cid: str, csec: str, fn: Any) -> bool:
+    return bool((cid and csec) or fn is not None)
 
 
 class VaultHandler(BaseHTTPRequestHandler):
@@ -599,8 +774,31 @@ class VaultHandler(BaseHTTPRequestHandler):
         super().log_message(format, *args)
 
     def _origin(self) -> str:
-        host = self.headers.get("Host") or f"{self.server.server_address[0]}:{self.server.server_address[1]}"
-        return f"http://{host}"
+        if self.server.public_base_url:
+            return self.server.public_base_url
+        proto = (self.headers.get("X-Forwarded-Proto") or "http").split(",")[0].strip().lower()
+        host = (
+            self.headers.get("X-Forwarded-Host")
+            or self.headers.get("Host")
+            or f"{self.server.server_address[0]}:{self.server.server_address[1]}"
+        )
+        host = host.split(",")[0].strip()
+        return f"{proto}://{host}"
+
+    def _is_https(self) -> bool:
+        return self._origin().startswith("https://")
+
+    def _session_cookie(self, value: str, max_age: int) -> str:
+        parts = [
+            f"{SESSION_COOKIE_NAME}={urllib.parse.quote(value, safe='')}",
+            "HttpOnly",
+            "SameSite=Lax",
+            "Path=/",
+            f"Max-Age={max_age}",
+        ]
+        if self._is_https():
+            parts.append("Secure")
+        return "; ".join(parts)
 
     def _cors(self) -> dict[str, str]:
         origin = self.headers.get("Origin")
@@ -640,12 +838,36 @@ class VaultHandler(BaseHTTPRequestHandler):
 
     def _drain_body(self, max_bytes: int = 2 * 1024 * 1024) -> None:
         length = int(self.headers.get("Content-Length") or "0")
-        if 0 < length <= max_bytes:
-            self.rfile.read(length)
+        remaining = min(length, max_bytes)
+        while remaining > 0:
+            chunk = self.rfile.read(min(65536, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
 
     def _read_body(self) -> bytes:
         length = int(self.headers.get("Content-Length") or "0")
         return self.rfile.read(length) if length > 0 else b""
+
+    def _stream_request_to_file(self, length: int, dest_path: Path) -> tuple[int, str]:
+        hasher = hashlib.md5()
+        written = 0
+        temp_path = dest_path.with_name(f".{dest_path.name}.{secrets.token_hex(4)}.tmp")
+        try:
+            with temp_path.open("wb") as fp:
+                remaining = length
+                while remaining > 0:
+                    buf = self.rfile.read(min(STREAM_CHUNK_SIZE, remaining))
+                    if not buf:
+                        break
+                    fp.write(buf)
+                    hasher.update(buf)
+                    written += len(buf)
+                    remaining -= len(buf)
+            os.replace(temp_path, dest_path)
+            return written, hasher.hexdigest()
+        finally:
+            temp_path.unlink(missing_ok=True)
 
     def _send_bytes(
         self,
@@ -736,6 +958,15 @@ class VaultHandler(BaseHTTPRequestHandler):
             return
 
         range_header = self.headers.get("Range")
+        offset = 0
+        length = total_size
+        status_code = HTTPStatus.OK
+        extra_hdrs = {
+            "Accept-Ranges": "bytes",
+            "ETag": etag,
+            "Cache-Control": "private, max-age=3600",
+        }
+
         if range_header:
             parsed = parse_byte_range(range_header, total_size)
             if not parsed or parsed["invalid"]:
@@ -746,27 +977,33 @@ class VaultHandler(BaseHTTPRequestHandler):
                     extra_headers={"Content-Range": f"bytes */{total_size}"},
                 )
                 return
-            with data_path.open("rb") as fp:
-                fp.seek(parsed["offset"])
-                chunk = fp.read(parsed["length"])
-            self._send_bytes(
-                chunk,
-                status=HTTPStatus.PARTIAL_CONTENT,
-                content_type=ctype,
-                extra_headers={
-                    "Accept-Ranges": "bytes",
-                    "Content-Range": f"bytes {parsed['start']}-{parsed['end']}/{total_size}",
-                    "ETag": etag,
-                },
-            )
-            return
+            offset = parsed["offset"]
+            length = parsed["length"]
+            status_code = HTTPStatus.PARTIAL_CONTENT
+            extra_hdrs["Content-Range"] = f"bytes {parsed['start']}-{parsed['end']}/{total_size}"
 
-        self._send_bytes(
-            data_path.read_bytes(),
-            status=HTTPStatus.OK,
-            content_type=ctype,
-            extra_headers={"Accept-Ranges": "bytes", "ETag": etag},
-        )
+        self.send_response(status_code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(length))
+        for k, v in self._cors().items():
+            self.send_header(k, v)
+        for k, v in extra_hdrs.items():
+            self.send_header(k, v)
+        self.end_headers()
+
+        try:
+            with data_path.open("rb") as fp:
+                fp.seek(offset)
+                remaining = length
+                while remaining > 0:
+                    buf = fp.read(min(STREAM_CHUNK_SIZE, remaining))
+                    if not buf:
+                        break
+                    self.wfile.write(buf)
+                    remaining -= len(buf)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            # Players frequently close Range connections when seeking.
+            pass
 
     def do_OPTIONS(self) -> None:
         self.send_response(HTTPStatus.NO_CONTENT)
@@ -794,7 +1031,7 @@ class VaultHandler(BaseHTTPRequestHandler):
             self._send_json(
                 {
                     "ok": True,
-                    "service": "pinevault-multiuser-simulator",
+                    "service": "pinevault-server",
                     "defaultUserQuotaGb": round(self.server.store.default_user_quota_bytes / (1024**3), 4),
                     "globalQuotaGb": round(self.server.store.global_quota_bytes / (1024**3), 4),
                     "chunkSizeMb": round(self.server.store.chunk_size_bytes / (1024**2), 4),
@@ -807,7 +1044,7 @@ class VaultHandler(BaseHTTPRequestHandler):
             self._send_json(
                 {
                     "googleEnabled": self.server.google_enabled,
-                    "otpEnabled": True,
+                    "otpEnabled": bool(self.server.resend_api_key) or self.server.allow_dev_otp_preview,
                     "allowedDomains": sorted(self.server.store.allowed_domains),
                     "defaultUserQuotaGb": round(self.server.store.default_user_quota_bytes / (1024**3), 4),
                     "globalQuotaGb": round(self.server.store.global_quota_bytes / (1024**3), 4),
@@ -848,11 +1085,12 @@ class VaultHandler(BaseHTTPRequestHandler):
                 "https://accounts.google.com/o/oauth2/v2/auth?"
                 + urllib.parse.urlencode(
                     {
-                        "client_id": "mock-client-id",
+                        "client_id": self.server.google_client_id or "mock-client-id",
                         "redirect_uri": f"{self._origin()}/api/auth/google/callback",
                         "response_type": "code",
                         "scope": "openid email profile",
                         "state": state_tok,
+                        "prompt": "select_account",
                     }
                 )
             )
@@ -865,10 +1103,19 @@ class VaultHandler(BaseHTTPRequestHandler):
             if not state_payload or state_payload.get("typ") != "oauth_state" or not code:
                 self._send_redirect(f"{self._origin()}/?auth_error=invalid_oauth_state")
                 return
-            if not self.server.google_exchange_fn:
+            if self.server.google_exchange_fn:
+                profile = self.server.google_exchange_fn(code)
+            elif self.server.google_client_id and self.server.google_client_secret:
+                profile = exchange_google_oauth_code(
+                    code=code,
+                    client_id=self.server.google_client_id,
+                    client_secret=self.server.google_client_secret,
+                    redirect_uri=f"{self._origin()}/api/auth/google/callback",
+                )
+            else:
                 self._send_redirect(f"{self._origin()}/?auth_error=google_not_configured")
                 return
-            profile = self.server.google_exchange_fn(code)
+
             if not profile or not profile.get("email_verified"):
                 self._send_redirect(f"{self._origin()}/?auth_error=email_not_verified")
                 return
@@ -887,8 +1134,10 @@ class VaultHandler(BaseHTTPRequestHandler):
             if state_payload.get("client") == "ios":
                 self._send_redirect(f"pineshield://auth?token={urllib.parse.quote(sess_tok, safe='')}")
                 return
-            cookie_val = f"{SESSION_COOKIE_NAME}={urllib.parse.quote(sess_tok, safe='')}; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800"
-            self._send_redirect(f"{self._origin()}/", extra_headers={"Set-Cookie": cookie_val})
+            self._send_redirect(
+                f"{self._origin()}/",
+                extra_headers={"Set-Cookie": self._session_cookie(sess_tok, 604800)},
+            )
             return
         if path.startswith("/stream/"):
             self._handle_stream(path, params, head_only=False)
@@ -919,7 +1168,7 @@ class VaultHandler(BaseHTTPRequestHandler):
             self._drain_body()
             self._send_json(
                 {"ok": True},
-                extra_headers={"Set-Cookie": f"{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"},
+                extra_headers={"Set-Cookie": self._session_cookie("", 0)},
             )
             return
 
@@ -935,12 +1184,34 @@ class VaultHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/auth/otp/request":
+                if not self.server.resend_api_key and not self.server.allow_dev_otp_preview:
+                    self._send_json(
+                        {"error": "Máy chủ chưa cấu hình RESEND_API_KEY để gửi email OTP."},
+                        status=HTTPStatus.SERVICE_UNAVAILABLE,
+                    )
+                    return
+
                 code, res = self.server.store.create_otp(email_or_err)
                 if code != 200:
                     self._send_json(res, status=code)
                     return
+
+                if self.server.resend_api_key:
+                    sent, reason = send_otp_email_resend(
+                        email=email_or_err,
+                        code=res["code"],
+                        api_key=self.server.resend_api_key,
+                        email_from=self.server.email_from,
+                    )
+                    if not sent:
+                        self._send_json(
+                            {"error": f"Không gửi được email xác thực ({reason})."},
+                            status=HTTPStatus.BAD_GATEWAY,
+                        )
+                        return
+
                 payload = {"ok": True, "email": email_or_err, "expiresInSeconds": 600}
-                if self.server.allow_dev_otp_preview:
+                if self.server.allow_dev_otp_preview and not self.server.resend_api_key:
                     payload["devOtpPreview"] = res["code"]
                 self._send_json(payload)
                 return
@@ -961,7 +1232,6 @@ class VaultHandler(BaseHTTPRequestHandler):
                 self.server.store.session_secret,
                 7 * 24 * 3600,
             )
-            cookie_val = f"{SESSION_COOKIE_NAME}={urllib.parse.quote(sess_tok, safe='')}; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800"
             self._send_json(
                 {
                     "ok": True,
@@ -975,7 +1245,7 @@ class VaultHandler(BaseHTTPRequestHandler):
                     },
                     "quota": self.server.store.get_user_quota(user),
                 },
-                extra_headers={"Set-Cookie": cookie_val},
+                extra_headers={"Set-Cookie": self._session_cookie(sess_tok, 604800)},
             )
             return
 
@@ -1042,16 +1312,30 @@ class VaultHandler(BaseHTTPRequestHandler):
                 part_num = int((params.get("partNumber") or ["0"])[0])
             except ValueError:
                 part_num = 0
+            try:
+                content_length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                content_length = 0
+
             if not is_user_video_key(key, user["id"]) or not upload_id or part_num < 1 or part_num > 10000:
                 self._drain_body()
                 self._send_json({"error": "Tham số upload part không hợp lệ."}, status=HTTPStatus.BAD_REQUEST)
                 return
-            chunk = self._read_body()
-            if not chunk:
+            if content_length <= 0:
                 self._send_json({"error": "Thiếu dữ liệu mảnh."}, status=HTTPStatus.BAD_REQUEST)
                 return
-            status, res = self.server.store.upload_part(user["id"], key, upload_id, part_num, chunk)
-            self._send_json(res, status=status)
+            if not self.server.store.check_active_reservation(user["id"], key, upload_id):
+                self._drain_body()
+                self._send_json({"error": "Phiên tải lên không tồn tại hoặc đã hết hạn."}, status=HTTPStatus.NOT_FOUND)
+                return
+
+            part_path = self.server.store.get_part_staging_path(upload_id, part_num)
+            written, etag = self._stream_request_to_file(content_length, part_path)
+            if written <= 0:
+                part_path.unlink(missing_ok=True)
+                self._send_json({"error": "Thiếu dữ liệu mảnh."}, status=HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json({"partNumber": part_num, "etag": etag})
             return
 
         if path == "/api/uploads/simple":
@@ -1062,12 +1346,36 @@ class VaultHandler(BaseHTTPRequestHandler):
                 self._drain_body()
                 self._send_json(info, status=HTTPStatus.BAD_REQUEST)
                 return
-            body = self._read_body()
-            if not body:
+            try:
+                content_length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                content_length = 0
+            if content_length <= 0:
                 self._send_json({"error": "File trống."}, status=HTTPStatus.BAD_REQUEST)
                 return
-            status, res = self.server.store.put_simple(
-                user, info["key"], raw_title.strip()[:180] or info["filename"], info["filename"], info["contentType"], body
+
+            q_status, q_err = self.server.store.check_simple_upload_quota(user, content_length)
+            if q_status != 200 and q_err:
+                self._drain_body()
+                self._send_json(q_err, status=q_status)
+                return
+
+            tmp_dest = self.server.store.staging_dir / f"simple-{secrets.token_hex(8)}.tmp"
+            written, etag = self._stream_request_to_file(content_length, tmp_dest)
+            if written <= 0:
+                tmp_dest.unlink(missing_ok=True)
+                self._send_json({"error": "File trống."}, status=HTTPStatus.BAD_REQUEST)
+                return
+
+            status, res = self.server.store.commit_simple_upload(
+                user,
+                info["key"],
+                raw_title.strip()[:180] or info["filename"],
+                info["filename"],
+                info["contentType"],
+                tmp_dest,
+                written,
+                etag,
             )
             if status == 200:
                 res["streamUrl"] = f"{self._origin()}{res['streamPath']}"
@@ -1118,13 +1426,19 @@ def create_vault_server(
     *,
     storage_dir: Path | None = None,
     session_secret: str = "dev-local-pinevault-secret",
+    public_base_url: str = "",
     default_user_quota_bytes: int = DEFAULT_USER_QUOTA_BYTES,
     global_quota_bytes: int = DEFAULT_GLOBAL_QUOTA_BYTES,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     chunk_size_bytes: int = DEFAULT_CHUNK_SIZE_BYTES,
     max_active_uploads: int = DEFAULT_MAX_ACTIVE_UPLOADS,
+    reservation_ttl_seconds: int = DEFAULT_RESERVATION_TTL_SECONDS,
     allow_dev_otp_preview: bool = True,
-    google_enabled: bool = False,
+    resend_api_key: str = "",
+    email_from: str = "PineVault <onboarding@resend.dev>",
+    google_client_id: str = "",
+    google_client_secret: str = "",
+    google_enabled: bool | None = None,
     google_exchange_fn: Callable[[str], dict[str, Any] | None] | None = None,
     quiet: bool = False,
 ) -> VaultHTTPServer:
@@ -1137,28 +1451,93 @@ def create_vault_server(
         max_file_bytes=max_file_bytes,
         chunk_size_bytes=chunk_size_bytes,
         max_active_uploads=max_active_uploads,
+        reservation_ttl_seconds=reservation_ttl_seconds,
     )
     return VaultHTTPServer(
         (host, port),
         VaultHandler,
         store=store,
+        public_base_url=public_base_url,
         allow_dev_otp_preview=allow_dev_otp_preview,
+        resend_api_key=resend_api_key,
+        email_from=email_from,
+        google_client_id=google_client_id,
+        google_client_secret=google_client_secret,
         google_enabled=google_enabled,
         google_exchange_fn=google_exchange_fn,
         quiet=quiet,
     )
 
 
+def _resolve_session_secret(storage_dir: Path) -> str:
+    env_secret = (os.environ.get("SESSION_SECRET") or "").strip()
+    if env_secret:
+        return env_secret
+    storage_dir.mkdir(parents=True, exist_ok=True)
+    secret_file = storage_dir / ".session_secret"
+    if secret_file.is_file():
+        stored = secret_file.read_text(encoding="utf-8").strip()
+        if stored:
+            return stored
+    generated = secrets.token_hex(32)
+    secret_file.write_text(generated, encoding="utf-8")
+    try:
+        os.chmod(secret_file, 0o600)
+    except OSError:
+        pass
+    return generated
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run Multi-User PineVault local simulator.")
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8090)
-    parser.add_argument("--storage-dir", type=Path, default=REPO_ROOT / ".local_vault")
+    parser = argparse.ArgumentParser(description="Run Multi-User PineVault server (local or Docker VPS).")
+    parser.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8090")))
+    parser.add_argument(
+        "--storage-dir",
+        type=Path,
+        default=Path(os.environ.get("STORAGE_DIR", str(REPO_ROOT / ".local_vault"))),
+    )
     args = parser.parse_args(argv)
 
-    server = create_vault_server(host=args.host, port=args.port, storage_dir=args.storage_dir)
+    gib = 1024 * 1024 * 1024
+    mib = 1024 * 1024
+    default_user_gb = float(os.environ.get("DEFAULT_USER_QUOTA_GB", "10"))
+    global_gb = float(os.environ.get("GLOBAL_QUOTA_GB", "160"))
+    max_file_gb = float(os.environ.get("MAX_FILE_SIZE_GB", "10"))
+    chunk_mb = int(os.environ.get("CHUNK_SIZE_MB", "16"))
+    max_active = int(os.environ.get("MAX_ACTIVE_UPLOADS_PER_USER", "2"))
+    ttl_hours = float(os.environ.get("RESERVATION_TTL_HOURS", "6"))
+    allow_dev_preview = os.environ.get("ALLOW_DEV_OTP_PREVIEW", "true").lower() == "true"
+
+    server = create_vault_server(
+        host=args.host,
+        port=args.port,
+        storage_dir=args.storage_dir,
+        session_secret=_resolve_session_secret(args.storage_dir),
+        public_base_url=os.environ.get("PUBLIC_BASE_URL", ""),
+        default_user_quota_bytes=int(default_user_gb * gib),
+        global_quota_bytes=int(global_gb * gib),
+        max_file_bytes=int(max_file_gb * gib),
+        chunk_size_bytes=max(5, chunk_mb) * mib,
+        max_active_uploads=max(1, max_active),
+        reservation_ttl_seconds=max(60, int(ttl_hours * 3600)),
+        allow_dev_otp_preview=allow_dev_preview,
+        resend_api_key=os.environ.get("RESEND_API_KEY", ""),
+        email_from=os.environ.get("EMAIL_FROM", "PineVault <onboarding@resend.dev>"),
+        google_client_id=os.environ.get("GOOGLE_CLIENT_ID", ""),
+        google_client_secret=os.environ.get("GOOGLE_CLIENT_SECRET", ""),
+    )
+
+    def _on_sigterm(_signum: int, _frame: Any) -> None:
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    try:
+        signal.signal(signal.SIGTERM, _on_sigterm)
+    except (ValueError, OSError):
+        pass
+
     bind_host, bind_port = server.server_address[:2]
-    print(f"PineVault Multi-User local simulator listening on http://{bind_host}:{bind_port}")
+    print(f"PineVault Multi-User server listening on http://{bind_host}:{bind_port} (global={global_gb}GB, user={default_user_gb}GB)")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

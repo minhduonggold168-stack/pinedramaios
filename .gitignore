@@ -23,6 +23,8 @@ DerivedData/
 node_modules/
 .dev.vars
 .local_vault/
+deploy/vps/.env
+deploy/vps/data/
 
 # Local IDE
 .vscode/

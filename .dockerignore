@@ -1,0 +1,13 @@
+.git/
+.github/
+ios/
+worker/
+docs/
+rules/
+tests/
+deploy/
+.local_vault/
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
