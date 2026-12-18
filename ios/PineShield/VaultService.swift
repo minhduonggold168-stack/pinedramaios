@@ -23,6 +23,21 @@ struct VaultUser: Codable, Equatable, Sendable {
     let plan: String
     let quotaBytes: Int64
     var pictureURL: String? = nil
+    var channelHandle: String? = nil
+}
+
+struct YouTubeChannelProfile: Codable, Equatable, Sendable {
+    let channelId: String
+    let title: String
+    let customUrl: String?
+    let avatarURL: String?
+}
+
+struct YouTubeOAuthTokens: Codable, Equatable, Sendable {
+    var accessToken: String
+    var refreshToken: String?
+    var expiresAt: Date
+    var scope: String
 }
 
 struct CloudGoogleAccount: Codable, Identifiable, Equatable, Sendable {
@@ -32,6 +47,7 @@ struct CloudGoogleAccount: Codable, Identifiable, Equatable, Sendable {
     let picture: String
     let expiresAt: String
     let addedAt: String
+    var youtubeChannel: YouTubeChannelProfile? = nil
 }
 
 struct VaultVideoItem: Codable, Identifiable, Equatable, Sendable {
@@ -152,6 +168,46 @@ enum KeychainTokenStore {
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: geminiAccount
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+
+    static func saveYouTubeTokens(_ tokens: YouTubeOAuthTokens, for accountId: String) {
+        guard !accountId.isEmpty, let data = try? JSONEncoder().encode(tokens) else { return }
+        clearYouTubeTokens(for: accountId)
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: "yt_oauth_\(accountId)",
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            kSecValueData as String: data
+        ]
+        SecItemAdd(query as CFDictionary, nil)
+    }
+
+    static func loadYouTubeTokens(for accountId: String) -> YouTubeOAuthTokens? {
+        guard !accountId.isEmpty else { return nil }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: "yt_oauth_\(accountId)",
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess, let data = item as? Data else {
+            return nil
+        }
+        return try? JSONDecoder().decode(YouTubeOAuthTokens.self, from: data)
+    }
+
+    static func clearYouTubeTokens(for accountId: String) {
+        guard !accountId.isEmpty else { return }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: "yt_oauth_\(accountId)"
         ]
         SecItemDelete(query as CFDictionary)
     }
@@ -424,6 +480,10 @@ final class VaultService: ObservableObject {
 
     @Published var isLoading = false
     @Published var isAuthenticating = false
+    @Published var isConnectingYouTube = false
+    @Published var isYouTubeConnected = false
+    @Published var youtubeChannel: YouTubeChannelProfile? = nil
+    @Published var youtubeSyncSummary: String? = nil
     @Published var isSyncing = false
     @Published var isCheckingUpdate = false
     @Published var syncStatusMessage: String?
@@ -493,8 +553,8 @@ final class VaultService: ObservableObject {
     }
 
     var currentAppVersionString: String {
-        let short = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.1.0"
-        let build = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "1"
+        let short = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.1.1"
+        let build = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "20"
         return "\(short) (\(build))"
     }
 
@@ -632,44 +692,356 @@ final class VaultService: ObservableObject {
                 throw VaultClientError.authCanceledOrFailed("Không nhận được mã xác thực từ Google.")
             }
 
-            let bridgeURL = AppConfig.bridgeBaseURL.appendingPathComponent("auth/google")
-            var bridgeReq = URLRequest(
-                url: bridgeURL,
+            let newAcc = try await authenticateWithBridge(idToken: idToken)
+            KeychainTokenStore.saveToken(newAcc.sessionToken, for: newAcc.account.id)
+            upsertAccount(newAcc.account)
+            activeAccountId = newAcc.account.id
+            persistAccounts()
+            refreshCurrentUserProjection()
+            errorMessage = nil
+            syncStatusMessage = "Đã đăng nhập \(newAcc.account.email)."
+            await syncWithCloud(youtube: youtube)
+        } catch {
+            if let nsErr = error as NSError?,
+               nsErr.domain == ASWebAuthenticationSessionError.errorDomain,
+               nsErr.code == ASWebAuthenticationSessionError.canceledLogin.rawValue {
+                return
+            }
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func connectYouTubeChannel(youtube: YouTubeService? = nil) async {
+        guard !isConnectingYouTube else { return }
+        isConnectingYouTube = true
+        errorMessage = nil
+        defer { isConnectingYouTube = false }
+
+        if !hasGoogleSignInConfigured {
+            await refreshBridgeConfig(force: false)
+        }
+
+        let clientId = effectiveIosGoogleClientId
+        guard let reversedScheme = Self.reversedGoogleScheme(from: clientId) else {
+            errorMessage = Self.unconfiguredMessage
+            return
+        }
+
+        let redirectUri = "\(reversedScheme):/oauth2redirect"
+        let pkce = PKCEGenerator.createPair()
+
+        var authComps = URLComponents(string: "https://accounts.google.com/o/oauth2/v2/auth")
+        authComps?.queryItems = [
+            URLQueryItem(name: "client_id", value: clientId),
+            URLQueryItem(name: "redirect_uri", value: redirectUri),
+            URLQueryItem(name: "response_type", value: "code"),
+            URLQueryItem(name: "scope", value: "openid email profile https://www.googleapis.com/auth/youtube.readonly"),
+            URLQueryItem(name: "code_challenge", value: pkce.challenge),
+            URLQueryItem(name: "code_challenge_method", value: "S256"),
+            URLQueryItem(name: "state", value: pkce.state),
+            URLQueryItem(name: "access_type", value: "offline"),
+            URLQueryItem(name: "include_granted_scopes", value: "true"),
+            URLQueryItem(name: "prompt", value: "select_account consent"),
+        ]
+        guard let authURL = authComps?.url else {
+            errorMessage = "Không tạo được liên kết kết nối kênh YouTube."
+            return
+        }
+
+        do {
+            let authCode = try await oauthCoordinator.authenticate(
+                authURL: authURL,
+                callbackScheme: reversedScheme,
+                expectedState: pkce.state
+            )
+
+            var tokenReq = URLRequest(
+                url: URL(string: "https://oauth2.googleapis.com/token")!,
                 cachePolicy: .reloadIgnoringLocalCacheData,
                 timeoutInterval: 12
             )
-            bridgeReq.httpMethod = "POST"
-            bridgeReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            bridgeReq.httpBody = try JSONSerialization.data(withJSONObject: [
-                "id_token": idToken,
-                "device_name": UIDevice.current.name
-            ])
+            tokenReq.httpMethod = "POST"
+            tokenReq.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            var bodyComps = URLComponents()
+            bodyComps.queryItems = [
+                URLQueryItem(name: "code", value: authCode),
+                URLQueryItem(name: "client_id", value: clientId),
+                URLQueryItem(name: "code_verifier", value: pkce.verifier),
+                URLQueryItem(name: "redirect_uri", value: redirectUri),
+                URLQueryItem(name: "grant_type", value: "authorization_code"),
+            ]
+            tokenReq.httpBody = bodyComps.percentEncodedQuery?.data(using: .utf8)
 
-            let (bridgeData, bridgeResp) = try await session.data(for: bridgeReq)
-            if let http = bridgeResp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                let errObj = (try? JSONSerialization.jsonObject(with: bridgeData) as? [String: Any]) ?? [:]
-                let errText = (errObj["error"] as? String) ?? "Không thể kết nối máy chủ đồng bộ (mã \(http.statusCode))."
-                throw VaultClientError.serverError(errText)
+            let (tokenData, tokenResp) = try await session.data(for: tokenReq)
+            if let http = tokenResp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                let errObj = (try? JSONSerialization.jsonObject(with: tokenData) as? [String: Any]) ?? [:]
+                let desc = (errObj["error_description"] as? String) ?? (errObj["error"] as? String) ?? "Google từ chối cấp quyền YouTube."
+                throw VaultClientError.authCanceledOrFailed(desc)
             }
 
-            let decoded = try JSONDecoder().decode(CloudAuthSessionResponse.self, from: bridgeData)
-            let newAcc = CloudGoogleAccount(
-                id: decoded.user.id,
-                email: decoded.user.email,
-                name: decoded.user.name ?? decoded.user.email,
-                picture: decoded.user.picture ?? "",
-                expiresAt: decoded.expiresAt,
-                addedAt: ISO8601DateFormatter().string(from: Date())
+            guard let tokenJson = try? JSONSerialization.jsonObject(with: tokenData) as? [String: Any],
+                  let accessToken = tokenJson["access_token"] as? String,
+                  !accessToken.isEmpty else {
+                throw VaultClientError.authCanceledOrFailed("Không nhận được quyền đọc kênh YouTube.")
+            }
+
+            let expiresIn = (tokenJson["expires_in"] as? NSNumber)?.doubleValue ?? 3500
+            let scope = (tokenJson["scope"] as? String) ?? "https://www.googleapis.com/auth/youtube.readonly"
+            let rawRefresh = (tokenJson["refresh_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            var targetAccountId = activeAccountId
+            if let idToken = tokenJson["id_token"] as? String, !idToken.isEmpty {
+                let bridgeResult = try await authenticateWithBridge(idToken: idToken)
+                KeychainTokenStore.saveToken(bridgeResult.sessionToken, for: bridgeResult.account.id)
+                upsertAccount(bridgeResult.account)
+                targetAccountId = bridgeResult.account.id
+                activeAccountId = bridgeResult.account.id
+                persistAccounts()
+                refreshCurrentUserProjection()
+            }
+
+            guard let resolvedAccountId = targetAccountId else {
+                throw VaultClientError.authCanceledOrFailed("Hãy đăng nhập tài khoản Google trước khi kết nối YouTube.")
+            }
+
+            let existingTokens = KeychainTokenStore.loadYouTubeTokens(for: resolvedAccountId)
+            let updatedTokens = YouTubeOAuthTokens(
+                accessToken: accessToken,
+                refreshToken: (rawRefresh?.isEmpty == false) ? rawRefresh : existingTokens?.refreshToken,
+                expiresAt: Date().addingTimeInterval(max(60, expiresIn - 60)),
+                scope: scope
             )
-            KeychainTokenStore.saveToken(decoded.sessionToken, for: newAcc.id)
-            upsertAccount(newAcc)
-            activeAccountId = newAcc.id
-            persistAccounts()
-            refreshCurrentUserProjection()
-            syncStatusMessage = "Đã đăng nhập \(newAcc.email)."
+            KeychainTokenStore.saveYouTubeTokens(updatedTokens, for: resolvedAccountId)
+            isYouTubeConnected = true
+            errorMessage = nil
+
+            await syncYouTubeAccount(youtube: youtube)
             await syncWithCloud(youtube: youtube)
         } catch {
+            if let nsErr = error as NSError?,
+               nsErr.domain == ASWebAuthenticationSessionError.errorDomain,
+               nsErr.code == ASWebAuthenticationSessionError.canceledLogin.rawValue {
+                return
+            }
             errorMessage = error.localizedDescription
+        }
+    }
+
+    func disconnectYouTubeChannel() {
+        guard let accountId = activeAccountId else { return }
+        KeychainTokenStore.clearYouTubeTokens(for: accountId)
+        if let idx = accounts.firstIndex(where: { $0.id == accountId }) {
+            accounts[idx].youtubeChannel = nil
+            persistAccounts()
+        }
+        isYouTubeConnected = false
+        youtubeChannel = nil
+        youtubeSyncSummary = nil
+        refreshCurrentUserProjection()
+    }
+
+    private func authenticateWithBridge(idToken: String) async throws -> (account: CloudGoogleAccount, sessionToken: String) {
+        let bridgeURL = AppConfig.bridgeBaseURL.appendingPathComponent("auth/google")
+        var bridgeReq = URLRequest(
+            url: bridgeURL,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: 12
+        )
+        bridgeReq.httpMethod = "POST"
+        bridgeReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        bridgeReq.httpBody = try JSONSerialization.data(withJSONObject: [
+            "id_token": idToken,
+            "device_name": UIDevice.current.name
+        ])
+
+        let (bridgeData, bridgeResp) = try await session.data(for: bridgeReq)
+        if let http = bridgeResp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            let errObj = (try? JSONSerialization.jsonObject(with: bridgeData) as? [String: Any]) ?? [:]
+            let errText = (errObj["error"] as? String) ?? "Không thể kết nối máy chủ đồng bộ (mã \(http.statusCode))."
+            throw VaultClientError.serverError(errText)
+        }
+
+        let decoded = try JSONDecoder().decode(CloudAuthSessionResponse.self, from: bridgeData)
+        let existingChannel = accounts.first(where: { $0.id == decoded.user.id })?.youtubeChannel
+        let newAcc = CloudGoogleAccount(
+            id: decoded.user.id,
+            email: decoded.user.email,
+            name: decoded.user.name ?? decoded.user.email,
+            picture: decoded.user.picture ?? "",
+            expiresAt: decoded.expiresAt,
+            addedAt: ISO8601DateFormatter().string(from: Date()),
+            youtubeChannel: existingChannel
+        )
+        return (newAcc, decoded.sessionToken)
+    }
+
+    func validYouTubeAccessToken(for accountId: String) async -> String? {
+        guard var tokens = KeychainTokenStore.loadYouTubeTokens(for: accountId) else {
+            return nil
+        }
+        if tokens.expiresAt > Date().addingTimeInterval(90) {
+            return tokens.accessToken
+        }
+        guard let refreshToken = tokens.refreshToken, !refreshToken.isEmpty else {
+            return nil
+        }
+        let clientId = effectiveIosGoogleClientId
+        guard !clientId.isEmpty else { return nil }
+
+        var req = URLRequest(
+            url: URL(string: "https://oauth2.googleapis.com/token")!,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: 10
+        )
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        var bodyComps = URLComponents()
+        bodyComps.queryItems = [
+            URLQueryItem(name: "client_id", value: clientId),
+            URLQueryItem(name: "refresh_token", value: refreshToken),
+            URLQueryItem(name: "grant_type", value: "refresh_token"),
+        ]
+        req.httpBody = bodyComps.percentEncodedQuery?.data(using: .utf8)
+
+        do {
+            let (data, resp) = try await session.data(for: req)
+            if let http = resp as? HTTPURLResponse {
+                if !(200...299).contains(http.statusCode) {
+                    if let errObj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       (errObj["error"] as? String) == "invalid_grant" {
+                        KeychainTokenStore.clearYouTubeTokens(for: accountId)
+                        if accountId == activeAccountId {
+                            isYouTubeConnected = false
+                        }
+                    }
+                    return nil
+                }
+            }
+            if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let freshToken = json["access_token"] as? String,
+               !freshToken.isEmpty {
+                let expiresIn = (json["expires_in"] as? NSNumber)?.doubleValue ?? 3500
+                tokens.accessToken = freshToken
+                tokens.expiresAt = Date().addingTimeInterval(max(60, expiresIn - 60))
+                if let rotatedRefresh = json["refresh_token"] as? String, !rotatedRefresh.isEmpty {
+                    tokens.refreshToken = rotatedRefresh
+                }
+                KeychainTokenStore.saveYouTubeTokens(tokens, for: accountId)
+                return freshToken
+            }
+        } catch {
+            return nil
+        }
+        return nil
+    }
+
+    func syncYouTubeAccount(youtube: YouTubeService?) async {
+        guard let accountId = activeAccountId,
+              let accessToken = await validYouTubeAccessToken(for: accountId) else {
+            return
+        }
+
+        errorMessage = nil
+        var syncedHandle: String? = youtubeChannel?.customUrl
+        var syncedChannelName: String = youtubeChannel?.title ?? ""
+
+        if let ch = await fetchMineYouTubeChannel(accessToken: accessToken) {
+            if let idx = accounts.firstIndex(where: { $0.id == accountId }) {
+                accounts[idx].youtubeChannel = ch
+                persistAccounts()
+            }
+            youtubeChannel = ch
+            isYouTubeConnected = true
+            refreshCurrentUserProjection()
+            syncedHandle = ch.customUrl
+            syncedChannelName = ch.title
+        }
+
+        let subs = await fetchYouTubeSubscriptions(accessToken: accessToken)
+        let liked = await fetchYouTubeLikedVideos(accessToken: accessToken)
+        let playlists = await fetchYouTubePlaylists(accessToken: accessToken)
+
+        if let youtube {
+            if !subs.isEmpty {
+                youtube.mergeYouTubeSubscriptions(subs)
+            }
+            if !liked.isEmpty {
+                youtube.mergeYouTubeLikedVideos(liked)
+            }
+            if !playlists.isEmpty {
+                youtube.mergeYouTubePlaylists(playlists)
+            }
+            if !subs.isEmpty {
+                await youtube.loadHomeFeed(forceRefresh: true)
+            }
+        }
+
+        let label = (syncedHandle?.isEmpty == false) ? syncedHandle! : syncedChannelName
+        if !label.isEmpty {
+            youtubeSyncSummary = "Kênh \(label) · \(subs.count) kênh đăng ký · \(liked.count) thích · \(playlists.count) playlist"
+        } else {
+            youtubeSyncSummary = "Đã đồng bộ \(subs.count) kênh đăng ký · \(liked.count) video đã thích · \(playlists.count) playlist"
+        }
+        errorMessage = nil
+    }
+
+    func loadRemotePlaylistItems(playlistID: String, youtube: YouTubeService) async {
+        guard let accountId = activeAccountId,
+              let accessToken = await validYouTubeAccessToken(for: accountId) else {
+            return
+        }
+        let rawPlaylistId = playlistID.hasPrefix("yt:") ? String(playlistID.dropFirst(3)) : playlistID
+        guard !rawPlaylistId.isEmpty else { return }
+
+        var comps = URLComponents(string: "https://www.googleapis.com/youtube/v3/playlistItems")
+        comps?.queryItems = [
+            URLQueryItem(name: "part", value: "snippet,contentDetails"),
+            URLQueryItem(name: "playlistId", value: rawPlaylistId),
+            URLQueryItem(name: "maxResults", value: "50"),
+        ]
+        guard let url = comps?.url else { return }
+
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+        req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard let http = resp as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let rows = root["items"] as? [[String: Any]] else {
+                return
+            }
+
+            let parsed: [YouTubeVideoItem] = rows.compactMap { row in
+                guard let snippet = row["snippet"] as? [String: Any] else { return nil }
+                let contentDetails = row["contentDetails"] as? [String: Any]
+                let resourceId = snippet["resourceId"] as? [String: Any]
+                let videoId = (contentDetails?["videoId"] as? String) ?? (resourceId?["videoId"] as? String) ?? ""
+                guard YouTubeService.isValidVideoID(videoId) else { return nil }
+                let title = (snippet["title"] as? String) ?? ""
+                guard !title.isEmpty, title != "Private video", title != "Deleted video" else { return nil }
+                let channelTitle = (snippet["videoOwnerChannelTitle"] as? String)
+                    ?? (snippet["channelTitle"] as? String)
+                    ?? "YouTube"
+                let channelId = snippet["videoOwnerChannelId"] as? String
+                let publishedAt = (snippet["publishedAt"] as? String) ?? ""
+                let thumb = Self.extractBestThumbnail(from: snippet["thumbnails"])
+                    ?? "https://i.ytimg.com/vi/\(videoId)/hqdefault.jpg"
+                return YouTubeVideoItem(
+                    id: videoId,
+                    title: YouTubeService.decodeHTMLEntities(title),
+                    channelTitle: YouTubeService.decodeHTMLEntities(channelTitle),
+                    thumbnailURL: thumb,
+                    publishedAt: publishedAt,
+                    channelId: channelId
+                )
+            }
+            if !parsed.isEmpty {
+                youtube.updatePlaylistItems(playlistID: playlistID, items: parsed)
+            }
+        } catch {
+            // Keep UI clean if transient network error occurs
         }
     }
 
@@ -820,7 +1192,11 @@ final class VaultService: ObservableObject {
 
             lastSyncMap[accountId] = decoded.serverTime
             UserDefaults.standard.set(lastSyncMap, forKey: Keys.lastSyncMap)
+            errorMessage = nil
             syncStatusMessage = "Đã đồng bộ dữ liệu gần nhất."
+            if isYouTubeConnected {
+                await syncYouTubeAccount(youtube: youtube)
+            }
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -839,6 +1215,8 @@ final class VaultService: ObservableObject {
             _ = try? await session.data(for: req)
         }
         removeLocalAccount(accountId: accountId)
+        errorMessage = nil
+        youtubeSyncSummary = nil
         syncStatusMessage = "Đã đăng xuất."
     }
 
@@ -862,6 +1240,8 @@ final class VaultService: ObservableObject {
                 throw VaultClientError.serverError("Không thể xóa tài khoản lúc này.")
             }
             removeLocalAccount(accountId: accountId)
+            errorMessage = nil
+            youtubeSyncSummary = nil
             syncStatusMessage = "Đã xóa hoàn toàn tài khoản và dữ liệu đồng bộ."
         } catch {
             errorMessage = error.localizedDescription
@@ -972,7 +1352,7 @@ final class VaultService: ObservableObject {
                 return
             }
 
-            let installedVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.1.0"
+            let installedVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.1.1"
             let remoteSemver = Self.extractSemver(from: "\(release.name ?? "")\n\(release.body ?? "")")
 
             if let remoteSemver, Self.compareSemver(remoteSemver, installedVer) > 0 {
@@ -1028,6 +1408,7 @@ final class VaultService: ObservableObject {
 
     private func removeLocalAccount(accountId: String) {
         KeychainTokenStore.clearToken(for: accountId)
+        KeychainTokenStore.clearYouTubeTokens(for: accountId)
         accounts.removeAll { $0.id == accountId }
         lastSyncMap.removeValue(forKey: accountId)
         UserDefaults.standard.set(lastSyncMap, forKey: Keys.lastSyncMap)
@@ -1054,16 +1435,212 @@ final class VaultService: ObservableObject {
               let acc = accounts.first(where: { $0.id == activeAccountId }),
               KeychainTokenStore.loadToken(for: activeAccountId) != nil else {
             currentUser = nil
+            youtubeChannel = nil
+            isYouTubeConnected = false
             return
         }
+        youtubeChannel = acc.youtubeChannel
+        isYouTubeConnected = (KeychainTokenStore.loadYouTubeTokens(for: activeAccountId) != nil)
+        let preferredName = acc.youtubeChannel?.title.isEmpty == false ? acc.youtubeChannel!.title : (acc.name.isEmpty ? acc.email : acc.name)
+        let preferredPicture = (acc.youtubeChannel?.avatarURL?.isEmpty == false ? acc.youtubeChannel?.avatarURL : nil)
+            ?? (acc.picture.isEmpty ? nil : acc.picture)
         currentUser = VaultUser(
             id: acc.id,
             email: acc.email,
-            displayName: acc.name.isEmpty ? acc.email : acc.name,
+            displayName: preferredName,
             plan: "cloud-google",
             quotaBytes: 0,
-            pictureURL: acc.picture.isEmpty ? nil : acc.picture
+            pictureURL: preferredPicture,
+            channelHandle: acc.youtubeChannel?.customUrl
         )
+    }
+
+    // MARK: - YouTube Data API v3 Readonly Sync Helpers
+
+    private nonisolated static func extractBestThumbnail(from raw: Any?) -> String? {
+        guard let dict = raw as? [String: Any] else { return nil }
+        for key in ["maxres", "standard", "high", "medium", "default"] {
+            if let entry = dict[key] as? [String: Any],
+               let urlStr = entry["url"] as? String,
+               !urlStr.isEmpty {
+                return urlStr
+            }
+        }
+        return nil
+    }
+
+    private func fetchMineYouTubeChannel(accessToken: String) async -> YouTubeChannelProfile? {
+        var comps = URLComponents(string: "https://www.googleapis.com/youtube/v3/channels")
+        comps?.queryItems = [
+            URLQueryItem(name: "part", value: "snippet"),
+            URLQueryItem(name: "mine", value: "true"),
+        ]
+        guard let url = comps?.url else { return nil }
+
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard let http = resp as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let items = root["items"] as? [[String: Any]],
+                  let first = items.first,
+                  let chId = first["id"] as? String,
+                  let snippet = first["snippet"] as? [String: Any],
+                  let title = snippet["title"] as? String else {
+                return nil
+            }
+            let customUrl = snippet["customUrl"] as? String
+            let avatarURL = Self.extractBestThumbnail(from: snippet["thumbnails"])
+            return YouTubeChannelProfile(
+                channelId: chId,
+                title: title,
+                customUrl: customUrl,
+                avatarURL: avatarURL
+            )
+        } catch {
+            return nil
+        }
+    }
+
+    private func fetchYouTubeSubscriptions(accessToken: String) async -> [YouTubeSubscribedChannel] {
+        var comps = URLComponents(string: "https://www.googleapis.com/youtube/v3/subscriptions")
+        comps?.queryItems = [
+            URLQueryItem(name: "part", value: "snippet"),
+            URLQueryItem(name: "mine", value: "true"),
+            URLQueryItem(name: "maxResults", value: "50"),
+            URLQueryItem(name: "order", value: "relevance"),
+        ]
+        guard let url = comps?.url else { return [] }
+
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard let http = resp as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let rows = root["items"] as? [[String: Any]] else {
+                return []
+            }
+            return rows.compactMap { row in
+                guard let snippet = row["snippet"] as? [String: Any],
+                      let resourceId = snippet["resourceId"] as? [String: Any],
+                      let channelId = resourceId["channelId"] as? String,
+                      !channelId.isEmpty,
+                      let title = snippet["title"] as? String,
+                      !title.isEmpty else {
+                    return nil
+                }
+                let avatar = Self.extractBestThumbnail(from: snippet["thumbnails"])
+                return YouTubeSubscribedChannel(
+                    id: channelId,
+                    name: YouTubeService.decodeHTMLEntities(title),
+                    avatarURL: avatar
+                )
+            }
+        } catch {
+            return []
+        }
+    }
+
+    private func fetchYouTubeLikedVideos(accessToken: String) async -> [YouTubeVideoItem] {
+        var comps = URLComponents(string: "https://www.googleapis.com/youtube/v3/videos")
+        comps?.queryItems = [
+            URLQueryItem(name: "part", value: "snippet,contentDetails"),
+            URLQueryItem(name: "myRating", value: "like"),
+            URLQueryItem(name: "maxResults", value: "50"),
+        ]
+        guard let url = comps?.url else { return [] }
+
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard let http = resp as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let rows = root["items"] as? [[String: Any]] else {
+                return []
+            }
+            return rows.compactMap { row in
+                guard let videoId = row["id"] as? String,
+                      YouTubeService.isValidVideoID(videoId),
+                      let snippet = row["snippet"] as? [String: Any],
+                      let title = snippet["title"] as? String,
+                      !title.isEmpty else {
+                    return nil
+                }
+                let channelTitle = (snippet["channelTitle"] as? String) ?? "YouTube"
+                let channelId = snippet["channelId"] as? String
+                let publishedAt = (snippet["publishedAt"] as? String) ?? ""
+                let contentDetails = row["contentDetails"] as? [String: Any]
+                let dur = (contentDetails?["duration"] as? String).flatMap { YouTubeService.formatISO8601Duration($0) }
+                let thumb = Self.extractBestThumbnail(from: snippet["thumbnails"])
+                    ?? "https://i.ytimg.com/vi/\(videoId)/hqdefault.jpg"
+                return YouTubeVideoItem(
+                    id: videoId,
+                    title: YouTubeService.decodeHTMLEntities(title),
+                    channelTitle: YouTubeService.decodeHTMLEntities(channelTitle),
+                    thumbnailURL: thumb,
+                    publishedAt: publishedAt,
+                    channelId: channelId,
+                    durationText: dur
+                )
+            }
+        } catch {
+            return []
+        }
+    }
+
+    private func fetchYouTubePlaylists(accessToken: String) async -> [YouTubePlaylist] {
+        var comps = URLComponents(string: "https://www.googleapis.com/youtube/v3/playlists")
+        comps?.queryItems = [
+            URLQueryItem(name: "part", value: "snippet,contentDetails"),
+            URLQueryItem(name: "mine", value: "true"),
+            URLQueryItem(name: "maxResults", value: "50"),
+        ]
+        guard let url = comps?.url else { return [] }
+
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard let http = resp as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let rows = root["items"] as? [[String: Any]] else {
+                return []
+            }
+            return rows.compactMap { row in
+                guard let playlistId = row["id"] as? String,
+                      !playlistId.isEmpty,
+                      let snippet = row["snippet"] as? [String: Any],
+                      let title = snippet["title"] as? String,
+                      !title.isEmpty else {
+                    return nil
+                }
+                let contentDetails = row["contentDetails"] as? [String: Any]
+                let itemCount = (contentDetails?["itemCount"] as? NSNumber)?.intValue
+                let thumb = Self.extractBestThumbnail(from: snippet["thumbnails"])
+                return YouTubePlaylist(
+                    id: "yt:\(playlistId)",
+                    name: YouTubeService.decodeHTMLEntities(title),
+                    items: [],
+                    createdAt: Date(),
+                    isYouTubeRemote: true,
+                    thumbnailURL: thumb,
+                    itemCountHint: itemCount
+                )
+            }
+        } catch {
+            return []
+        }
     }
 
     private nonisolated static func parseGeminiSSEResponse(_ raw: String) -> String {

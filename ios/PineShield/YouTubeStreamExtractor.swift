@@ -49,7 +49,10 @@ enum YouTubeStreamExtractor {
     private static let cache = YouTubeStreamCache()
 
     private static let iosInnerTubeUserAgent =
-        "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+        "com.google.ios.youtube/20.22.1 (iPhone16,2; U; CPU iOS 18_4 like Mac OS X;)"
+
+    private static let androidVRUserAgent =
+        "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
 
     static func invalidateCache(for videoID: String) async {
         await cache.remove(videoID: videoID)
@@ -71,6 +74,11 @@ enum YouTubeStreamExtractor {
         if let innerTubeStream = await fetchFromInnerTubeIOS(videoID: videoID) {
             await cache.set(videoID: videoID, stream: innerTubeStream)
             return innerTubeStream
+        }
+
+        if let androidVRStream = await fetchFromInnerTubeAndroidVR(videoID: videoID) {
+            await cache.set(videoID: videoID, stream: androidVRStream)
+            return androidVRStream
         }
 
         if let pipedStream = await fetchFromPiped(videoID: videoID) {
@@ -135,11 +143,11 @@ enum YouTubeStreamExtractor {
             "context": [
                 "client": [
                     "clientName": "IOS",
-                    "clientVersion": "20.10.4",
+                    "clientVersion": "20.22.1",
                     "deviceMake": "Apple",
                     "deviceModel": "iPhone16,2",
                     "osName": "iPhone",
-                    "osVersion": "18.3.2.22D82",
+                    "osVersion": "18.4.0.22E240",
                     "hl": "vi",
                     "gl": "VN"
                 ]
@@ -150,14 +158,57 @@ enum YouTubeStreamExtractor {
             return nil
         }
 
-        var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6.0)
+        var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5.0)
         request.httpMethod = "POST"
         request.httpBody = bodyData
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(iosInnerTubeUserAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("5", forHTTPHeaderField: "X-YouTube-Client-Name")
-        request.setValue("20.10.4", forHTTPHeaderField: "X-YouTube-Client-Version")
+        request.setValue("20.22.1", forHTTPHeaderField: "X-YouTube-Client-Version")
 
+        return await parseInnerTubePlayerResponse(request: request)
+    }
+
+    private static func fetchFromInnerTubeAndroidVR(videoID: String) async -> ResolvedYouTubeStream? {
+        guard let endpoint = URL(string: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false") else {
+            return nil
+        }
+
+        let payload: [String: Any] = [
+            "videoId": videoID,
+            "contentCheckOk": true,
+            "racyCheckOk": true,
+            "context": [
+                "client": [
+                    "clientName": "ANDROID_VR",
+                    "clientVersion": "1.60.19",
+                    "deviceMake": "Oculus",
+                    "deviceModel": "Quest 3",
+                    "osName": "Android",
+                    "osVersion": "12L",
+                    "androidSdkVersion": 32,
+                    "hl": "vi",
+                    "gl": "VN"
+                ]
+            ]
+        ]
+
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else {
+            return nil
+        }
+
+        var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4.5)
+        request.httpMethod = "POST"
+        request.httpBody = bodyData
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(androidVRUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("28", forHTTPHeaderField: "X-YouTube-Client-Name")
+        request.setValue("1.60.19", forHTTPHeaderField: "X-YouTube-Client-Version")
+
+        return await parseInnerTubePlayerResponse(request: request)
+    }
+
+    private static func parseInnerTubePlayerResponse(request: URLRequest) async -> ResolvedYouTubeStream? {
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
             guard let http = response as? HTTPURLResponse,
@@ -219,54 +270,58 @@ enum YouTubeStreamExtractor {
     }
 
     private static func fetchFromPiped(videoID: String) async -> ResolvedYouTubeStream? {
-        guard let url = URL(string: "https://pipedapi.kavin.rocks/streams/\(videoID)") else {
-            return nil
-        }
+        let bases = [
+            "https://pipedapi.kavin.rocks",
+            "https://pipedapi.adminforge.de",
+        ]
+        for base in bases {
+            guard let url = URL(string: "\(base)/streams/\(videoID)") else { continue }
 
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4.5)
-        request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3.5)
+            request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
 
-        do {
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse,
-                  (200...299).contains(http.statusCode),
-                  let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                return nil
-            }
-
-            let durationHint = (json["duration"] as? NSNumber)?.doubleValue
-            if let hls = safeHTTPSURL(json["hls"] as? String) {
-                return ResolvedYouTubeStream(
-                    url: hls,
-                    kind: .hls,
-                    sourceLabel: "AVPlayer HLS",
-                    durationHint: durationHint
-                )
-            }
-
-            if let streams = json["videoStreams"] as? [[String: Any]] {
-                let candidates: [(qualityScore: Int, url: URL)] = streams.compactMap { entry in
-                    let videoOnly = (entry["videoOnly"] as? Bool) ?? true
-                    guard !videoOnly,
-                          let mime = (entry["mimeType"] as? String)?.lowercased(),
-                          mime.contains("mp4"),
-                          let streamURL = safeHTTPSURL(entry["url"] as? String) else {
-                        return nil
-                    }
-                    let height = (entry["height"] as? NSNumber)?.intValue ?? 0
-                    return (height, streamURL)
+            do {
+                let (data, response) = try await URLSession.shared.data(for: request)
+                guard let http = response as? HTTPURLResponse,
+                      (200...299).contains(http.statusCode),
+                      let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    continue
                 }
-                if let best = candidates.max(by: { $0.qualityScore < $1.qualityScore }) {
+
+                let durationHint = (json["duration"] as? NSNumber)?.doubleValue
+                if let hls = safeHTTPSURL(json["hls"] as? String) {
                     return ResolvedYouTubeStream(
-                        url: best.url,
-                        kind: .progressiveMP4,
-                        sourceLabel: "AVPlayer MP4",
+                        url: hls,
+                        kind: .hls,
+                        sourceLabel: "AVPlayer HLS",
                         durationHint: durationHint
                     )
                 }
+
+                if let streams = json["videoStreams"] as? [[String: Any]] {
+                    let candidates: [(qualityScore: Int, url: URL)] = streams.compactMap { entry in
+                        let videoOnly = (entry["videoOnly"] as? Bool) ?? true
+                        guard !videoOnly,
+                              let mime = (entry["mimeType"] as? String)?.lowercased(),
+                              mime.contains("mp4"),
+                              let streamURL = safeHTTPSURL(entry["url"] as? String) else {
+                            return nil
+                        }
+                        let height = (entry["height"] as? NSNumber)?.intValue ?? 0
+                        return (height, streamURL)
+                    }
+                    if let best = candidates.max(by: { $0.qualityScore < $1.qualityScore }) {
+                        return ResolvedYouTubeStream(
+                            url: best.url,
+                            kind: .progressiveMP4,
+                            sourceLabel: "AVPlayer MP4",
+                            durationHint: durationHint
+                        )
+                    }
+                }
+            } catch {
+                continue
             }
-        } catch {
-            return nil
         }
 
         return nil

@@ -775,6 +775,9 @@ struct UnifiedLibraryView: View {
     let onOpenYouTube: (YouTubeVideoItem) -> Void
 
     private var profileTitle: String {
+        if let ytTitle = vault.youtubeChannel?.title, !ytTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return ytTitle
+        }
         if let name = vault.currentUser?.displayName, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return name
         }
@@ -783,6 +786,9 @@ struct UnifiedLibraryView: View {
 
     private var profileSubtitle: String {
         if let user = vault.currentUser {
+            if let handle = vault.youtubeChannel?.customUrl ?? user.channelHandle, !handle.isEmpty {
+                return "\(handle) · \(user.email)"
+            }
             return user.email
         }
         return "Chế độ khách · 0% QC"
@@ -870,8 +876,12 @@ struct UnifiedLibraryView: View {
                     .foregroundStyle(PineTheme.subtleText)
                     .lineLimit(1)
 
-                if vault.isSignedIn {
-                    Text("Đã bật đồng bộ đám mây PC ↔ iPhone")
+                if vault.isYouTubeConnected {
+                    Text("Đã kết nối kênh YouTube · đồng bộ PC ↔ iPhone")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(PineTheme.emerald)
+                } else if vault.isSignedIn {
+                    Text("Đã bật đồng bộ PC ↔ iPhone")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(PineTheme.emerald)
                 }
@@ -883,47 +893,65 @@ struct UnifiedLibraryView: View {
     }
 
     private var profileQuickPillsRow: some View {
-        HStack(spacing: 8) {
-            Button {
-                PineHaptics.light()
-                showAccountSheet = true
-            } label: {
-                Text(vault.isSignedIn ? "Đổi tài khoản" : "Đăng nhập Google")
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(.black)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
-                    .background(PineTheme.lavenderButton)
-                    .clipShape(Capsule())
-            }
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                Button {
+                    PineHaptics.light()
+                    showAccountSheet = true
+                } label: {
+                    Text(vault.isSignedIn ? "Đổi tài khoản" : "Đăng nhập Google")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(PineTheme.lavenderButton)
+                        .clipShape(Capsule())
+                }
 
-            Button {
-                PineHaptics.light()
-                showQuickLinkAlert = true
-            } label: {
-                Label("Mở link", systemImage: "link")
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background(PineTheme.pill)
-                    .clipShape(Capsule())
-            }
+                if !vault.isYouTubeConnected {
+                    Button {
+                        PineHaptics.light()
+                        Task { await vault.connectYouTubeChannel(youtube: youtube) }
+                    } label: {
+                        Label("Kết nối YouTube", systemImage: "play.rectangle.on.rectangle")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(PineTheme.emerald)
+                            .clipShape(Capsule())
+                    }
+                    .disabled(vault.isConnectingYouTube)
+                }
 
-            Button {
-                PineHaptics.light()
-                showSettingsSheet = true
-            } label: {
-                Text("Chặn quảng cáo")
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background(PineTheme.pill)
-                    .clipShape(Capsule())
+                Button {
+                    PineHaptics.light()
+                    showQuickLinkAlert = true
+                } label: {
+                    Label("Mở link", systemImage: "link")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(PineTheme.pill)
+                        .clipShape(Capsule())
+                }
+
+                Button {
+                    PineHaptics.light()
+                    showSettingsSheet = true
+                } label: {
+                    Text("Chặn quảng cáo")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(PineTheme.pill)
+                        .clipShape(Capsule())
+                }
             }
+            .padding(.horizontal, 14)
         }
-        .padding(.horizontal, 14)
     }
 
     private var historyCarouselSection: some View {
@@ -1083,16 +1111,26 @@ struct UnifiedLibraryView: View {
             }
 
             ForEach(youtube.playlists) { playlist in
+                let displayCount = max(playlist.items.count, playlist.itemCountHint ?? 0)
+                let thumb = playlist.items.first?.thumbnailURL ?? playlist.thumbnailURL
                 StackedLibraryCardRow(
                     title: playlist.name,
-                    subtitle: "Playlist · \(playlist.items.count) video",
-                    thumbnailURL: playlist.items.first?.thumbnailURL,
+                    subtitle: playlist.isYouTubeRemote == true
+                        ? "YouTube · \(displayCount) video"
+                        : "Playlist · \(displayCount) video",
+                    thumbnailURL: thumb,
                     fallbackIcon: "music.note.list",
                     lightCardStyle: false
                 ) {
                     libraryDetail = .playlist(playlist.id)
                 }
             }
+
+            Text("Video đã thích, Kênh đăng ký và Playlist đồng bộ từ YouTube khi bạn kết nối kênh; Video đã xem & Xem sau đồng bộ giữa PC và iPhone.")
+                .font(.caption2)
+                .foregroundStyle(PineTheme.subtleText)
+                .padding(.horizontal, 14)
+                .padding(.top, 2)
         }
     }
 }
@@ -1373,7 +1411,19 @@ private struct LibraryDetailSheet: View {
                 }
             }
 
-            if playlist.items.isEmpty {
+            if playlist.items.isEmpty && playlist.isYouTubeRemote == true {
+                Section {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("Đang tải video trong playlist từ YouTube...")
+                            .font(.subheadline)
+                            .foregroundStyle(PineTheme.subtleText)
+                    }
+                    .task {
+                        await vault.loadRemotePlaylistItems(playlistID: playlist.id, youtube: youtube)
+                    }
+                }
+            } else if playlist.items.isEmpty {
                 Section {
                     Text("Playlist đang trống.")
                         .foregroundStyle(PineTheme.subtleText)
@@ -1386,17 +1436,21 @@ private struct LibraryDetailSheet: View {
                         }
                     }
                     .onDelete { offsets in
-                        for idx in offsets {
-                            youtube.remove(videoID: playlist.items[idx].id, fromPlaylist: playlist.id)
+                        if playlist.isYouTubeRemote != true {
+                            for idx in offsets {
+                                youtube.remove(videoID: playlist.items[idx].id, fromPlaylist: playlist.id)
+                            }
                         }
                     }
                 }
             }
 
-            Section {
-                Button("Xóa Playlist này", role: .destructive) {
-                    youtube.deletePlaylist(id: playlist.id)
-                    dismiss()
+            if playlist.isYouTubeRemote != true {
+                Section {
+                    Button("Xóa Playlist này", role: .destructive) {
+                        youtube.deletePlaylist(id: playlist.id)
+                        dismiss()
+                    }
                 }
             }
         } else {

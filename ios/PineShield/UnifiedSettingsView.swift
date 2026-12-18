@@ -80,12 +80,38 @@ struct UnifiedSettingsView: View {
                             .font(.headline)
                             .foregroundStyle(.white)
                             .lineLimit(1)
-                        Text(user.email)
-                            .font(.caption)
-                            .foregroundStyle(PineTheme.emerald)
-                            .lineLimit(1)
+                        if let handle = user.channelHandle, !handle.isEmpty {
+                            Text("\(handle) · \(user.email)")
+                                .font(.caption)
+                                .foregroundStyle(PineTheme.emerald)
+                                .lineLimit(1)
+                        } else {
+                            Text(user.email)
+                                .font(.caption)
+                                .foregroundStyle(PineTheme.emerald)
+                                .lineLimit(1)
+                        }
                     }
                 }
+
+                Button {
+                    PineHaptics.light()
+                    Task { await vault.connectYouTubeChannel(youtube: youtube) }
+                } label: {
+                    HStack {
+                        if vault.isConnectingYouTube {
+                            ProgressView().controlSize(.small)
+                            Text("Đang kết nối kênh YouTube...")
+                        } else {
+                            Label(
+                                vault.isYouTubeConnected ? "Đổi / đồng bộ lại kênh YouTube" : "Kết nối kênh YouTube",
+                                systemImage: "play.rectangle.on.rectangle"
+                            )
+                        }
+                    }
+                }
+                .foregroundStyle(PineTheme.emerald)
+                .disabled(vault.isConnectingYouTube)
 
                 Button {
                     openSheetAfterOptionalDismiss {
@@ -135,7 +161,35 @@ struct UnifiedSettingsView: View {
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
+
+                Button {
+                    PineHaptics.light()
+                    Task { await vault.connectYouTubeChannel(youtube: youtube) }
+                } label: {
+                    HStack {
+                        if vault.isConnectingYouTube {
+                            ProgressView().controlSize(.small)
+                            Text("Đang kết nối kênh YouTube...")
+                        } else {
+                            Label("Kết nối kênh YouTube", systemImage: "play.rectangle.on.rectangle")
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .tint(PineTheme.emerald)
+                .disabled(vault.isConnectingYouTube)
             }
+
+            if let ytSummary = vault.youtubeSyncSummary, !ytSummary.isEmpty {
+                Text(ytSummary)
+                    .font(.caption)
+                    .foregroundStyle(PineTheme.emerald)
+            }
+
+            Text("Kênh đăng ký, Video đã thích và Playlist đồng bộ trực tiếp từ YouTube; Video đã xem & Xem sau đồng bộ qua PinePlay PC ↔ iPhone.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
 
             if let syncMsg = vault.syncStatusMessage, !syncMsg.isEmpty {
                 Text(syncMsg)

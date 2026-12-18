@@ -282,7 +282,7 @@ struct YouTubeWatchOverlay: View {
             } else if showControls {
                 VStack(spacing: 0) {
                     // Subtle scrim top bar
-                    HStack(spacing: 12) {
+                    HStack(spacing: 8) {
                         if fullscreen {
                             Button {
                                 PineHaptics.light()
@@ -302,6 +302,10 @@ struct YouTubeWatchOverlay: View {
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.white)
                                 .lineLimit(1)
+                                .truncationMode(.tail)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.trailing, 8)
+                                .layoutPriority(0)
                         } else {
                             Button {
                                 PineHaptics.light()
@@ -328,12 +332,15 @@ struct YouTubeWatchOverlay: View {
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)
                             .background(Color.black.opacity(0.55), in: Capsule())
+                            .fixedSize(horizontal: true, vertical: false)
                         }
 
-                        Spacer()
+                        if !fullscreen {
+                            Spacer(minLength: 8)
+                        }
 
-                        // PiP toggle
-                        if playerController.canStartPiP || playerController.engine == .webViewFallback {
+                        HStack(spacing: 8) {
+                            // PiP toggle
                             Button {
                                 PineHaptics.light()
                                 playerController.togglePictureInPicture()
@@ -346,57 +353,59 @@ struct YouTubeWatchOverlay: View {
                                     .background(Color.black.opacity(0.42), in: Circle())
                             }
                             .accessibilityLabel("Cửa sổ nổi PiP")
-                        }
 
-                        // Mute toggle
-                        Button {
-                            playerController.toggleMute()
-                            scheduleAutoHideControls()
-                        } label: {
-                            Image(systemName: playerController.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(playerController.isMuted ? PineTheme.crimson : .white)
-                                .frame(width: 32, height: 32)
-                                .background(Color.black.opacity(0.42), in: Circle())
-                        }
-                        .accessibilityLabel(playerController.isMuted ? "Bật tiếng" : "Tắt tiếng")
-
-                        // Playback rate menu
-                        Menu {
-                            ForEach(YouTubePlayerController.supportedRates, id: \.self) { rate in
-                                Button {
-                                    playerController.setPlaybackRate(rate)
-                                    scheduleAutoHideControls()
-                                } label: {
-                                    HStack {
-                                        Text(formatRate(rate))
-                                        if abs(playerController.playbackRate - rate) < 0.01 {
-                                            Image(systemName: "checkmark")
-                                        }
-                                    }
-                                }
-                            }
-                        } label: {
-                            Text(formatRate(playerController.playbackRate))
-                                .font(.system(size: 11.5, weight: .bold).monospacedDigit())
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 8)
-                                .frame(height: 30)
-                                .background(Color.black.opacity(0.48), in: Capsule())
-                        }
-
-                        if !fullscreen {
+                            // Mute toggle
                             Button {
-                                closePlayer()
+                                playerController.toggleMute()
+                                scheduleAutoHideControls()
                             } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 13, weight: .bold))
-                                    .foregroundStyle(.white)
+                                Image(systemName: playerController.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(playerController.isMuted ? PineTheme.crimson : .white)
                                     .frame(width: 32, height: 32)
                                     .background(Color.black.opacity(0.42), in: Circle())
                             }
-                            .accessibilityLabel("Đóng trình phát")
+                            .accessibilityLabel(playerController.isMuted ? "Bật tiếng" : "Tắt tiếng")
+
+                            // Playback rate menu
+                            Menu {
+                                ForEach(YouTubePlayerController.supportedRates, id: \.self) { rate in
+                                    Button {
+                                        playerController.setPlaybackRate(rate)
+                                        scheduleAutoHideControls()
+                                    } label: {
+                                        HStack {
+                                            Text(formatRate(rate))
+                                            if abs(playerController.playbackRate - rate) < 0.01 {
+                                                Image(systemName: "checkmark")
+                                            }
+                                        }
+                                    }
+                                }
+                            } label: {
+                                Text(formatRate(playerController.playbackRate))
+                                    .font(.system(size: 11.5, weight: .bold).monospacedDigit())
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 8)
+                                    .frame(height: 30)
+                                    .background(Color.black.opacity(0.48), in: Capsule())
+                            }
+
+                            if !fullscreen {
+                                Button {
+                                    closePlayer()
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 13, weight: .bold))
+                                        .foregroundStyle(.white)
+                                        .frame(width: 32, height: 32)
+                                        .background(Color.black.opacity(0.42), in: Circle())
+                                }
+                                .accessibilityLabel("Đóng trình phát")
+                            }
                         }
+                        .fixedSize(horizontal: true, vertical: false)
+                        .layoutPriority(1)
                     }
                     .padding(.horizontal, fullscreen ? 20 : 12)
                     .padding(.top, fullscreen ? 14 : 10)
@@ -544,6 +553,27 @@ struct YouTubeWatchOverlay: View {
                     .background(Color.black.opacity(0.55), in: Circle())
                     .allowsHitTesting(false)
             }
+
+            if let pipHint = playerController.pipHintMessage, !pipHint.isEmpty {
+                VStack {
+                    Spacer()
+                    Text(pipHint)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Color.black.opacity(0.78), in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .stroke(Color.white.opacity(0.18), lineWidth: 0.7)
+                        )
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, showControls ? 64 : 16)
+                }
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
         }
     }
 
@@ -671,20 +701,21 @@ struct YouTubeWatchOverlay: View {
                         .clipShape(Capsule())
                 }
 
-                if playerController.canStartPiP || playerController.engine == .webViewFallback {
-                    Button {
-                        PineHaptics.light()
-                        playerController.togglePictureInPicture()
-                    } label: {
-                        Label("Cửa sổ nổi", systemImage: "pip.enter")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .padding(.horizontal, 13)
-                            .padding(.vertical, 8)
-                            .background(PineTheme.pill)
-                            .clipShape(Capsule())
-                    }
+                Button {
+                    PineHaptics.light()
+                    playerController.togglePictureInPicture()
+                } label: {
+                    Label(
+                        playerController.isPiPActive ? "Thoát Cửa sổ nổi" : "Cửa sổ nổi",
+                        systemImage: playerController.isPiPActive ? "pip.exit" : "pip.enter"
+                    )
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(playerController.isPiPActive ? PineTheme.lavenderButton : .white)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 8)
+                    .background(PineTheme.pill)
+                    .clipShape(Capsule())
                 }
 
                 Menu {

@@ -20,22 +20,36 @@ struct AccountSetupSheet: View {
                                 Task { await vault.switchAccount(to: account.id, youtube: youtube) }
                             } label: {
                                 HStack(spacing: 12) {
+                                    let displayTitle = account.youtubeChannel?.title.isEmpty == false
+                                        ? account.youtubeChannel!.title
+                                        : (account.name.isEmpty ? account.email : account.name)
+                                    let displayAvatar = (account.youtubeChannel?.avatarURL?.isEmpty == false
+                                        ? account.youtubeChannel?.avatarURL
+                                        : nil) ?? (account.picture.isEmpty ? nil : account.picture)
+
                                     ChannelAvatarView(
-                                        name: account.name.isEmpty ? account.email : account.name,
+                                        name: displayTitle,
                                         size: 38,
-                                        imageURL: account.picture.isEmpty ? nil : account.picture
+                                        imageURL: displayAvatar
                                     )
 
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text("\(vault.shortTag(for: account)) · \(account.name.isEmpty ? account.email : account.name)")
+                                        Text("\(vault.shortTag(for: account)) · \(displayTitle)")
                                             .font(.subheadline.weight(.semibold))
                                             .foregroundStyle(.white)
                                             .lineLimit(1)
 
-                                        Text(account.email)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
+                                        if let handle = account.youtubeChannel?.customUrl, !handle.isEmpty {
+                                            Text("\(handle) · \(account.email)")
+                                                .font(.caption)
+                                                .foregroundStyle(PineTheme.emerald)
+                                                .lineLimit(1)
+                                        } else {
+                                            Text(account.email)
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
                                     }
 
                                     Spacer()
@@ -69,7 +83,30 @@ struct AccountSetupSheet: View {
                         .padding(.vertical, 4)
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(vault.isAuthenticating)
+                    .disabled(vault.isAuthenticating || vault.isConnectingYouTube)
+
+                    Button {
+                        PineHaptics.light()
+                        Task { await vault.connectYouTubeChannel(youtube: youtube) }
+                    } label: {
+                        HStack {
+                            if vault.isConnectingYouTube {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("Đang kết nối kênh YouTube...")
+                            } else {
+                                Label(
+                                    vault.isYouTubeConnected ? "Chọn lại kênh YouTube" : "Kết nối kênh YouTube",
+                                    systemImage: "play.rectangle.on.rectangle"
+                                )
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(PineTheme.emerald)
+                    .disabled(vault.isAuthenticating || vault.isConnectingYouTube)
 
                     if vault.isSignedIn {
                         Button {
@@ -97,9 +134,17 @@ struct AccountSetupSheet: View {
                         }
                     }
                 } header: {
-                    Text("Đồng bộ PC ↔ iPhone")
+                    Text("Đồng bộ PC ↔ iPhone & YouTube")
                 } footer: {
-                    Text("Chưa đăng nhập vẫn xem video, tìm kiếm và nghe tắt màn hình bình thường. Đăng nhập để đồng bộ video đã thích, lịch sử xem, kênh đăng ký và từ khóa giữa PC và iPhone.")
+                    Text("Bấm \"Kết nối kênh YouTube\" để đồng bộ tên kênh, @handle, Kênh đăng ký, Video đã thích và Playlist từ YouTube (hỗ trợ chọn Tài khoản thương hiệu). Video đã xem và Xem sau đồng bộ riêng giữa PC và iPhone.")
+                }
+
+                if let ytSummary = vault.youtubeSyncSummary, !ytSummary.isEmpty {
+                    Section {
+                        Text(ytSummary)
+                            .font(.footnote)
+                            .foregroundStyle(PineTheme.emerald)
+                    }
                 }
 
                 if let msg = vault.syncStatusMessage, !msg.isEmpty {

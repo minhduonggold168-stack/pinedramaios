@@ -84,6 +84,7 @@ final class YouTubePlayerController: ObservableObject {
     @Published var playbackRate: Double = 1.0
     @Published var isSeeking: Bool = false
     @Published var playerErrorMessage: String?
+    @Published var pipHintMessage: String? = nil
     @Published var streamSourceLabel: String = ""
 
     var onVideoEnded: (() -> Void)?
@@ -97,6 +98,7 @@ final class YouTubePlayerController: ObservableObject {
     fileprivate var backgroundKeepAliveUntil: TimeInterval = 0
     fileprivate var seekGuardUntil: TimeInterval = 0
     fileprivate var resumeSecondsForWebFallback: Double = 0
+    fileprivate var deferredDetachTask: Task<Void, Never>?
 
     private let lifecycleBag = PlayerLifecycleBag()
     private var audioSessionConfigured = false
@@ -105,6 +107,9 @@ final class YouTubePlayerController: ObservableObject {
     private var activeArtwork: MPMediaItemArtwork?
     private var artworkTask: Task<Void, Never>?
     private var resolveTask: Task<Void, Never>?
+    private var pipHintDismissTask: Task<Void, Never>?
+    private var webBackgroundedWithoutPiP = false
+    private var didShowAutoPiPHintForVideoID = ""
     private var activeVaultOrigin: URL?
     private var loadGeneration: Int = 0
     private var lastNowPlayingSync: TimeInterval = 0
@@ -179,6 +184,8 @@ final class YouTubePlayerController: ObservableObject {
         let generation = loadGeneration
 
         resolveTask?.cancel()
+        deferredDetachTask?.cancel()
+        pipHintDismissTask?.cancel()
         tearDownCurrentAVPlayerItem()
         if engine == .webViewFallback {
             webView?.evaluateJavaScript("window.pineYTPause && window.pineYTPause();")
@@ -191,8 +198,10 @@ final class YouTubePlayerController: ObservableObject {
         backgroundKeepAliveUntil = 0
         seekGuardUntil = 0
         resumeSecondsForWebFallback = 0
+        webBackgroundedWithoutPiP = false
         isSeeking = false
         playerErrorMessage = nil
+        pipHintMessage = nil
         streamSourceLabel = ""
         isPlaying = false
         isPlayerReady = false
@@ -268,6 +277,8 @@ final class YouTubePlayerController: ObservableObject {
     func stopAndReset() {
         loadGeneration += 1
         resolveTask?.cancel()
+        deferredDetachTask?.cancel()
+        pipHintDismissTask?.cancel()
         artworkTask?.cancel()
         userRequestedPause = true
         tearDownCurrentAVPlayerItem()
@@ -279,12 +290,24 @@ final class YouTubePlayerController: ObservableObject {
         isBuffering = false
         isPiPActive = false
         canStartPiP = false
+        webBackgroundedWithoutPiP = false
         playerErrorMessage = nil
+        pipHintMessage = nil
         currentTime = 0
         duration = 0
         currentVideoID = ""
         engine = .resolving
         clearNowPlaying()
+    }
+
+    func showPiPHint(_ message: String) {
+        pipHintDismissTask?.cancel()
+        pipHintMessage = message
+        pipHintDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 4_500_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.pipHintMessage = nil
+        }
     }
 
     func updateNowPlayingInfo(force: Bool = false) {
@@ -431,19 +454,26 @@ final class YouTubePlayerController: ObservableObject {
         switch engine {
         case .nativeAVPlayer:
             guard let pip = pipController else {
-                switchToWebViewFallback()
+                showPiPHint("Đang chuẩn bị Cửa sổ nổi, thử lại sau 1 giây.")
                 return
             }
             if pip.isPictureInPictureActive {
                 pip.stopPictureInPicture()
             } else if pip.isPictureInPicturePossible {
+                deferredDetachTask?.cancel()
                 activatePlaybackSession()
+                if let playerLayer, playerLayer.player !== avPlayer {
+                    playerLayer.player = avPlayer
+                }
                 pip.startPictureInPicture()
+            } else {
+                showPiPHint("Đang chuẩn bị Cửa sổ nổi, hãy đợi video chạy rồi thử lại.")
             }
         case .webViewFallback:
+            activatePlaybackSession()
             webView?.evaluateJavaScript("window.pineYTRequestPiP && window.pineYTRequestPiP();")
         case .resolving:
-            break
+            showPiPHint("Đang tải video, vui lòng đợi giây lát rồi bấm Cửa sổ nổi.")
         }
     }
 
@@ -651,18 +681,40 @@ final class YouTubePlayerController: ObservableObject {
         switch engine {
         case .nativeAVPlayer:
             let wasPlaying = isPlaying || avPlayer.timeControlStatus == .playing || avPlayer.rate > 0
-            if !isPiPActive, let layer = playerLayer {
-                // Apple QA1668: detach AVPlayerLayer in background (when PiP isn't active) so locked screen audio continues.
-                layer.player = nil
-                didDetachLayerForBackground = true
-            }
+            deferredDetachTask?.cancel()
             if wasPlaying && !userRequestedPause {
                 activatePlaybackSession()
                 avPlayer.playImmediately(atRate: Float(playbackRate))
                 updateNowPlayingInfo(force: true)
             }
+            // Defer layer detach slightly so iOS has time to start auto-PiP before layer teardown.
+            if !isPiPActive, let layer = playerLayer {
+                let generation = loadGeneration
+                let shouldWaitForAutoPiP = (pipController?.canStartPictureInPictureAutomaticallyFromInline == true)
+                    && (canStartPiP || pipController?.isPictureInPicturePossible == true)
+                if shouldWaitForAutoPiP {
+                    deferredDetachTask = Task { @MainActor [weak self, weak layer] in
+                        try? await Task.sleep(nanoseconds: 450_000_000)
+                        guard let self,
+                              !Task.isCancelled,
+                              self.loadGeneration == generation,
+                              self.engine == .nativeAVPlayer,
+                              !self.isPiPActive,
+                              UIApplication.shared.applicationState == .background,
+                              let layer else { return }
+                        layer.player = nil
+                        self.didDetachLayerForBackground = true
+                    }
+                } else {
+                    layer.player = nil
+                    didDetachLayerForBackground = true
+                }
+            }
         case .webViewFallback:
             guard isPlaying && !userRequestedPause else { return }
+            if !isPiPActive {
+                webBackgroundedWithoutPiP = true
+            }
             backgroundKeepAliveUntil = Date().timeIntervalSinceReferenceDate + 2.5
             activatePlaybackSession()
             webView?.evaluateJavaScript("window.pineYTKeepAlive && window.pineYTKeepAlive();")
@@ -681,12 +733,21 @@ final class YouTubePlayerController: ObservableObject {
     }
 
     private func handleWillEnterForeground() {
+        deferredDetachTask?.cancel()
+        deferredDetachTask = nil
         backgroundKeepAliveUntil = 0
         if didDetachLayerForBackground && engine == .nativeAVPlayer {
             if let layer = playerLayer, layer.player !== avPlayer {
                 layer.player = avPlayer
             }
             didDetachLayerForBackground = false
+        }
+        if engine == .webViewFallback && webBackgroundedWithoutPiP {
+            webBackgroundedWithoutPiP = false
+            if !isPiPActive && didShowAutoPiPHintForVideoID != currentVideoID {
+                didShowAutoPiPHintForVideoID = currentVideoID
+                showPiPHint("Bấm nút Cửa sổ nổi trước khi thoát màn hình để thu nhỏ video.")
+            }
         }
     }
 
@@ -760,7 +821,9 @@ struct YouTubeNativeAVPlayerView: UIViewRepresentable {
 
         func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
             Task { @MainActor [weak self] in
+                self?.controller?.deferredDetachTask?.cancel()
                 self?.controller?.isPiPActive = true
+                self?.controller?.pipHintMessage = nil
             }
         }
 
@@ -776,6 +839,7 @@ struct YouTubeNativeAVPlayerView: UIViewRepresentable {
         ) {
             Task { @MainActor [weak self] in
                 self?.controller?.isPiPActive = false
+                self?.controller?.showPiPHint("Chưa bật được Cửa sổ nổi, hãy đợi video chạy rồi thử lại.")
             }
         }
 
@@ -798,6 +862,7 @@ struct YouTubeNativeAVPlayerView: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> PlayerLayerHostView {
+        controller.activatePlaybackSession()
         let hostView = PlayerLayerHostView()
         hostView.playerLayer.player = controller.avPlayer
         controller.playerLayer = hostView.playerLayer
@@ -821,8 +886,11 @@ struct YouTubeNativeAVPlayerView: UIViewRepresentable {
         if UIApplication.shared.applicationState != .background && uiView.playerLayer.player !== controller.avPlayer {
             uiView.playerLayer.player = controller.avPlayer
         }
-        if let pip = context.coordinator.pipController, controller.pipController !== pip {
-            controller.pipController = pip
+        if let pip = context.coordinator.pipController {
+            pip.canStartPictureInPictureAutomaticallyFromInline = true
+            if controller.pipController !== pip {
+                controller.pipController = pip
+            }
         }
     }
 
@@ -957,6 +1025,19 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
                     controller.isBuffering = false
                     controller.playerErrorMessage = YouTubeEmbedWebView.localizedEmbedError(for: errorCode ?? -1)
                     controller.updateNowPlayingInfo(force: true)
+                case "pipState":
+                    let active = (payload["active"] as? NSNumber)?.boolValue ?? false
+                    let supported = (payload["supported"] as? NSNumber)?.boolValue ?? false
+                    controller.isPiPActive = active
+                    if supported {
+                        controller.canStartPiP = true
+                    }
+                    if active {
+                        controller.pipHintMessage = nil
+                    }
+                case "pipError":
+                    controller.isPiPActive = false
+                    controller.showPiPHint("Video đang tải hoặc chưa sẵn sàng Cửa sổ nổi. Hãy để video chạy rồi bấm lại.")
                 default:
                     break
                 }
@@ -1045,6 +1126,94 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
     })();
     """
 
+    private static let iframePiPBridgeScript = """
+    (function () {
+      try {
+        if (window.__pineIframePiPInstalled) return;
+        window.__pineIframePiPInstalled = true;
+
+        function notifyNative(payload) {
+          try {
+            if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.pineYT) {
+              window.webkit.messageHandlers.pineYT.postMessage(payload);
+            }
+          } catch (e) {}
+        }
+
+        function findVideo() {
+          return document.querySelector('video');
+        }
+
+        function prepareVideo(v) {
+          if (!v) return null;
+          try {
+            v.setAttribute('playsinline', '');
+            v.setAttribute('webkit-playsinline', '');
+            v.playsInline = true;
+            if ('disablePictureInPicture' in v) {
+              v.disablePictureInPicture = false;
+            }
+            if (!v.__pinePiPBound) {
+              v.__pinePiPBound = true;
+              v.addEventListener('webkitpresentationmodechanged', function () {
+                notifyNative({
+                  event: 'pipState',
+                  active: v.webkitPresentationMode === 'picture-in-picture',
+                  supported: typeof v.webkitSetPresentationMode === 'function'
+                });
+              }, false);
+            }
+            notifyNative({
+              event: 'pipState',
+              active: v.webkitPresentationMode === 'picture-in-picture',
+              supported: typeof v.webkitSetPresentationMode === 'function'
+            });
+          } catch (err) {}
+          return v;
+        }
+
+        var scanTimer = null;
+        function scheduleScan() {
+          if (scanTimer) return;
+          scanTimer = setTimeout(function () {
+            scanTimer = null;
+            var v = findVideo();
+            if (v) prepareVideo(v);
+          }, 180);
+        }
+
+        document.addEventListener('play', function () { scheduleScan(); }, true);
+        document.addEventListener('loadedmetadata', function () { scheduleScan(); }, true);
+        if (typeof MutationObserver !== 'undefined') {
+          var obs = new MutationObserver(function () { scheduleScan(); });
+          obs.observe(document.documentElement || document, { childList: true, subtree: true });
+        }
+
+        window.addEventListener('message', function (evt) {
+          var data = evt && evt.data;
+          if (!data || typeof data !== 'object') return;
+          var v = prepareVideo(findVideo());
+          if (data.type === 'pineYT:togglePiP') {
+            if (!v || typeof v.webkitSetPresentationMode !== 'function') {
+              notifyNative({ event: 'pipError', reason: 'unsupported' });
+              return;
+            }
+            try {
+              var nextMode = v.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture';
+              v.webkitSetPresentationMode(nextMode);
+            } catch (err) {
+              notifyNative({ event: 'pipError', reason: 'rejected' });
+            }
+          } else if (data.type === 'pineYT:keepAlive') {
+            if (v && v.paused) {
+              try { v.play().catch(function () {}); } catch (err) {}
+            }
+          }
+        }, false);
+      } catch (e) {}
+    })();
+    """
+
     func makeCoordinator() -> Coordinator {
         let coordinator = Coordinator()
         coordinator.controller = controller
@@ -1062,12 +1231,18 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
             injectionTime: .atDocumentStart,
             forMainFrameOnly: false
         )
+        let iframePiPScript = WKUserScript(
+            source: Self.iframePiPBridgeScript,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false
+        )
         let hideChromeScript = WKUserScript(
             source: Self.hideEmbedChromeScript,
             injectionTime: .atDocumentEnd,
             forMainFrameOnly: false
         )
         config.userContentController.addUserScript(bgScript)
+        config.userContentController.addUserScript(iframePiPScript)
         config.userContentController.addUserScript(hideChromeScript)
         config.userContentController.add(WeakScriptMessageHandler(delegate: context.coordinator), name: "pineYT")
 
@@ -1310,15 +1485,25 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
             };
             window.pineYTRequestPiP = function () {
               try {
+                var sent = false;
                 var iframe = document.querySelector('#player iframe') || document.querySelector('iframe');
-                var doc = iframe && iframe.contentDocument ? iframe.contentDocument : document;
-                var video = doc.querySelector('video');
-                if (video && video.webkitSetPresentationMode) {
-                  video.webkitSetPresentationMode(
-                    video.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture'
-                  );
+                if (iframe && iframe.contentWindow) {
+                  iframe.contentWindow.postMessage({ type: 'pineYT:togglePiP' }, '*');
+                  sent = true;
                 }
-              } catch (err) {}
+                var localVideo = document.querySelector('video');
+                if (localVideo && localVideo.webkitSetPresentationMode) {
+                  localVideo.webkitSetPresentationMode(
+                    localVideo.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture'
+                  );
+                  sent = true;
+                }
+                if (!sent) {
+                  pineNotify({ event: 'pipError', reason: 'not_ready' });
+                }
+              } catch (err) {
+                pineNotify({ event: 'pipError', reason: 'exception' });
+              }
             };
             window.pineYTKeepAlive = function () {
               try {
@@ -1326,8 +1511,10 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
                   pinePlayer.playVideo();
                 }
                 var iframe = document.querySelector('#player iframe') || document.querySelector('iframe');
-                var doc = iframe && iframe.contentDocument ? iframe.contentDocument : document;
-                var video = doc.querySelector('video');
+                if (iframe && iframe.contentWindow) {
+                  iframe.contentWindow.postMessage({ type: 'pineYT:keepAlive' }, '*');
+                }
+                var video = document.querySelector('video');
                 if (video && video.paused) {
                   video.play().catch(function () {});
                 }

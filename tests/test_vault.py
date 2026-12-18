@@ -686,11 +686,21 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
         self.assertIn("pineshield-adguard.mobileconfig", app_cfg)
 
         vault_svc = (REPO_ROOT / "ios" / "PineShield" / "VaultService.swift").read_text(encoding="utf-8")
-        for sym in ("ASWebAuthenticationSession", "KeychainTokenStore", "CloudGoogleAccount", "syncWithCloud", "addGoogleAccount"):
+        for sym in (
+            "ASWebAuthenticationSession",
+            "KeychainTokenStore",
+            "CloudGoogleAccount",
+            "syncWithCloud",
+            "addGoogleAccount",
+            "connectYouTubeChannel",
+            "YouTubeChannelProfile",
+            "YouTubeOAuthTokens",
+            "youtube.readonly",
+        ):
             self.assertIn(sym, vault_svc)
 
         vault_view = (REPO_ROOT / "ios" / "PineShield" / "VaultView.swift").read_text(encoding="utf-8")
-        for sym in ("AccountSetupSheet", "PineAssistantSheet", "Đồng bộ ngay", "Xóa tài khoản & dữ liệu"):
+        for sym in ("AccountSetupSheet", "PineAssistantSheet", "Đồng bộ ngay", "Xóa tài khoản & dữ liệu", "Kết nối kênh YouTube"):
             self.assertIn(sym, vault_view)
 
         playback_mgr = (REPO_ROOT / "ios" / "PineShield" / "VaultPlaybackManager.swift").read_text(encoding="utf-8")
@@ -730,6 +740,9 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
             "YouTubeNativeAVPlayerView",
             "YouTubePlayerSurface",
             "iframe_api",
+            "iframePiPBridgeScript",
+            "webkitSetPresentationMode",
+            "pineYT:togglePiP",
             "WeakScriptMessageHandler",
             "controls: 0",
             "iv_load_policy: 3",
@@ -988,7 +1001,8 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
         self.assertIn("bridgeConfigURL", app_cfg)
 
         proj_yml = (REPO_ROOT / "ios" / "project.yml").read_text(encoding="utf-8")
-        self.assertIn('MARKETING_VERSION: "1.1.0"', proj_yml)
+        self.assertIn('MARKETING_VERSION: "1.1.1"', proj_yml)
+        self.assertIn('CURRENT_PROJECT_VERSION: "20"', proj_yml)
 
         lite_plist = (REPO_ROOT / "ios" / "PinePlayLite" / "Info.plist").read_text(encoding="utf-8")
         for key in ("UIApplicationSceneManifest", "UILaunchScreen", "UIImageRespectsSafeAreaInsets"):

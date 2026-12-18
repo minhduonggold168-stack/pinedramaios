@@ -31,6 +31,7 @@ enum YouTubeFeedCategory: String, CaseIterable, Identifiable, Codable, Sendable 
 struct YouTubeSubscribedChannel: Codable, Identifiable, Equatable, Sendable {
     let id: String
     let name: String
+    var avatarURL: String? = nil
 }
 
 struct YouTubePlaylist: Codable, Identifiable, Equatable, Sendable {
@@ -38,6 +39,9 @@ struct YouTubePlaylist: Codable, Identifiable, Equatable, Sendable {
     var name: String
     var items: [YouTubeVideoItem]
     let createdAt: Date
+    var isYouTubeRemote: Bool? = nil
+    var thumbnailURL: String? = nil
+    var itemCountHint: Int? = nil
 }
 
 private struct YouTubeSearchAPIResponse: Codable {
@@ -788,6 +792,66 @@ final class YouTubeService: ObservableObject {
     func remove(videoID: String, fromPlaylist playlistID: String) {
         guard let idx = playlists.firstIndex(where: { $0.id == playlistID }) else { return }
         playlists[idx].items.removeAll { $0.id == videoID }
+        Self.saveStoredValue(playlists, forKey: Keys.playlists)
+    }
+
+    func mergeYouTubeSubscriptions(_ remote: [YouTubeSubscribedChannel]) {
+        guard !remote.isEmpty else { return }
+        var seen: Set<String> = Set(remote.map(\.id))
+        var merged = remote
+        for existing in subscribedChannels where !seen.contains(existing.id) {
+            seen.insert(existing.id)
+            merged.append(existing)
+        }
+        subscribedChannels = merged
+        var avatarChanged = false
+        for sub in remote {
+            if let avatar = sub.avatarURL, !avatar.isEmpty {
+                if channelAvatars[sub.id] != avatar {
+                    channelAvatars[sub.id] = avatar
+                    avatarChanged = true
+                }
+            }
+        }
+        Self.saveStoredValue(subscribedChannels, forKey: Keys.subscriptions)
+        if avatarChanged {
+            Self.saveStoredValue(channelAvatars, forKey: Keys.channelAvatars)
+        }
+    }
+
+    func mergeYouTubeLikedVideos(_ remote: [YouTubeVideoItem]) {
+        guard !remote.isEmpty else { return }
+        var seen: Set<String> = Set(remote.map(\.id))
+        var merged = remote
+        for existing in favorites where !seen.contains(existing.id) {
+            seen.insert(existing.id)
+            merged.append(existing)
+        }
+        favorites = merged
+        Self.saveStoredValue(favorites, forKey: Keys.favorites)
+    }
+
+    func mergeYouTubePlaylists(_ remote: [YouTubePlaylist]) {
+        let localOnly = playlists.filter { $0.isYouTubeRemote != true }
+        var merged = remote.map { incoming -> YouTubePlaylist in
+            if let existing = playlists.first(where: { $0.id == incoming.id }), !existing.items.isEmpty {
+                var copy = incoming
+                copy.items = existing.items
+                return copy
+            }
+            return incoming
+        }
+        merged.append(contentsOf: localOnly)
+        playlists = merged
+        Self.saveStoredValue(playlists, forKey: Keys.playlists)
+    }
+
+    func updatePlaylistItems(playlistID: String, items: [YouTubeVideoItem]) {
+        guard let idx = playlists.firstIndex(where: { $0.id == playlistID }) else { return }
+        playlists[idx].items = items
+        if playlists[idx].itemCountHint == nil || (playlists[idx].itemCountHint ?? 0) < items.count {
+            playlists[idx].itemCountHint = items.count
+        }
         Self.saveStoredValue(playlists, forKey: Keys.playlists)
     }
 
