@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <title>Chọn vùng đọc nội dung</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100vw;
+      height: 100vh;
+      overflow: hidden;
+      background: #000;
+      cursor: crosshair;
+      user-select: none;
+      font-family: "Segoe UI", system-ui, sans-serif;
+    }
+    #frozenImg {
+      position: fixed;
+      inset: 0;
+      width: 100vw;
+      height: 100vh;
+      object-fit: cover;
+      pointer-events: none;
+    }
+    #selectionBox {
+      position: fixed;
+      border: 1.5px solid #ffffff;
+      background: rgba(255, 255, 255, 0.08);
+      box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.35);
+      display: none;
+      pointer-events: none;
+    }
+    #hintPill {
+      position: fixed;
+      top: 14px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: rgba(12, 13, 18, 0.88);
+      color: #f3f4f6;
+      border: 1px solid #2a2e39;
+      border-radius: 999px;
+      padding: 6px 14px;
+      font-size: 12px;
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <img id="frozenImg" alt="" />
+  <div id="selectionBox"></div>
+  <div id="hintPill">Kéo chọn vùng chữ hoặc ảnh cần bóc tách · Nhấn Esc để hủy</div>
+  <script>
+    let scaleFactor = 1;
+    let dragging = false;
+    let startX = 0;
+    let startY = 0;
+
+    const img = document.getElementById("frozenImg");
+    const box = document.getElementById("selectionBox");
+
+    window.pineplaySnip.onInit((data) => {
+      img.src = data.screenshotDataUrl;
+      scaleFactor = data.scaleFactor || 1;
+    });
+
+    window.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") {
+        window.pineplaySnip.cancel();
+      }
+    });
+
+    window.addEventListener("mousedown", (ev) => {
+      if (ev.button !== 0) return;
+      dragging = true;
+      startX = ev.clientX;
+      startY = ev.clientY;
+      box.style.left = `${startX}px`;
+      box.style.top = `${startY}px`;
+      box.style.width = "0px";
+      box.style.height = "0px";
+      box.style.display = "block";
+    });
+
+    window.addEventListener("mousemove", (ev) => {
+      if (!dragging) return;
+      const x = Math.min(startX, ev.clientX);
+      const y = Math.min(startY, ev.clientY);
+      const w = Math.abs(ev.clientX - startX);
+      const h = Math.abs(ev.clientY - startY);
+      box.style.left = `${x}px`;
+      box.style.top = `${y}px`;
+      box.style.width = `${w}px`;
+      box.style.height = `${h}px`;
+    });
+
+    window.addEventListener("mouseup", (ev) => {
+      if (!dragging) return;
+      dragging = false;
+      const x = Math.min(startX, ev.clientX);
+      const y = Math.min(startY, ev.clientY);
+      const width = Math.abs(ev.clientX - startX);
+      const height = Math.abs(ev.clientY - startY);
+      if (width < 12 || height < 12) {
+        window.pineplaySnip.cancel();
+      } else {
+        window.pineplaySnip.complete({ x, y, width, height, scaleFactor });
+      }
+    });
+  </script>
+</body>
+</html>

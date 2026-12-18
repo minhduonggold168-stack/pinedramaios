@@ -1,3 +1,8 @@
+<#
+[DEPRECATED] PinePlay PC no longer requires a PC-hosted vault tunnel or cloudflared.
+Account sync and Google auth now run directly against Cloudflare D1 via bridge/worker.js.
+Kept solely for backward compatibility with older documentation/tests.
+#>
 [CmdletBinding()]
 param(
     [int]$Port = 8090,
@@ -8,6 +13,8 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+Write-Warning "[DEPRECATED] Luong PC Server / cloudflared da ngung su dung. PinePlay PC hien dong bo truc tiep qua Google & Cloudflare D1."
 
 try {
     [Console]::OutputEncoding = [System.Text.Encoding]::UTF8

@@ -8,6 +8,7 @@ import http.cookiejar
 import json
 import os
 import plistlib
+import re
 import shutil
 import sqlite3
 import sys
@@ -880,29 +881,64 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
         ):
             self.assertTrue((REPO_ROOT / rel).is_file(), msg=f"Missing bridge file: {rel}")
 
-        # Verify schema executes and supports D1-style ON CONFLICT upsert.
+        # Verify schema executes and supports users, hashed sessions, D1 sync items, and legacy app_config.
         schema_sql = (REPO_ROOT / "bridge" / "schema.sql").read_text(encoding="utf-8")
         mem = sqlite3.connect(":memory:")
+        mem.execute("PRAGMA foreign_keys = ON")
         mem.executescript(schema_sql)
         mem.execute(
-            "INSERT INTO app_config (key, value, updated_at) VALUES (?, ?, ?) "
-            "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-            ("vault_url", "https://first.trycloudflare.com", "2026-12-17T10:00:00Z"),
+            "INSERT INTO users (id, google_sub, email, name, picture, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("u_1", "sub_1", "creator@gmail.com", "Creator", "", "2026-12-18T10:00:00Z", "2026-12-18T10:00:00Z"),
         )
         mem.execute(
-            "INSERT INTO app_config (key, value, updated_at) VALUES (?, ?, ?) "
-            "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-            ("vault_url", "https://second.trycloudflare.com", "2026-12-17T10:05:00Z"),
+            "INSERT INTO sessions (token_hash, user_id, device_name, created_at, expires_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?)",
+            ("sha256_hash_only", "u_1", "Win11", "2026-12-18T10:00:00Z", "2027-03-18T10:00:00Z", "2026-12-18T10:00:00Z"),
         )
-        row = mem.execute("SELECT value, updated_at FROM app_config WHERE key = 'vault_url'").fetchone()
-        self.assertEqual(row, ("https://second.trycloudflare.com", "2026-12-17T10:05:00Z"))
+        mem.execute(
+            "INSERT INTO user_sync_items (user_id, collection, item_id, payload_json, updated_at, deleted) "
+            "VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(user_id, collection, item_id) DO UPDATE SET "
+            "payload_json = excluded.payload_json, updated_at = excluded.updated_at, deleted = excluded.deleted "
+            "WHERE excluded.updated_at > user_sync_items.updated_at",
+            ("u_1", "ideas", "idea-1", '{"note":"first"}', "2026-12-18T10:00:00Z", 0),
+        )
+        mem.execute(
+            "INSERT INTO user_sync_items (user_id, collection, item_id, payload_json, updated_at, deleted) "
+            "VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(user_id, collection, item_id) DO UPDATE SET "
+            "payload_json = excluded.payload_json, updated_at = excluded.updated_at, deleted = excluded.deleted "
+            "WHERE excluded.updated_at > user_sync_items.updated_at",
+            ("u_1", "ideas", "idea-1", '{"note":"stale"}', "2026-12-18T09:59:00Z", 0),
+        )
+        row = mem.execute(
+            "SELECT payload_json, updated_at FROM user_sync_items WHERE user_id = 'u_1' AND collection = 'ideas' AND item_id = 'idea-1'"
+        ).fetchone()
+        self.assertEqual(row, ('{"note":"first"}', "2026-12-18T10:00:00Z"))
         mem.close()
 
         worker_path = REPO_ROOT / "bridge" / "worker.js"
         scan_js_delimiters(worker_path)
+        scan_js_delimiters(REPO_ROOT / "bridge" / "worker.test.mjs")
         worker_js = worker_path.read_text(encoding="utf-8")
-        for sym in ("/health", "/config", "ADMIN_TOKEN", "Cache-Control", "no-store", "https:", "OPTIONS", "app_config"):
+        for sym in (
+            "/health",
+            "/config",
+            "/auth/google",
+            "/me",
+            "/auth/logout",
+            "/account",
+            "/sync",
+            "/ai/gemini",
+            "cloud-google",
+            "Cache-Control",
+            "no-store",
+            "OPTIONS",
+            "GOOGLE_CLIENT_IDS",
+            "GEMINI_API_KEY",
+            "user_sync_items",
+        ):
             self.assertIn(sym, worker_js)
+        self.assertNotIn("ADMIN_TOKEN", worker_js)
 
         wrangler = (REPO_ROOT / "bridge" / "wrangler.toml").read_text(encoding="utf-8")
         self.assertIn('name = "pineplay-bridge"', wrangler)
@@ -992,6 +1028,46 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
             docs_js,
         )
         self.assertIn("setupVaultStatusChecker", docs_js)
+
+    def test_pineplay_pc_desktop_structure_syntax_and_zero_jargon(self) -> None:
+        desktop_root = REPO_ROOT / "desktop"
+        self.assertTrue((desktop_root / "package.json").is_file())
+        self.assertTrue((desktop_root / "assets" / "icon.ico").is_file())
+        self.assertTrue((desktop_root / "assets" / "icon.png").is_file())
+        self.assertTrue((desktop_root / "tests" / "desktop.test.mjs").is_file())
+        self.assertTrue((REPO_ROOT / ".github" / "workflows" / "build-windows.yml").is_file())
+
+        js_files = list((desktop_root / "src").rglob("*.js")) + list((desktop_root / "tests").rglob("*.mjs"))
+        self.assertGreaterEqual(len(js_files), 12)
+        for js_file in js_files:
+            scan_js_delimiters(js_file)
+
+        forbidden_patterns = [
+            re.compile(r"\belectron\b", re.IGNORECASE),
+            re.compile(r"\bchromium\b", re.IGNORECASE),
+            re.compile(r"\bwebcontentsview\b", re.IGNORECASE),
+            re.compile(r"\bpartition\b", re.IGNORECASE),
+            re.compile(r"\bcookies?\b", re.IGNORECASE),
+            re.compile(r"\bhash\s*rule\b", re.IGNORECASE),
+            re.compile(r"\bcloudflared\b", re.IGNORECASE),
+            re.compile(r"\btrycloudflare\b", re.IGNORECASE),
+            re.compile(r"\bnetworkextension\b", re.IGNORECASE),
+            re.compile(r"\bpacket\s*tunnel\b", re.IGNORECASE),
+            re.compile(r"\bapi\b", re.IGNORECASE),
+            re.compile(r"\ballowlist\b", re.IGNORECASE),
+            re.compile(r"\bsafestorage\b", re.IGNORECASE),
+        ]
+        renderer_files = list((desktop_root / "src" / "renderer").rglob("*"))
+        self.assertGreaterEqual(len(renderer_files), 4)
+        for ui_file in renderer_files:
+            if not ui_file.is_file():
+                continue
+            text = ui_file.read_text(encoding="utf-8")
+            for pat in forbidden_patterns:
+                self.assertIsNone(
+                    pat.search(text),
+                    msg=f"Forbidden technical term ({pat.pattern}) found in {ui_file.name}",
+                )
 
 
 if __name__ == "__main__":

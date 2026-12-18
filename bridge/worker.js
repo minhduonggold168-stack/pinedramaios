@@ -1,162 +1,853 @@
-const CORS_HEADERS = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization",
-  "Access-Control-Max-Age": "86400",
-};
+const GOOGLE_JWKS_URL = "https://www.googleapis.com/oauth2/v3/certs";
+const GOOGLE_ISSUERS = new Set(["https://accounts.google.com", "accounts.google.com"]);
+const ALLOWED_COLLECTIONS = [
+  "liked",
+  "history",
+  "subscriptions",
+  "search_history",
+  "preferences",
+  "ideas",
+  "projects",
+  "snippets",
+  "calendar",
+];
+const ALLOWED_COLLECTION_SET = new Set(ALLOWED_COLLECTIONS);
 
-function jsonResponse(payload, status = 200, extraHeaders = {}) {
+const SESSION_TTL_DAYS = 90;
+const CLOCK_SKEW_MS = 30 * 1000;
+const JWKS_DEFAULT_TTL_MS = 10 * 60 * 1000;
+const SYNC_MAX_BODY_BYTES = 512 * 1024;
+const SYNC_MAX_ITEMS = 100;
+const SYNC_MAX_ITEM_BYTES = 32 * 1024;
+const AI_MAX_BODY_BYTES = 4 * 1024 * 1024;
+const AI_RATE_LIMIT_MAX = 30;
+const AI_RATE_LIMIT_WINDOW_MS = 60 * 1000;
+
+let jwksCache = { keys: [], expiresAt: 0 };
+const aiRateLimitState = new Map();
+
+export function _resetTestState() {
+  jwksCache = { keys: [], expiresAt: 0 };
+  aiRateLimitState.clear();
+}
+
+function isAllowedOrigin(origin) {
+  if (!origin) {
+    return false;
+  }
+  if (
+    origin === "https://minhduonggold168-stack.github.io" ||
+    origin === "app://pineplay" ||
+    origin === "https://pineplay-bridge.minhduonggold168.workers.dev"
+  ) {
+    return true;
+  }
+  return /^http:\/\/(localhost|127\.0\.0\.1)(:\d{1,5})?$/i.test(origin);
+}
+
+function buildCorsHeaders(request) {
+  const headers = {
+    "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    "Access-Control-Max-Age": "86400",
+    Vary: "Origin",
+  };
+  const origin = request ? request.headers.get("Origin") || "" : "";
+  if (isAllowedOrigin(origin)) {
+    headers["Access-Control-Allow-Origin"] = origin;
+  }
+  return headers;
+}
+
+function jsonResponse(request, payload, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(payload), {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "no-store",
-      ...CORS_HEADERS,
+      ...buildCorsHeaders(request),
       ...extraHeaders,
     },
   });
 }
 
-function timingSafeEqualString(a, b) {
-  if (typeof a !== "string" || typeof b !== "string") {
-    return false;
+function base64UrlToUint8Array(segment) {
+  const padded = String(segment || "")
+    .replace(/-/g, "+")
+    .replace(/_/g, "/")
+    .padEnd(Math.ceil(String(segment || "").length / 4) * 4, "=");
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
   }
-  const encoder = new TextEncoder();
-  const aBytes = encoder.encode(a);
-  const bBytes = encoder.encode(b);
-  const maxLen = Math.max(aBytes.length, bBytes.length);
-  let diff = aBytes.length ^ bBytes.length;
-  for (let i = 0; i < maxLen; i += 1) {
-    const ab = i < aBytes.length ? aBytes[i] : 0;
-    const bb = i < bBytes.length ? bBytes[i] : 0;
-    diff |= ab ^ bb;
+  return bytes;
+}
+
+function decodeBase64UrlJson(segment) {
+  const bytes = base64UrlToUint8Array(segment);
+  const text = new TextDecoder().decode(bytes);
+  return JSON.parse(text);
+}
+
+export function bytesToHex(bytes) {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+export async function sha256Hex(value) {
+  const encoded = new TextEncoder().encode(String(value || ""));
+  const digest = await crypto.subtle.digest("SHA-256", encoded);
+  return bytesToHex(new Uint8Array(digest));
+}
+
+function generateRandomTokenHex(byteLength = 32) {
+  const bytes = new Uint8Array(byteLength);
+  crypto.getRandomValues(bytes);
+  return bytesToHex(bytes);
+}
+
+function parseAllowedClientIds(env) {
+  const raw = env && typeof env.GOOGLE_CLIENT_IDS === "string" ? env.GOOGLE_CLIENT_IDS : "";
+  return raw
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function parseCacheMaxAgeMs(cacheControlHeader) {
+  if (!cacheControlHeader) {
+    return JWKS_DEFAULT_TTL_MS;
   }
-  return diff === 0;
+  const match = String(cacheControlHeader).match(/max-age=(\d+)/i);
+  if (!match) {
+    return JWKS_DEFAULT_TTL_MS;
+  }
+  const seconds = Number(match[1]);
+  if (!Number.isFinite(seconds) || seconds <= 0) {
+    return JWKS_DEFAULT_TTL_MS;
+  }
+  return Math.min(seconds * 1000, 60 * 60 * 1000);
+}
+
+async function fetchGoogleJwks(env, fetchImpl, forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && jwksCache.keys.length > 0 && jwksCache.expiresAt > now) {
+    return jwksCache.keys;
+  }
+  const jwksUrl =
+    env && typeof env.GOOGLE_JWKS_URL === "string" && env.GOOGLE_JWKS_URL.trim()
+      ? env.GOOGLE_JWKS_URL.trim()
+      : GOOGLE_JWKS_URL;
+
+  const response = await fetchImpl(jwksUrl, {
+    method: "GET",
+    headers: { Accept: "application/json" },
+  });
+  if (!response || !response.ok) {
+    throw new Error(`Failed to fetch Google JWKS (HTTP ${response ? response.status : "unknown"})`);
+  }
+  const data = await response.json();
+  const keys = data && Array.isArray(data.keys) ? data.keys : [];
+  const ttlMs = parseCacheMaxAgeMs(response.headers ? response.headers.get("Cache-Control") : "");
+  jwksCache = { keys, expiresAt: now + ttlMs };
+  return keys;
+}
+
+export async function verifyGoogleIdToken(idToken, env, options = {}) {
+  const fetchImpl = options.fetchImpl || fetch;
+  const nowMs = typeof options.nowMs === "number" ? options.nowMs : Date.now();
+
+  if (typeof idToken !== "string" || !idToken.trim()) {
+    throw new Error("Missing id_token");
+  }
+  const parts = idToken.trim().split(".");
+  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
+    throw new Error("Malformed Google ID token");
+  }
+
+  let header;
+  let payload;
+  try {
+    header = decodeBase64UrlJson(parts[0]);
+    payload = decodeBase64UrlJson(parts[1]);
+  } catch {
+    throw new Error("Unreadable Google ID token payload");
+  }
+
+  if (!header || header.alg !== "RS256" || typeof header.kid !== "string" || !header.kid) {
+    throw new Error("Unsupported Google ID token algorithm or missing kid");
+  }
+
+  const allowedClientIds = parseAllowedClientIds(env);
+  if (allowedClientIds.length === 0) {
+    const configErr = new Error("GOOGLE_CLIENT_IDS is not configured on Worker");
+    configErr.status = 500;
+    throw configErr;
+  }
+
+  if (!payload || typeof payload !== "object") {
+    throw new Error("Invalid token claims");
+  }
+  if (!GOOGLE_ISSUERS.has(String(payload.iss || ""))) {
+    throw new Error("Invalid Google token issuer");
+  }
+  const audMatches = Array.isArray(payload.aud)
+    ? payload.aud.some((item) => allowedClientIds.includes(String(item)))
+    : allowedClientIds.includes(String(payload.aud || ""));
+  if (!audMatches) {
+    throw new Error("Google token audience mismatch");
+  }
+  if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp)) {
+    throw new Error("Missing Google token expiration");
+  }
+  if (payload.exp * 1000 <= nowMs - CLOCK_SKEW_MS) {
+    throw new Error("Google token has expired");
+  }
+  if (typeof payload.nbf === "number" && payload.nbf * 1000 > nowMs + CLOCK_SKEW_MS) {
+    throw new Error("Google token not active yet");
+  }
+  if (payload.email_verified !== true) {
+    throw new Error("Google account email is not verified");
+  }
+  if (typeof payload.sub !== "string" || !payload.sub.trim()) {
+    throw new Error("Missing Google subject identifier");
+  }
+  if (typeof payload.email !== "string" || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(payload.email.trim())) {
+    throw new Error("Invalid Google account email");
+  }
+
+  let keys = await fetchGoogleJwks(env, fetchImpl, false);
+  let jwk = keys.find((item) => item && item.kid === header.kid && item.kty === "RSA");
+  if (!jwk) {
+    keys = await fetchGoogleJwks(env, fetchImpl, true);
+    jwk = keys.find((item) => item && item.kid === header.kid && item.kty === "RSA");
+  }
+  if (!jwk) {
+    throw new Error("No matching Google signing key");
+  }
+
+  const cryptoKey = await crypto.subtle.importKey(
+    "jwk",
+    jwk,
+    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+    false,
+    ["verify"]
+  );
+  const signingInput = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
+  const signature = base64UrlToUint8Array(parts[2]);
+  const valid = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", cryptoKey, signature, signingInput);
+  if (!valid) {
+    throw new Error("Invalid Google ID token signature");
+  }
+
+  return {
+    sub: payload.sub.trim(),
+    email: payload.email.trim().toLowerCase(),
+    name: typeof payload.name === "string" ? payload.name.trim().slice(0, 120) : "",
+    picture: typeof payload.picture === "string" ? payload.picture.trim().slice(0, 512) : "",
+  };
+}
+
+async function readJsonWithLimit(request, maxBytes) {
+  const raw = await request.text();
+  const byteLength = new TextEncoder().encode(raw).length;
+  if (byteLength > maxBytes) {
+    const err = new Error(`Payload too large (max ${maxBytes} bytes)`);
+    err.status = 413;
+    throw err;
+  }
+  try {
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    const err = new Error("Invalid JSON body");
+    err.status = 400;
+    throw err;
+  }
+}
+
+async function requireAuthenticatedSession(request, env, nowMs = Date.now()) {
+  if (!env || !env.DB) {
+    const err = new Error("Database binding DB is not configured");
+    err.status = 500;
+    throw err;
+  }
+  const authHeader = request.headers.get("Authorization") || "";
+  const match = authHeader.match(/^Bearer\s+(.+)$/i);
+  const token = match ? match[1].trim() : "";
+  if (!token || token.length < 16) {
+    return null;
+  }
+  const tokenHash = await sha256Hex(token);
+  const row = await env.DB.prepare(
+    "SELECT s.token_hash, s.user_id, s.expires_at, u.email, u.name, u.picture " +
+      "FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?1"
+  )
+    .bind(tokenHash)
+    .first();
+
+  if (!row) {
+    return null;
+  }
+  const expiresMs = Date.parse(row.expires_at);
+  if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) {
+    await env.DB.prepare("DELETE FROM sessions WHERE token_hash = ?1").bind(tokenHash).run();
+    return null;
+  }
+
+  return {
+    tokenHash,
+    userId: row.user_id,
+    expiresAt: row.expires_at,
+    user: {
+      id: row.user_id,
+      email: row.email,
+      name: row.name || "",
+      picture: row.picture || "",
+    },
+  };
+}
+
+function normalizeIsoTimestamp(value) {
+  if (typeof value !== "string" || !value.trim()) {
+    return null;
+  }
+  const parsed = Date.parse(value);
+  if (!Number.isFinite(parsed)) {
+    return null;
+  }
+  return new Date(parsed).toISOString();
+}
+
+function consumeAiRateLimit(userId, nowMs = Date.now()) {
+  const existing = aiRateLimitState.get(userId) || [];
+  const cutoff = nowMs - AI_RATE_LIMIT_WINDOW_MS;
+  const fresh = existing.filter((ts) => ts > cutoff);
+  if (fresh.length >= AI_RATE_LIMIT_MAX) {
+    const oldest = fresh[0];
+    const retryAfterSec = Math.max(1, Math.ceil((oldest + AI_RATE_LIMIT_WINDOW_MS - nowMs) / 1000));
+    aiRateLimitState.set(userId, fresh);
+    return { allowed: false, retryAfterSec };
+  }
+  fresh.push(nowMs);
+  aiRateLimitState.set(userId, fresh);
+  return { allowed: true, retryAfterSec: 0 };
+}
+
+function buildGeminiPayload(body) {
+  const parts = [];
+  if (Array.isArray(body.contents) && body.contents.length > 0) {
+    const payload = { contents: body.contents };
+    if (body.systemInstruction) {
+      payload.systemInstruction =
+        typeof body.systemInstruction === "string"
+          ? { parts: [{ text: body.systemInstruction }] }
+          : body.systemInstruction;
+    }
+    if (Array.isArray(body.tools) && body.tools.length > 0) {
+      payload.tools = body.tools;
+    }
+    return payload;
+  }
+
+  const promptText =
+    typeof body.prompt === "string"
+      ? body.prompt
+      : typeof body.text === "string"
+        ? body.text
+        : "";
+  if (promptText.trim()) {
+    parts.push({ text: promptText.trim() });
+  }
+
+  if (Array.isArray(body.images)) {
+    for (const img of body.images.slice(0, 4)) {
+      if (img && typeof img.data === "string" && img.data) {
+        parts.push({
+          inlineData: {
+            mimeType: typeof img.mimeType === "string" && img.mimeType ? img.mimeType : "image/png",
+            data: img.data,
+          },
+        });
+      }
+    }
+  }
+
+  if (body.audio && typeof body.audio.data === "string" && body.audio.data) {
+    parts.push({
+      inlineData: {
+        mimeType:
+          typeof body.audio.mimeType === "string" && body.audio.mimeType
+            ? body.audio.mimeType
+            : "audio/webm",
+        data: body.audio.data,
+      },
+    });
+  }
+
+  if (parts.length === 0) {
+    const err = new Error("Missing prompt, audio, or image input");
+    err.status = 400;
+    throw err;
+  }
+
+  const payload = {
+    contents: [{ role: "user", parts }],
+  };
+  if (typeof body.systemInstruction === "string" && body.systemInstruction.trim()) {
+    payload.systemInstruction = {
+      parts: [{ text: body.systemInstruction.trim() }],
+    };
+  }
+  if (Array.isArray(body.tools) && body.tools.length > 0) {
+    payload.tools = body.tools;
+  }
+  return payload;
+}
+
+export async function handleRequest(request, env = {}, options = {}) {
+  const fetchImpl = options.fetchImpl || fetch;
+  const nowMs = typeof options.nowMs === "number" ? options.nowMs : Date.now();
+  const method = request.method.toUpperCase();
+
+  if (method === "OPTIONS") {
+    return new Response(null, {
+      status: 204,
+      headers: {
+        ...buildCorsHeaders(request),
+        "Cache-Control": "no-store",
+      },
+    });
+  }
+
+  const url = new URL(request.url);
+  const pathname = url.pathname.replace(/\/+$/, "") || "/";
+
+  if (pathname === "/health") {
+    if (method !== "GET") {
+      return jsonResponse(request, { error: "Method Not Allowed" }, 405);
+    }
+    return jsonResponse(request, { ok: true, auth_mode: "cloud-google" }, 200);
+  }
+
+  if (pathname === "/config") {
+    if (method !== "GET") {
+      return jsonResponse(
+        request,
+        { error: "Read-only endpoint. PC server bridge config has been deprecated." },
+        405
+      );
+    }
+    return jsonResponse(
+      request,
+      {
+        ok: true,
+        auth_mode: "cloud-google",
+        cloud_sync: true,
+        vault_url: "",
+        updated_at: null,
+        collections: ALLOWED_COLLECTIONS,
+      },
+      200
+    );
+  }
+
+  if (pathname === "/auth/google") {
+    if (method !== "POST") {
+      return jsonResponse(request, { error: "Method Not Allowed" }, 405);
+    }
+    if (!env || !env.DB) {
+      return jsonResponse(request, { error: "Database binding DB is not configured" }, 500);
+    }
+    let body;
+    try {
+      body = await readJsonWithLimit(request, 64 * 1024);
+    } catch (err) {
+      return jsonResponse(request, { error: err.message }, err.status || 400);
+    }
+
+    let googleUser;
+    try {
+      googleUser = await verifyGoogleIdToken(body.id_token, env, { fetchImpl, nowMs });
+    } catch (err) {
+      return jsonResponse(request, { error: err.message || "Unauthorized" }, err.status || 401);
+    }
+
+    const nowIso = new Date(nowMs).toISOString();
+    const deviceName =
+      typeof body.device_name === "string" ? body.device_name.trim().slice(0, 80) : "PinePlay PC";
+
+    try {
+      const existing = await env.DB.prepare("SELECT id FROM users WHERE google_sub = ?1")
+        .bind(googleUser.sub)
+        .first();
+      const subHash = await sha256Hex(googleUser.sub);
+      const userId = existing && existing.id ? existing.id : `u_${subHash.slice(0, 24)}`;
+
+      await env.DB.prepare(
+        "INSERT INTO users (id, google_sub, email, name, picture, created_at, updated_at) " +
+          "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) " +
+          "ON CONFLICT(google_sub) DO UPDATE SET " +
+          "email = excluded.email, name = excluded.name, picture = excluded.picture, updated_at = excluded.updated_at"
+      )
+        .bind(userId, googleUser.sub, googleUser.email, googleUser.name, googleUser.picture, nowIso, nowIso)
+        .run();
+
+      const rawSessionToken = generateRandomTokenHex(32);
+      const tokenHash = await sha256Hex(rawSessionToken);
+      const expiresAt = new Date(nowMs + SESSION_TTL_DAYS * 24 * 60 * 60 * 1000).toISOString();
+
+      await env.DB.prepare(
+        "INSERT INTO sessions (token_hash, user_id, device_name, created_at, expires_at, last_seen_at) " +
+          "VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+      )
+        .bind(tokenHash, userId, deviceName, nowIso, expiresAt, nowIso)
+        .run();
+
+      return jsonResponse(
+        request,
+        {
+          session_token: rawSessionToken,
+          expires_at: expiresAt,
+          user: {
+            id: userId,
+            email: googleUser.email,
+            name: googleUser.name,
+            picture: googleUser.picture,
+          },
+        },
+        200
+      );
+    } catch (err) {
+      return jsonResponse(request, { error: "Failed to persist Google session", detail: String(err) }, 500);
+    }
+  }
+
+  if (pathname === "/me") {
+    if (method !== "GET") {
+      return jsonResponse(request, { error: "Method Not Allowed" }, 405);
+    }
+    let session;
+    try {
+      session = await requireAuthenticatedSession(request, env, nowMs);
+    } catch (err) {
+      return jsonResponse(request, { error: err.message }, err.status || 500);
+    }
+    if (!session) {
+      return jsonResponse(request, { error: "Unauthorized" }, 401);
+    }
+
+    const result = await env.DB.prepare(
+      "SELECT collection, COUNT(*) AS cnt FROM user_sync_items WHERE user_id = ?1 AND deleted = 0 GROUP BY collection"
+    )
+      .bind(session.userId)
+      .all();
+
+    const counts = {};
+    for (const col of ALLOWED_COLLECTIONS) {
+      counts[col] = 0;
+    }
+    let totalItems = 0;
+    for (const row of (result && result.results) || []) {
+      const col = String(row.collection || "");
+      const countVal = Number(row.cnt || 0);
+      if (ALLOWED_COLLECTION_SET.has(col)) {
+        counts[col] = countVal;
+        totalItems += countVal;
+      }
+    }
+
+    return jsonResponse(
+      request,
+      {
+        user: session.user,
+        counts,
+        total_items: totalItems,
+        collections: ALLOWED_COLLECTIONS,
+      },
+      200
+    );
+  }
+
+  if (pathname === "/auth/logout") {
+    if (method !== "POST") {
+      return jsonResponse(request, { error: "Method Not Allowed" }, 405);
+    }
+    let session;
+    try {
+      session = await requireAuthenticatedSession(request, env, nowMs);
+    } catch (err) {
+      return jsonResponse(request, { error: err.message }, err.status || 500);
+    }
+    if (!session) {
+      return jsonResponse(request, { error: "Unauthorized" }, 401);
+    }
+    await env.DB.prepare("DELETE FROM sessions WHERE token_hash = ?1").bind(session.tokenHash).run();
+    return jsonResponse(request, { ok: true }, 200);
+  }
+
+  if (pathname === "/account") {
+    if (method !== "DELETE") {
+      return jsonResponse(request, { error: "Method Not Allowed" }, 405);
+    }
+    let session;
+    try {
+      session = await requireAuthenticatedSession(request, env, nowMs);
+    } catch (err) {
+      return jsonResponse(request, { error: err.message }, err.status || 500);
+    }
+    if (!session) {
+      return jsonResponse(request, { error: "Unauthorized" }, 401);
+    }
+
+    // Never trust user_id/email supplied by client: strictly delete authenticated session.userId
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM sessions WHERE user_id = ?1").bind(session.userId),
+      env.DB.prepare("DELETE FROM user_sync_items WHERE user_id = ?1").bind(session.userId),
+      env.DB.prepare("DELETE FROM users WHERE id = ?1").bind(session.userId),
+    ]);
+
+    return jsonResponse(request, { ok: true, deleted_user_id: session.userId }, 200);
+  }
+
+  if (pathname === "/sync") {
+    let session;
+    try {
+      session = await requireAuthenticatedSession(request, env, nowMs);
+    } catch (err) {
+      return jsonResponse(request, { error: err.message }, err.status || 500);
+    }
+    if (!session) {
+      return jsonResponse(request, { error: "Unauthorized" }, 401);
+    }
+
+    if (method === "GET") {
+      const collection = url.searchParams.get("collection") || "";
+      const sinceRaw = url.searchParams.get("since") || "";
+      if (collection && !ALLOWED_COLLECTION_SET.has(collection)) {
+        return jsonResponse(request, { error: "Unsupported sync collection" }, 400);
+      }
+      const sinceIso = sinceRaw ? normalizeIsoTimestamp(sinceRaw) : "";
+      if (sinceRaw && !sinceIso) {
+        return jsonResponse(request, { error: "Invalid since timestamp" }, 400);
+      }
+
+      let sql =
+        "SELECT collection, item_id, payload_json, updated_at, deleted FROM user_sync_items WHERE user_id = ?1";
+      const bindings = [session.userId];
+      if (collection) {
+        bindings.push(collection);
+        sql += ` AND collection = ?${bindings.length}`;
+      }
+      if (sinceIso) {
+        bindings.push(sinceIso);
+        sql += ` AND updated_at > ?${bindings.length}`;
+      }
+      sql += " ORDER BY updated_at ASC LIMIT 500";
+
+      const queryRes = await env.DB.prepare(sql).bind(...bindings).all();
+      const items = ((queryRes && queryRes.results) || []).map((row) => {
+        let payload = {};
+        try {
+          payload = JSON.parse(row.payload_json || "{}");
+        } catch {
+          payload = {};
+        }
+        return {
+          collection: row.collection,
+          item_id: row.item_id,
+          payload,
+          updated_at: row.updated_at,
+          deleted: Boolean(row.deleted),
+        };
+      });
+
+      return jsonResponse(
+        request,
+        {
+          server_time: new Date(nowMs).toISOString(),
+          items,
+        },
+        200
+      );
+    }
+
+    if (method === "POST") {
+      let body;
+      try {
+        body = await readJsonWithLimit(request, SYNC_MAX_BODY_BYTES);
+      } catch (err) {
+        return jsonResponse(request, { error: err.message }, err.status || 400);
+      }
+
+      const rawItems = Array.isArray(body.items) ? body.items : null;
+      if (!rawItems) {
+        return jsonResponse(request, { error: "Missing items array" }, 400);
+      }
+      if (rawItems.length > SYNC_MAX_ITEMS) {
+        return jsonResponse(
+          request,
+          { error: `Too many sync items in one batch (max ${SYNC_MAX_ITEMS})` },
+          400
+        );
+      }
+
+      const normalized = [];
+      for (const item of rawItems) {
+        if (!item || typeof item !== "object") {
+          return jsonResponse(request, { error: "Invalid sync item entry" }, 400);
+        }
+        const collection = String(item.collection || "").trim();
+        const itemId = String(item.item_id || "").trim();
+        const updatedAt = normalizeIsoTimestamp(item.updated_at) || new Date(nowMs).toISOString();
+        const deletedFlag = item.deleted ? 1 : 0;
+
+        if (!ALLOWED_COLLECTION_SET.has(collection)) {
+          return jsonResponse(request, { error: `Unsupported collection: ${collection}` }, 400);
+        }
+        if (!itemId || itemId.length > 128) {
+          return jsonResponse(request, { error: "Invalid item_id" }, 400);
+        }
+
+        const payloadJson = deletedFlag ? "{}" : JSON.stringify(item.payload || {});
+        if (new TextEncoder().encode(payloadJson).length > SYNC_MAX_ITEM_BYTES) {
+          return jsonResponse(
+            request,
+            { error: `Sync item ${collection}/${itemId} exceeds ${SYNC_MAX_ITEM_BYTES} bytes` },
+            413
+          );
+        }
+
+        normalized.push({ collection, itemId, payloadJson, updatedAt, deletedFlag });
+      }
+
+      if (normalized.length > 0) {
+        const statements = normalized.map((entry) =>
+          env.DB.prepare(
+            "INSERT INTO user_sync_items (user_id, collection, item_id, payload_json, updated_at, deleted) " +
+              "VALUES (?1, ?2, ?3, ?4, ?5, ?6) " +
+              "ON CONFLICT(user_id, collection, item_id) DO UPDATE SET " +
+              "payload_json = excluded.payload_json, updated_at = excluded.updated_at, deleted = excluded.deleted " +
+              "WHERE excluded.updated_at > user_sync_items.updated_at " +
+              "OR (excluded.updated_at = user_sync_items.updated_at AND excluded.deleted >= user_sync_items.deleted)"
+          ).bind(
+            session.userId,
+            entry.collection,
+            entry.itemId,
+            entry.payloadJson,
+            entry.updatedAt,
+            entry.deletedFlag
+          )
+        );
+        await env.DB.batch(statements);
+      }
+
+      return jsonResponse(
+        request,
+        {
+          ok: true,
+          server_time: new Date(nowMs).toISOString(),
+          received: normalized.length,
+        },
+        200
+      );
+    }
+
+    return jsonResponse(request, { error: "Method Not Allowed" }, 405);
+  }
+
+  if (pathname === "/ai/gemini") {
+    if (method !== "POST") {
+      return jsonResponse(request, { error: "Method Not Allowed" }, 405);
+    }
+    let session;
+    try {
+      session = await requireAuthenticatedSession(request, env, nowMs);
+    } catch (err) {
+      return jsonResponse(request, { error: err.message }, err.status || 500);
+    }
+    if (!session) {
+      return jsonResponse(request, { error: "Unauthorized" }, 401);
+    }
+
+    const rate = consumeAiRateLimit(session.userId, nowMs);
+    if (!rate.allowed) {
+      return jsonResponse(
+        request,
+        { error: "Rate limit exceeded. Please wait before sending another AI request." },
+        429,
+        { "Retry-After": String(rate.retryAfterSec) }
+      );
+    }
+
+    const geminiApiKey = env && typeof env.GEMINI_API_KEY === "string" ? env.GEMINI_API_KEY.trim() : "";
+    if (!geminiApiKey) {
+      return jsonResponse(
+        request,
+        { error: "GEMINI_API_KEY secret is not configured on Worker" },
+        503
+      );
+    }
+
+    let body;
+    try {
+      body = await readJsonWithLimit(request, AI_MAX_BODY_BYTES);
+    } catch (err) {
+      return jsonResponse(request, { error: err.message }, err.status || 400);
+    }
+
+    let geminiPayload;
+    try {
+      geminiPayload = buildGeminiPayload(body);
+    } catch (err) {
+      return jsonResponse(request, { error: err.message }, err.status || 400);
+    }
+
+    const mode = body.mode === "deep" ? "deep" : "fast";
+    const model =
+      mode === "deep"
+        ? (env.GEMINI_MODEL_DEEP || "gemini-2.5-pro").trim()
+        : (env.GEMINI_MODEL_FAST || "gemini-2.5-flash").trim();
+
+    const geminiEndpoint =
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`;
+
+    const upstream = await fetchImpl(geminiEndpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": geminiApiKey,
+      },
+      body: JSON.stringify(geminiPayload),
+    });
+
+    if (!upstream.ok) {
+      const errorText = await upstream.text();
+      return jsonResponse(
+        request,
+        {
+          error: "Gemini upstream request failed",
+          status: upstream.status,
+          detail: errorText.slice(0, 500),
+        },
+        upstream.status >= 400 && upstream.status < 600 ? upstream.status : 502
+      );
+    }
+
+    return new Response(upstream.body, {
+      status: 200,
+      headers: {
+        "Content-Type": upstream.headers.get("Content-Type") || "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-store",
+        ...buildCorsHeaders(request),
+      },
+    });
+  }
+
+  return jsonResponse(request, { error: "Not Found" }, 404);
 }
 
 export default {
   async fetch(request, env) {
-    const method = request.method.toUpperCase();
-    if (method === "OPTIONS") {
-      return new Response(null, {
-        status: 204,
-        headers: {
-          ...CORS_HEADERS,
-          "Cache-Control": "no-store",
-        },
-      });
-    }
-
-    const url = new URL(request.url);
-    const pathname = url.pathname.replace(/\/+$/, "") || "/";
-
-    if (pathname === "/health") {
-      if (method !== "GET") {
-        return jsonResponse({ error: "Method Not Allowed" }, 405);
-      }
-      return jsonResponse({ ok: true }, 200);
-    }
-
-    if (pathname === "/config") {
-      if (method === "GET") {
-        if (!env || !env.DB) {
-          return jsonResponse({ error: "Database binding DB is not configured" }, 500);
-        }
-        try {
-          const row = await env.DB.prepare(
-            "SELECT value, updated_at FROM app_config WHERE key = ?1"
-          )
-            .bind("vault_url")
-            .first();
-          return jsonResponse(
-            {
-              vault_url: row && typeof row.value === "string" ? row.value : "",
-              updated_at: row && typeof row.updated_at === "string" ? row.updated_at : null,
-            },
-            200
-          );
-        } catch (err) {
-          return jsonResponse(
-            { error: "Failed to read config from D1", detail: String(err) },
-            500
-          );
-        }
-      }
-
-      if (method === "POST") {
-        const expectedToken = env && typeof env.ADMIN_TOKEN === "string" ? env.ADMIN_TOKEN : "";
-        const authHeader = request.headers.get("Authorization") || "";
-        const match = authHeader.match(/^Bearer\s+(.+)$/i);
-        const providedToken = match ? match[1].trim() : "";
-
-        if (!expectedToken || !providedToken || !timingSafeEqualString(providedToken, expectedToken)) {
-          return jsonResponse({ error: "Unauthorized" }, 401);
-        }
-
-        let body;
-        try {
-          body = await request.json();
-        } catch {
-          return jsonResponse({ error: "Invalid JSON body" }, 400);
-        }
-
-        if (!body || typeof body.vault_url !== "string" || !body.vault_url.trim()) {
-          return jsonResponse({ error: "Missing vault_url string" }, 400);
-        }
-
-        let parsed;
-        try {
-          parsed = new URL(body.vault_url.trim());
-        } catch {
-          return jsonResponse({ error: "Invalid vault_url format" }, 400);
-        }
-
-        if (
-          parsed.protocol !== "https:" ||
-          !parsed.hostname ||
-          parsed.username ||
-          parsed.password
-        ) {
-          return jsonResponse(
-            { error: "vault_url must be a clean https:// URL without credentials" },
-            400
-          );
-        }
-
-        const normalizedUrl = parsed.toString().replace(/\/+$/, "");
-
-        if (!env || !env.DB) {
-          return jsonResponse({ error: "Database binding DB is not configured" }, 500);
-        }
-
-        const updatedAt = new Date().toISOString();
-        try {
-          await env.DB.prepare(
-            "INSERT INTO app_config (key, value, updated_at) VALUES (?1, ?2, ?3) " +
-              "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at"
-          )
-            .bind("vault_url", normalizedUrl, updatedAt)
-            .run();
-        } catch (err) {
-          return jsonResponse(
-            { error: "Failed to save config to D1", detail: String(err) },
-            500
-          );
-        }
-
-        return jsonResponse(
-          {
-            ok: true,
-            vault_url: normalizedUrl,
-            updated_at: updatedAt,
-          },
-          200
-        );
-      }
-
-      return jsonResponse({ error: "Method Not Allowed" }, 405);
-    }
-
-    return jsonResponse({ error: "Not Found" }, 404);
+    return handleRequest(request, env);
   },
 };

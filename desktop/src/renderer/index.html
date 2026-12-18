@@ -1,0 +1,510 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <title>PinePlay PC</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <!-- Top Bar (48px) -->
+  <header class="topbar">
+    <div class="topbar-left">
+      <button id="toggleSidebarBtn" class="icon-btn" title="Mở rộng thanh bên">☰</button>
+      <div class="brand">
+        <span class="brand-mark">▶</span>
+        <span>PinePlay</span>
+      </div>
+    </div>
+
+    <div class="command-wrap">
+      <div class="command-input-box">
+        <span id="aiDoneDot" class="static-dot hidden" title="Có kết quả mới từ trợ lý"></span>
+        <input
+          id="commandInput"
+          type="text"
+          placeholder="Tìm đa nền tảng hoặc ra lệnh (Ctrl+Space nói, Ctrl+Shift+Q khoanh màn hình)..."
+        />
+        <button id="micBtn" class="mic-btn" title="Nhấn giữ hoặc bấm để nói (Ctrl+Space)">🎙</button>
+      </div>
+    </div>
+
+    <div class="topbar-right">
+      <button id="topAdblockBtn" class="icon-btn active" title="Trạng thái chặn quảng cáo">🛡</button>
+      <button id="topDrawerBtn" class="icon-btn" title="Mở ngăn trợ lý">✦</button>
+      <button id="accountSwitchBtn" class="account-pill" title="Chuyển tài khoản Google">
+        <span id="accountShortLabel">G0</span> ▾
+      </button>
+      <div class="win-controls">
+        <button id="winMinBtn" class="win-btn" title="Thu nhỏ">—</button>
+        <button id="winMaxBtn" class="win-btn" title="Phóng to">□</button>
+        <button id="winCloseBtn" class="win-btn close" title="Thu xuống khay hệ thống">×</button>
+      </div>
+    </div>
+  </header>
+
+  <div id="aiProgressLine" class="ai-progress-line"></div>
+
+  <!-- Spotlight Dropdown -->
+  <div id="spotlightDropdown" class="spotlight-dropdown hidden"></div>
+
+  <!-- Google Multi-Account Dropdown -->
+  <div id="accountDropdown" class="account-dropdown hidden"></div>
+
+  <!-- Collapsible Left Rail (52px default) -->
+  <aside id="sidebar" class="sidebar">
+    <div class="nav-group">
+      <button class="nav-item active" data-route="youtube" title="Trang chủ YouTube">
+        <span class="nav-icon">▶</span><span class="nav-label">Trang chủ</span>
+      </button>
+      <button class="nav-item" data-route="tiktok" title="TikTok">
+        <span class="nav-icon">♪</span><span class="nav-label">TikTok</span>
+      </button>
+      <button class="nav-item" data-route="facebook" title="Facebook">
+        <span class="nav-icon">f</span><span class="nav-label">Facebook</span>
+        <span id="badge-facebook" class="nav-badge hidden">0</span>
+      </button>
+      <button class="nav-item" data-route="messenger" title="Messenger">
+        <span class="nav-icon">💬</span><span class="nav-label">Messenger</span>
+        <span id="badge-messenger" class="nav-badge hidden">0</span>
+      </button>
+      <button class="nav-item" data-route="discord" title="Discord">
+        <span class="nav-icon">#</span><span class="nav-label">Discord</span>
+        <span id="badge-discord" class="nav-badge hidden">0</span>
+      </button>
+
+      <div class="nav-divider"></div>
+
+      <button class="nav-item" data-route="studio" title="PinePlay Studio">
+        <span class="nav-icon">✂</span><span class="nav-label">Studio</span>
+      </button>
+      <button class="nav-item" data-route="scripts" title="Kịch bản">
+        <span class="nav-icon">✎</span><span class="nav-label">Kịch bản</span>
+      </button>
+      <button class="nav-item" data-route="calendar" title="Lịch đăng">
+        <span class="nav-icon">▦</span><span class="nav-label">Lịch đăng</span>
+      </button>
+      <button class="nav-item" data-route="downloads" title="Đã tải">
+        <span class="nav-icon">↓</span><span class="nav-label">Đã tải</span>
+      </button>
+    </div>
+
+    <div class="nav-group">
+      <button class="nav-item" data-route="adblock" title="Chặn quảng cáo">
+        <span class="nav-icon">🛡</span><span class="nav-label">Chặn quảng cáo</span>
+      </button>
+      <button class="nav-item" data-route="settings" title="Cài đặt">
+        <span class="nav-icon">⚙</span><span class="nav-label">Cài đặt</span>
+      </button>
+    </div>
+  </aside>
+
+  <!-- Main Workspace for Built-in Tools -->
+  <main id="toolViewport" class="tool-viewport hidden">
+    <!-- ADBLOCK: strictly 1 clean card -->
+    <section id="view-adblock" class="tool-view hidden">
+      <div class="card" style="max-width: 620px;">
+        <div class="section-title">Chặn quảng cáo</div>
+        <p class="muted" style="margin-bottom: 16px;">
+          Tự động ẩn quảng cáo, trình theo dõi và lời mời cài đặt khi bạn xem video hoặc lướt mạng xã hội.
+        </p>
+        <div class="row-between" style="padding: 10px 0; border-top: 1px solid var(--border-subtle);">
+          <div>
+            <strong>Bật chặn quảng cáo</strong>
+            <div class="muted">Áp dụng cho YouTube, TikTok, Facebook và Discord.</div>
+          </div>
+          <label class="switch"><input id="abMainToggle" type="checkbox" /><span class="slider"></span></label>
+        </div>
+        <div class="row-between" style="padding: 10px 0; border-top: 1px solid var(--border-subtle);">
+          <div>
+            <strong>Ẩn bài tài trợ Facebook</strong>
+            <div class="muted">Lọc bớt bài viết tài trợ và quảng cáo cột phải.</div>
+          </div>
+          <label class="switch"><input id="abFbToggle" type="checkbox" /><span class="slider"></span></label>
+        </div>
+        <div class="row-between" style="padding: 10px 0; border-top: 1px solid var(--border-subtle);">
+          <div>
+            <strong>Làm gọn quảng cáo trong Discord</strong>
+            <div class="muted">Ẩn thẻ khuyến mãi gói trả phí gây rối mắt.</div>
+          </div>
+          <label class="switch"><input id="abDiscordToggle" type="checkbox" /><span class="slider"></span></label>
+        </div>
+      </div>
+    </section>
+
+    <!-- DOWNLOADS -->
+    <section id="view-downloads" class="tool-view hidden">
+      <div class="card">
+        <div class="section-title">Tải video không logo</div>
+        <p class="muted" style="margin-bottom: 12px;">
+          Hỗ trợ tải trực tiếp video YouTube (tự ghép chuẩn nét), TikTok không logo và video Facebook về máy để xem ngoại tuyến.
+        </p>
+        <div class="row">
+          <input id="dlUrlInput" type="text" placeholder="Dán đường dẫn YouTube, TikTok hoặc Facebook vào đây..." />
+          <select id="dlQualitySelect" style="width: 150px;">
+            <option value="1080p">1080p (HD)</option>
+            <option value="720p">720p</option>
+            <option value="360p">360p nhẹ</option>
+            <option value="audio">Chỉ âm thanh</option>
+          </select>
+          <button id="dlStartBtn" class="primary" style="white-space: nowrap;">Tải về</button>
+          <button id="dlOpenFolderBtn" style="white-space: nowrap;">Mở thư mục</button>
+        </div>
+        <div id="dlProgressWrap" class="hidden" style="margin-top: 12px;">
+          <div class="row-between">
+            <span id="dlStatusText" class="muted">Đang tải...</span>
+            <button id="dlCancelBtn">Hủy tải</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="offlinePlayerCard" class="card hidden">
+        <div class="row-between" style="margin-bottom: 8px;">
+          <strong id="offlinePlayerTitle">Đang phát ngoại tuyến</strong>
+          <div class="row">
+            <button id="offlinePipBtn">Cửa sổ nổi</button>
+            <button id="offlineCloseBtn">Đóng</button>
+          </div>
+        </div>
+        <video id="offlinePlayerEl" controls style="width:100%; max-height:360px; background:#000; border-radius:8px;"></video>
+      </div>
+
+      <div class="card">
+        <div class="section-title">Tệp đã tải trên máy</div>
+        <div id="downloadsList"></div>
+      </div>
+    </section>
+
+    <!-- STUDIO -->
+    <section id="view-studio" class="tool-view hidden">
+      <div class="studio-layout">
+        <div class="card" style="margin-bottom:0;">
+          <div class="row-between" style="margin-bottom: 10px;">
+            <strong>Nguồn clip</strong>
+            <button id="studioPickFileBtn">+ Chọn file</button>
+          </div>
+          <p class="muted" style="margin-bottom: 10px;">Tự gom từ thư mục Bản ghi màn hình và video đã tải.</p>
+          <div id="studioClipList" style="max-height: 520px; overflow-y: auto;"></div>
+        </div>
+
+        <div>
+          <div class="card">
+            <div class="row-between" style="margin-bottom: 8px;">
+              <strong id="studioCurrentTitle">Chọn một video bên trái để dựng nhanh</strong>
+              <button id="studioOpenExportDirBtn">Mở thư mục xuất</button>
+            </div>
+            <div class="preview-stage">
+              <video id="studioPreviewVideo" controls></video>
+            </div>
+            <div class="grid-2" style="margin-top: 12px;">
+              <div>
+                <label class="muted">Cắt từ (giây)</label>
+                <input id="studioStartSec" type="number" min="0" step="0.5" value="0" />
+              </div>
+              <div>
+                <label class="muted">Đến (giây, 0 = hết clip)</label>
+                <input id="studioEndSec" type="number" min="0" step="0.5" value="0" />
+              </div>
+              <div>
+                <label class="muted">Tỉ lệ khung hình</label>
+                <select id="studioAspectMode">
+                  <option value="original">Giữ nguyên khung gốc (16:9)</option>
+                  <option value="vertical_focus">Dọc 9:16 (chọn trọng tâm)</option>
+                  <option value="vertical_split">Dọc 9:16 (chia đôi trên – dưới)</option>
+                </select>
+              </div>
+              <div>
+                <label class="muted">Vị trí trọng tâm ngang (0.0 – 1.0)</label>
+                <input id="studioFocusX" type="number" min="0" max="1" step="0.05" value="0.5" />
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="row-between" style="margin-bottom: 8px;">
+              <strong>Che mờ mặt nạ theo mốc thời gian</strong>
+              <button id="studioAddMaskBtn">+ Thêm vùng che</button>
+            </div>
+            <div id="studioMasksList" class="muted">Chưa thêm vùng che mờ nào.</div>
+          </div>
+
+          <div class="card">
+            <div class="grid-2">
+              <div>
+                <label class="muted">Logo kênh (tùy chọn)</label>
+                <div class="row" style="margin-top:4px;">
+                  <input id="studioLogoPath" type="text" placeholder="Chưa chọn ảnh logo PNG..." readonly />
+                  <button id="studioPickLogoBtn">Chọn ảnh</button>
+                </div>
+              </div>
+              <div>
+                <label class="muted">Vị trí logo</label>
+                <select id="studioLogoPos" style="margin-top:4px;">
+                  <option value="top-right">Góc trên phải</option>
+                  <option value="top-left">Góc trên trái</option>
+                  <option value="bottom-right">Góc dưới phải</option>
+                  <option value="bottom-left">Góc dưới trái</option>
+                </select>
+              </div>
+            </div>
+            <div class="row" style="margin-top: 14px; flex-wrap: wrap;">
+              <button id="studioExportBtn" class="primary">Xuất video (.mp4)</button>
+              <button id="studioCancelBtn" class="hidden">Hủy</button>
+              <button id="studioThumbBtn">Chụp ảnh bìa</button>
+              <button id="studioMp3Btn">Tách nhạc MP3</button>
+              <button id="studioWavBtn">Tách âm WAV</button>
+              <button id="studioSubBtn">Tạo phụ đề ngoại tuyến</button>
+            </div>
+            <div id="studioProgressText" class="muted" style="margin-top: 8px;"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SCRIPTS -->
+    <section id="view-scripts" class="tool-view hidden">
+      <div class="grid-2">
+        <div class="card">
+          <div class="row-between" style="margin-bottom: 10px;">
+            <strong>Hồ sơ dự án khóa đồng nhất</strong>
+            <button id="saveProjectBtn" class="primary">Lưu dự án</button>
+          </div>
+          <div style="display:flex; flex-direction:column; gap:8px;">
+            <input id="projTitle" type="text" placeholder="Tên dự án / Chuỗi nội dung..." />
+            <textarea id="projCharacters" rows="2" placeholder="Nhân vật (ngoại hình, trang phục, tính cách cố định)..."></textarea>
+            <textarea id="projSetting" rows="2" placeholder="Bối cảnh & thời đại (không gian, ánh sáng, màu sắc)..."></textarea>
+            <textarea id="projStyle" rows="2" placeholder="Phong cách kể chuyện & gợi ý ảnh/video..."></textarea>
+            <textarea id="projScenes" rows="4" placeholder="Danh sách từng cảnh quay và câu thoại / mô tả ảnh..."></textarea>
+          </div>
+          <div id="projectsList" style="margin-top: 12px;"></div>
+        </div>
+
+        <div>
+          <div class="card">
+            <div class="section-title">Soạn mô tả & thẻ 3 nền tảng</div>
+            <input id="capTitle" type="text" placeholder="Tiêu đề / Hook chính..." style="margin-bottom: 8px;" />
+            <textarea id="capBody" rows="3" placeholder="Nội dung mô tả chung..." style="margin-bottom: 8px;"></textarea>
+            <input id="capTags" type="text" placeholder="#hashtag cách nhau bởi dấu cách..." style="margin-bottom: 10px;" />
+            <div class="row" style="flex-wrap: wrap;">
+              <button id="copyCapYt">Sao chép bản YouTube Shorts</button>
+              <button id="copyCapTt">Sao chép bản TikTok</button>
+              <button id="copyCapFb">Sao chép bản Facebook Reels</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="row-between" style="margin-bottom: 8px;">
+              <strong>Mẫu dán nhanh</strong>
+              <button id="addSnippetBtn">+ Lưu mẫu</button>
+            </div>
+            <div class="row" style="margin-bottom: 8px;">
+              <input id="snippetTitle" type="text" placeholder="Tên mẫu..." />
+              <input id="snippetText" type="text" placeholder="Nội dung dán nhanh..." />
+            </div>
+            <div id="snippetsList"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- CALENDAR / KANBAN -->
+    <section id="view-calendar" class="tool-view hidden">
+      <div class="card">
+        <div class="row-between" style="margin-bottom: 10px;">
+          <strong>Lịch đăng & Ý tưởng</strong>
+          <div class="row">
+            <input id="calNewTitle" type="text" placeholder="Thêm ý tưởng / video vào lịch..." style="width: 260px;" />
+            <select id="calNewStage" style="width: 140px;">
+              <option value="idea">Ý tưởng</option>
+              <option value="editing">Đang dựng</option>
+              <option value="ready">Chờ đăng</option>
+              <option value="published">Đã đăng</option>
+            </select>
+            <button id="calAddBtn" class="primary">Thêm</button>
+          </div>
+        </div>
+        <div class="kanban-grid" id="kanbanBoard"></div>
+      </div>
+
+      <div class="card">
+        <div class="row-between" style="margin-bottom: 10px;">
+          <strong>Sổ tay lượt xem & thu nhập theo tháng</strong>
+          <div class="row">
+            <input id="revMonth" type="text" placeholder="Tháng (VD: 12/2026)" style="width: 130px;" />
+            <input id="revViews" type="number" placeholder="Lượt xem" style="width: 120px;" />
+            <input id="revMoney" type="text" placeholder="Doanh thu (VNĐ / \$)" style="width: 150px;" />
+            <button id="revAddBtn">Ghi nhận</button>
+          </div>
+        </div>
+        <div id="revenueList" class="muted"></div>
+      </div>
+    </section>
+
+    <!-- SETTINGS -->
+    <section id="view-settings" class="tool-view hidden">
+      <div class="grid-2">
+        <div class="card">
+          <div class="section-title">Tài khoản Google & Đồng bộ</div>
+          <p class="muted" style="margin-bottom: 10px;">
+            Mỗi tài khoản Google giữ riêng danh sách phát và dữ liệu sáng tạo, không làm đăng xuất Facebook, Messenger hay Discord.
+          </p>
+          <div id="settingsAccountList" style="margin-bottom: 10px;"></div>
+          <div class="row" style="flex-wrap: wrap; margin-bottom: 12px;">
+            <button id="setAddGoogleBtn" class="primary">+ Thêm tài khoản Google</button>
+            <button id="setSyncNowBtn">Đồng bộ ngay</button>
+            <button id="setLogoutBtn">Đăng xuất</button>
+            <button id="setDeleteAccBtn" class="danger">Xóa tài khoản & dữ liệu</button>
+          </div>
+          <label class="muted">Mã ứng dụng Google (Desktop)</label>
+          <div class="row" style="margin-top:4px; margin-bottom:8px;">
+            <input id="setGoogleClientId" type="text" placeholder="Dán mã ứng dụng Google nếu chưa cấu hình sẵn..." />
+            <button id="saveGoogleClientBtn">Lưu</button>
+          </div>
+          <label class="muted">Mã phụ trợ Google (nếu có)</label>
+          <div class="row" style="margin-top:4px;">
+            <input id="setGoogleClientSecret" type="password" placeholder="Tùy chọn..." />
+            <button id="saveGoogleSecretBtn">Lưu</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="section-title">Trợ lý AI & Giọng nói</div>
+          <div class="row-between" style="margin-bottom: 10px;">
+            <span>Chế độ phản hồi mặc định</span>
+            <select id="setAiMode" style="width: 170px;">
+              <option value="fast">Nhanh</option>
+              <option value="deep">Phân tích sâu</option>
+            </select>
+          </div>
+          <label class="muted">Khóa Google AI Studio cá nhân (mã hóa an toàn trên máy)</label>
+          <div class="row" style="margin-top:4px; margin-bottom:12px;">
+            <input id="setGeminiKey" type="password" placeholder="Nhập khóa Google AI Studio mới..." />
+            <button id="saveGeminiKeyBtn">Lưu khóa</button>
+          </div>
+          <div class="row-between" style="padding: 8px 0; border-top: 1px solid var(--border-subtle);">
+            <div>
+              <strong>Từ khóa đánh thức giọng nói</strong>
+              <div class="muted">Mặc định tắt; tự tắt khi bật Chế độ nhẹ.</div>
+            </div>
+            <label class="switch"><input id="setWakeWord" type="checkbox" /><span class="slider"></span></label>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="section-title">Tối ưu hiệu năng</div>
+          <div class="row-between" style="padding: 8px 0;">
+            <div><strong>Khởi động cùng Windows</strong></div>
+            <label class="switch"><input id="setAutoStart" type="checkbox" /><span class="slider"></span></label>
+          </div>
+          <div class="row-between" style="padding: 8px 0; border-top: 1px solid var(--border-subtle);">
+            <div>
+              <strong>Tự giải phóng bộ nhớ</strong>
+              <div class="muted">Tạm nghỉ tab nhàn rỗi, giữ nguyên nhạc đang phát và cuộc gọi Discord.</div>
+            </div>
+            <label class="switch"><input id="setAutoSleep" type="checkbox" /><span class="slider"></span></label>
+          </div>
+          <div class="row-between" style="padding: 8px 0; border-top: 1px solid var(--border-subtle);">
+            <div>
+              <strong>Chế độ nhẹ (chơi game / quay màn hình)</strong>
+              <div class="muted">Tắt thông báo nổi, giải phóng bộ nhớ, giữ cửa sổ nổi và phím media.</div>
+            </div>
+            <label class="switch"><input id="setLightMode" type="checkbox" /><span class="slider"></span></label>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="section-title">Thư mục lưu & Bộ nhớ đệm</div>
+          <label class="muted">Thư mục gốc (chứa TaiVe, DaXuat, Thumbnail, BanGhiManHinh)</label>
+          <div class="row" style="margin-top:4px; margin-bottom:10px;">
+            <input id="setMediaDir" type="text" readonly />
+            <button id="pickMediaDirBtn">Đổi thư mục</button>
+            <button id="openMediaDirBtn">Mở</button>
+          </div>
+          <label class="muted">Công cụ phụ đề tiếng Việt ngoại tuyến (tải rời khi cần)</label>
+          <div class="row" style="margin-top:4px; margin-bottom:6px;">
+            <input id="setWhisperBin" type="text" placeholder="Chọn file chạy tách phụ đề..." readonly />
+            <button id="pickWhisperBinBtn">Chọn</button>
+          </div>
+          <div class="row" style="margin-bottom:12px;">
+            <input id="setWhisperModel" type="text" placeholder="Chọn tệp ngôn ngữ tiếng Việt..." readonly />
+            <button id="pickWhisperModelBtn">Chọn</button>
+          </div>
+          <div class="row-between">
+            <span id="storageStatsLabel" class="muted">Đang tính dung lượng...</span>
+            <button id="clearCacheBtn">Dọn bộ nhớ đệm</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Right AI Slide-Over Drawer (320px, hidden by default) -->
+  <aside id="aiDrawer" class="ai-drawer">
+    <div class="drawer-header">
+      <div class="row">
+        <strong>Trợ lý</strong>
+        <select id="drawerModeSelect" style="width: 112px; padding: 3px 6px;">
+          <option value="fast">Nhanh</option>
+          <option value="deep">Phân tích sâu</option>
+        </select>
+      </div>
+      <div class="row">
+        <button id="openGeminiWebBtn" title="Mở Gemini Web" style="font-size:11px; padding:4px 7px;">Gemini Web</button>
+        <button id="pinDrawerBtn" class="icon-btn" title="Ghim ngăn">📌</button>
+        <button id="closeDrawerBtn" class="icon-btn" title="Đóng (Esc)">×</button>
+      </div>
+    </div>
+    <div class="drawer-body">
+      <div id="drawerMetaLabel" class="muted">Sẵn sàng bóc tách trang hoặc trả lời câu hỏi.</div>
+      <textarea id="drawerResultText" class="drawer-textarea" placeholder="Kết quả sẽ hiện ở đây..."></textarea>
+      <div class="drawer-actions">
+        <button id="drawerSpeakBtn">🔊 Đọc to</button>
+        <button id="drawerStopSpeakBtn" class="hidden">⏹ Dừng</button>
+        <button id="drawerCopyBtn">📋 Sao chép</button>
+        <button id="drawerPushScriptBtn">✎ Đẩy sang Kịch bản</button>
+        <button id="drawerSendGeminiWebBtn" class="hidden">↗ Chuyển Gemini Web</button>
+      </div>
+    </div>
+    <div class="drawer-footer">
+      <input id="drawerFollowupInput" type="text" placeholder="Hỏi thêm về nội dung này..." />
+      <button id="drawerFollowupBtn" class="primary">Gửi</button>
+    </div>
+  </aside>
+
+  <!-- Persistent Bottom Media Bar -->
+  <footer id="bottomMediaBar" class="bottom-bar hidden">
+    <div class="row" style="min-width:0; flex:1;">
+      <span id="bottomPlayTitle" style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-weight:500;">
+        Đang phát
+      </span>
+      <span id="bottomPlayAuthor" class="muted" style="white-space:nowrap;"></span>
+    </div>
+    <div class="row">
+      <span id="bottomTimeLabel" class="muted" style="font-variant-numeric: tabular-nums;">0:00 / 0:00</span>
+      <button id="bottomPrevBtn" title="Bài trước">⏮</button>
+      <button id="bottomBack10Btn" title="Lùi 10s">-10s</button>
+      <button id="bottomToggleBtn" class="primary" title="Phát / Tạm dừng">▶ / ❚❚</button>
+      <button id="bottomFwd10Btn" title="Tới 10s">+10s</button>
+      <button id="bottomNextBtn" title="Bài tiếp">⏭</button>
+      <button id="bottomPipBtn" title="Cửa sổ nổi">⧉ Cửa sổ nổi</button>
+    </div>
+  </footer>
+
+  <!-- Quick Idea Capture Modal (Ctrl+Shift+N) -->
+  <div id="quickCaptureModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="row-between" style="margin-bottom: 10px;">
+        <strong>Lưu nhanh ý tưởng (Ctrl+Shift+N)</strong>
+        <button id="quickCaptureCloseBtn" class="icon-btn">×</button>
+      </div>
+      <textarea id="quickCaptureText" rows="3" placeholder="Ghi nhanh ý tưởng kèm đường dẫn và mốc thời gian hiện tại..."></textarea>
+      <div class="row-between" style="margin-top: 10px;">
+        <span class="muted">Đồng bộ tự động về tài khoản đang dùng</span>
+        <button id="quickCaptureSaveBtn" class="primary">Lưu ngay</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="./app.js"></script>
+</body>
+</html>

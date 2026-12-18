@@ -1,0 +1,80 @@
+const { contextBridge, ipcRenderer } = require("electron");
+
+contextBridge.exposeInMainWorld("pineplay", {
+  // Window & Layout
+  windowAction: (action) => ipcRenderer.invoke("window:action", action),
+  setUiOverlay: (state) => ipcRenderer.invoke("ui:set-overlay", state),
+
+  // Platforms & Media
+  switchPlatform: (platformId, url) => ipcRenderer.invoke("platform:switch", { platformId, url }),
+  openExternal: (url) => ipcRenderer.invoke("app:open-external", url),
+  mediaControl: (action, payload) => ipcRenderer.invoke("media:control", { action, payload }),
+  togglePiP: (offlineMedia) => ipcRenderer.invoke("pip:toggle", offlineMedia),
+
+  // Accounts & Cloud Sync
+  getBootstrapState: () => ipcRenderer.invoke("app:bootstrap"),
+  addGoogleAccount: () => ipcRenderer.invoke("auth:add-google"),
+  switchGoogleAccount: (target) => ipcRenderer.invoke("auth:switch", target),
+  syncNow: () => ipcRenderer.invoke("auth:sync-now"),
+  logoutAccount: () => ipcRenderer.invoke("auth:logout"),
+  deleteAccount: () => ipcRenderer.invoke("auth:delete-account"),
+
+  // Settings & System
+  updateSettings: (patch) => ipcRenderer.invoke("settings:update", patch),
+  setPersonalGeminiKey: (key) => ipcRenderer.invoke("settings:set-gemini-key", key),
+  pickDirectory: () => ipcRenderer.invoke("dialog:pick-dir"),
+  pickFile: (filters) => ipcRenderer.invoke("dialog:pick-file", filters),
+  openFolder: (folderKey) => ipcRenderer.invoke("app:open-folder", folderKey),
+  getStorageStats: () => ipcRenderer.invoke("app:storage-stats"),
+  clearCache: () => ipcRenderer.invoke("app:clear-cache"),
+
+  // Creator Collections (synced per Google account)
+  saveSyncItem: (collection, itemId, payload, deleted) =>
+    ipcRenderer.invoke("sync:put-item", { collection, itemId, payload, deleted }),
+  getSyncItems: (collection) => ipcRenderer.invoke("sync:get-items", collection),
+
+  // Downloader & Studio
+  downloadVideo: (url, quality) => ipcRenderer.invoke("download:start", { url, quality }),
+  cancelDownload: (jobId) => ipcRenderer.invoke("download:cancel", jobId),
+  listDownloads: () => ipcRenderer.invoke("download:list"),
+  deleteDownload: (filePath) => ipcRenderer.invoke("download:delete", filePath),
+  listStudioClips: () => ipcRenderer.invoke("studio:list-clips"),
+  probeVideo: (filePath) => ipcRenderer.invoke("studio:probe", filePath),
+  exportStudioClip: (options) => ipcRenderer.invoke("studio:export", options),
+  cancelStudioExport: () => ipcRenderer.invoke("studio:cancel"),
+  extractAudio: (options) => ipcRenderer.invoke("studio:extract-audio", options),
+  captureThumbnail: (options) => ipcRenderer.invoke("studio:thumbnail", options),
+  runOfflineSubtitles: (options) => ipcRenderer.invoke("studio:subtitles", options),
+
+  // Invisible AI, Voice & Snip
+  submitCommand: (payload) => ipcRenderer.invoke("ai:command", payload),
+  summarizeActive: (mode) => ipcRenderer.invoke("ai:summarize-active", mode),
+  askFollowUp: (prompt, contextText, mode) => ipcRenderer.invoke("ai:followup", { prompt, contextText, mode }),
+  triggerSnipScan: () => ipcRenderer.invoke("ai:snip-scan"),
+  handoffToGeminiWeb: (promptText) => ipcRenderer.invoke("ai:handoff-gemini-web", promptText),
+
+  // Event listeners
+  onEvent: (channel, handler) => {
+    const allowed = new Set([
+      "app:state-updated",
+      "platform:unread-updated",
+      "media:now-playing",
+      "download:progress",
+      "download:done",
+      "download:error",
+      "studio:progress",
+      "studio:recordings-updated",
+      "ai:progress",
+      "ai:stream-delta",
+      "ai:result",
+      "shortcut:voice",
+      "shortcut:quick-capture",
+      "shortcut:focus-mode",
+      "pip:closed",
+    ]);
+    if (!allowed.has(channel)) return () => {};
+    const listener = (_event, data) => handler(data);
+    ipcRenderer.on(channel, listener);
+    return () => ipcRenderer.removeListener(channel, listener);
+  },
+});

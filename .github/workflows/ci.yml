@@ -17,6 +17,11 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
       - name: Verify generated assets are in sync
         run: python3 scripts/build_assets.py --check
 
@@ -26,6 +31,7 @@ jobs:
             scripts/build_assets.py \
             scripts/dev_server.py \
             scripts/vault_dev_server.py \
+            desktop/scripts/generate_icons.py \
             tests/test_pineshield.py \
             tests/test_vault.py
 
@@ -46,6 +52,12 @@ jobs:
           node --check vault-worker/src/ui.js
           node --check bridge/worker.js
           node --check docs/app.js
+          find desktop/src -name "*.js" -print0 | xargs -0 -n1 node --check
+
+      - name: Run Node test suites (Bridge Worker & Desktop)
+        run: |
+          node --test bridge/worker.test.mjs
+          node --test desktop/tests/desktop.test.mjs
 
       - name: Verify Docker VPS image builds and passes health check
         run: |

@@ -1,0 +1,298 @@
+const crypto = require("node:crypto");
+const http = require("node:http");
+const os = require("node:os");
+const { BrowserWindow } = require("electron");
+const {
+  BRIDGE_BASE_URL,
+  isGoogleClientConfigured,
+} = require("../config/app-config");
+
+function toBase64Url(buffer) {
+  return Buffer.from(buffer)
+    .toString("base64")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/g, "");
+}
+
+function createPkcePair() {
+  const verifier = toBase64Url(crypto.randomBytes(32));
+  const challenge = toBase64Url(crypto.createHash("sha256").update(verifier).digest());
+  const state = toBase64Url(crypto.randomBytes(16));
+  return { verifier, challenge, state };
+}
+
+class AuthSyncService {
+  constructor(accountStore, options = {}) {
+    this.accountStore = accountStore;
+    this.bridgeUrl = String(options.bridgeUrl || BRIDGE_BASE_URL).replace(/\/+$/, "");
+    this.fetchImpl = options.fetchImpl || fetch;
+  }
+
+  async startGoogleSignIn(parentWindow = null) {
+    const clientId = this.accountStore.getEffectiveGoogleClientId();
+    if (!isGoogleClientConfigured(clientId)) {
+      throw new Error(
+        "Chưa điền mã ứng dụng Google. Hãy mở Cài đặt → Tài khoản Google để nhập hoặc cấu hình sẵn."
+      );
+    }
+    const clientSecret = this.accountStore.getEffectiveGoogleClientSecret();
+    const { verifier, challenge, state } = createPkcePair();
+
+    const callbackData = await this.runLoopbackOAuthPopup({
+      clientId,
+      challenge,
+      state,
+      parentWindow,
+    });
+
+    const tokenParams = new URLSearchParams({
+      code: callbackData.code,
+      client_id: clientId,
+      code_verifier: verifier,
+      redirect_uri: callbackData.redirectUri,
+      grant_type: "authorization_code",
+    });
+    if (clientSecret) {
+      tokenParams.set("client_secret", clientSecret);
+    }
+
+    const googleTokenRes = await this.fetchImpl("https://oauth2.googleapis.com/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: tokenParams.toString(),
+    });
+    const googleTokenJson = await googleTokenRes.json();
+    if (!googleTokenRes.ok || !googleTokenJson.id_token) {
+      const msg = googleTokenJson.error_description || googleTokenJson.error || "Không thể hoàn tất đăng nhập Google";
+      throw new Error(msg);
+    }
+
+    const bridgeRes = await this.fetchImpl(`${this.bridgeUrl}/auth/google`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id_token: googleTokenJson.id_token,
+        device_name: os.hostname() || "PinePlay PC",
+      }),
+    });
+    const bridgeJson = await bridgeRes.json();
+    if (!bridgeRes.ok || !bridgeJson.session_token || !bridgeJson.user) {
+      throw new Error(bridgeJson.error || `Không thể kết nối máy chủ đồng bộ (mã ${bridgeRes.status})`);
+    }
+
+    const account = this.accountStore.upsertAccount({
+      user: bridgeJson.user,
+      sessionToken: bridgeJson.session_token,
+      expiresAt: bridgeJson.expires_at,
+    });
+
+    await this.syncNow().catch(() => null);
+    return account;
+  }
+
+  runLoopbackOAuthPopup({ clientId, challenge, state, parentWindow }) {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let authWindow = null;
+
+      const server = http.createServer((req, res) => {
+        try {
+          const address = server.address();
+          const port = typeof address === "object" && address ? address.port : 0;
+          const reqUrl = new URL(req.url || "/", `http://127.0.0.1:${port}`);
+          if (reqUrl.pathname !== "/callback") {
+            res.writeHead(404);
+            res.end();
+            return;
+          }
+          const returnedState = reqUrl.searchParams.get("state") || "";
+          const errorParam = reqUrl.searchParams.get("error") || "";
+          const codeParam = reqUrl.searchParams.get("code") || "";
+
+          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+          res.end(
+            "<!doctype html><html><body style='background:#000;color:#fff;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh'><h3>Đăng nhập hoàn tất. Cửa sổ sẽ tự đóng...</h3></body></html>"
+          );
+
+          if (settled) return;
+          settled = true;
+          clearTimeout(timeoutTimer);
+          server.close();
+          if (authWindow && !authWindow.isDestroyed()) {
+            authWindow.close();
+          }
+
+          if (errorParam) {
+            reject(new Error(`Google từ chối đăng nhập: ${errorParam}`));
+            return;
+          }
+          if (!codeParam || returnedState !== state) {
+            reject(new Error("Phiên xác thực Google không hợp lệ."));
+            return;
+          }
+          resolve({
+            code: codeParam,
+            redirectUri: `http://127.0.0.1:${port}/callback`,
+          });
+        } catch (err) {
+          if (!settled) {
+            settled = true;
+            reject(err);
+          }
+        }
+      });
+
+      const timeoutTimer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try {
+          server.close();
+        } catch {
+          // ignore
+        }
+        if (authWindow && !authWindow.isDestroyed()) {
+          authWindow.close();
+        }
+        reject(new Error("Quá thời gian chờ đăng nhập Google."));
+      }, 3 * 60 * 1000);
+
+      server.on("error", (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeoutTimer);
+        reject(err);
+      });
+
+      server.listen(0, "127.0.0.1", () => {
+        const address = server.address();
+        const port = typeof address === "object" && address ? address.port : 0;
+        const redirectUri = `http://127.0.0.1:${port}/callback`;
+        const authUrl = new URL("https://accounts.google.com/o/oauth2/v2/auth");
+        authUrl.searchParams.set("client_id", clientId);
+        authUrl.searchParams.set("redirect_uri", redirectUri);
+        authUrl.searchParams.set("response_type", "code");
+        authUrl.searchParams.set("scope", "openid email profile");
+        authUrl.searchParams.set("code_challenge", challenge);
+        authUrl.searchParams.set("code_challenge_method", "S256");
+        authUrl.searchParams.set("state", state);
+        authUrl.searchParams.set("prompt", "select_account");
+
+        authWindow = new BrowserWindow({
+          width: 480,
+          height: 660,
+          parent: parentWindow || undefined,
+          modal: Boolean(parentWindow),
+          backgroundColor: "#000000",
+          title: "Đăng nhập tài khoản Google",
+          autoHideMenuBar: true,
+          webPreferences: {
+            contextIsolation: true,
+            nodeIntegration: false,
+            partition: "persist:oauth_temp",
+          },
+        });
+
+        authWindow.on("closed", () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timeoutTimer);
+          try {
+            server.close();
+          } catch {
+            // ignore
+          }
+          reject(new Error("Đã đóng cửa sổ đăng nhập Google."));
+        });
+
+        authWindow.loadURL(authUrl.toString());
+      });
+    });
+  }
+
+  async syncNow() {
+    const token = this.accountStore.getActiveSessionToken();
+    const active = this.accountStore.getActiveAccount();
+    if (!token || !active) {
+      return { ok: false, skipped: true, reason: "Chưa đăng nhập tài khoản Google" };
+    }
+    const bucket = this.accountStore.ensureBucket(active.id);
+    const outbox = [...bucket.pendingOutbox];
+    for (let i = 0; i < outbox.length; i += 50) {
+      const chunk = outbox.slice(i, i + 50);
+      const pushRes = await this.fetchImpl(`${this.bridgeUrl}/sync`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ items: chunk }),
+      });
+      if (!pushRes.ok) {
+        const errJson = await pushRes.json().catch(() => ({}));
+        throw new Error(errJson.error || `Không thể đẩy đồng bộ (mã ${pushRes.status})`);
+      }
+      this.accountStore.clearPendingOutbox(chunk, active.id);
+    }
+
+    const pullUrl = bucket.lastSyncAt
+      ? `${this.bridgeUrl}/sync?since=${encodeURIComponent(bucket.lastSyncAt)}`
+      : `${this.bridgeUrl}/sync`;
+    const pullRes = await this.fetchImpl(pullUrl, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const pullJson = await pullRes.json();
+    if (!pullRes.ok) {
+      throw new Error(pullJson.error || `Không thể tải đồng bộ (mã ${pullRes.status})`);
+    }
+    const applied = this.accountStore.applyRemoteSyncItems(
+      pullJson.items || [],
+      pullJson.server_time || new Date().toISOString(),
+      active.id
+    );
+    return {
+      ok: true,
+      pushed: outbox.length,
+      applied,
+      server_time: pullJson.server_time,
+    };
+  }
+
+  async logoutActiveAccount() {
+    const token = this.accountStore.getActiveSessionToken();
+    const active = this.accountStore.getActiveAccount();
+    if (!active) {
+      return null;
+    }
+    if (token) {
+      await this.fetchImpl(`${this.bridgeUrl}/auth/logout`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      }).catch(() => null);
+    }
+    return this.accountStore.removeAccount(active.id);
+  }
+
+  async deleteActiveAccount() {
+    const token = this.accountStore.getActiveSessionToken();
+    const active = this.accountStore.getActiveAccount();
+    if (!active || !token) {
+      throw new Error("Không có tài khoản Google đang đăng nhập.");
+    }
+    const res = await this.fetchImpl(`${this.bridgeUrl}/account`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok && res.status !== 401) {
+      const errJson = await res.json().catch(() => ({}));
+      throw new Error(errJson.error || `Không thể xóa tài khoản (mã ${res.status})`);
+    }
+    return this.accountStore.removeAccount(active.id);
+  }
+}
+
+module.exports = {
+  AuthSyncService,
+  createPkcePair,
+};

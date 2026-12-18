@@ -1,0 +1,702 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const workerSource = fs.readFileSync(path.join(__dirname, "worker.js"), "utf8");
+const workerModule = await import(
+  `data:text/javascript;base64,${Buffer.from(workerSource, "utf8").toString("base64")}`
+);
+const { handleRequest, sha256Hex, _resetTestState } = workerModule;
+
+class MockPreparedStatement {
+  constructor(db, sql, bindings = []) {
+    this.db = db;
+    this.sql = sql.replace(/\s+/g, " ").trim();
+    this.bindings = bindings;
+  }
+
+  bind(...args) {
+    return new MockPreparedStatement(this.db, this.sql, args);
+  }
+
+  async first() {
+    return this.db.execFirst(this.sql, this.bindings);
+  }
+
+  async all() {
+    return { results: this.db.execAll(this.sql, this.bindings) };
+  }
+
+  async run() {
+    this.db.execRun(this.sql, this.bindings);
+    return { success: true };
+  }
+}
+
+class MockD1Database {
+  constructor() {
+    this.users = new Map();
+    this.sessions = new Map();
+    this.syncItems = new Map();
+    this.batchCalls = 0;
+  }
+
+  prepare(sql) {
+    return new MockPreparedStatement(this, sql);
+  }
+
+  async batch(statements) {
+    this.batchCalls += 1;
+    const results = [];
+    for (const stmt of statements) {
+      results.push(await stmt.run());
+    }
+    return results;
+  }
+
+  execFirst(sql, b) {
+    if (sql.startsWith("SELECT id FROM users WHERE google_sub = ?1")) {
+      for (const u of this.users.values()) {
+        if (u.google_sub === b[0]) {
+          return { id: u.id };
+        }
+      }
+      return null;
+    }
+    if (sql.includes("FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?1")) {
+      const sess = this.sessions.get(b[0]);
+      if (!sess) return null;
+      const user = this.users.get(sess.user_id);
+      if (!user) return null;
+      return {
+        token_hash: sess.token_hash,
+        user_id: sess.user_id,
+        expires_at: sess.expires_at,
+        email: user.email,
+        name: user.name,
+        picture: user.picture,
+      };
+    }
+    throw new Error(`Unsupported execFirst SQL in test mock: ${sql}`);
+  }
+
+  execAll(sql, b) {
+    if (sql.includes("SELECT collection, COUNT(*) AS cnt FROM user_sync_items WHERE user_id = ?1 AND deleted = 0 GROUP BY collection")) {
+      const userId = b[0];
+      const counts = new Map();
+      for (const row of this.syncItems.values()) {
+        if (row.user_id === userId && row.deleted === 0) {
+          counts.set(row.collection, (counts.get(row.collection) || 0) + 1);
+        }
+      }
+      return Array.from(counts.entries()).map(([collection, cnt]) => ({ collection, cnt }));
+    }
+    if (sql.startsWith("SELECT collection, item_id, payload_json, updated_at, deleted FROM user_sync_items WHERE user_id = ?1")) {
+      const userId = b[0];
+      let idx = 1;
+      let collectionFilter = null;
+      let sinceFilter = null;
+      if (sql.includes("AND collection = ?")) {
+        collectionFilter = b[idx];
+        idx += 1;
+      }
+      if (sql.includes("AND updated_at > ?")) {
+        sinceFilter = b[idx];
+      }
+      return Array.from(this.syncItems.values())
+        .filter((row) => {
+          if (row.user_id !== userId) return false;
+          if (collectionFilter && row.collection !== collectionFilter) return false;
+          if (sinceFilter && !(row.updated_at > sinceFilter)) return false;
+          return true;
+        })
+        .sort((a, c) => a.updated_at.localeCompare(c.updated_at))
+        .map((row) => ({ ...row }));
+    }
+    throw new Error(`Unsupported execAll SQL in test mock: ${sql}`);
+  }
+
+  execRun(sql, b) {
+    if (sql.startsWith("INSERT INTO users")) {
+      const [id, google_sub, email, name, picture, created_at, updated_at] = b;
+      let existing = null;
+      for (const u of this.users.values()) {
+        if (u.google_sub === google_sub) {
+          existing = u;
+          break;
+        }
+      }
+      if (existing) {
+        existing.email = email;
+        existing.name = name;
+        existing.picture = picture;
+        existing.updated_at = updated_at;
+      } else {
+        this.users.set(id, { id, google_sub, email, name, picture, created_at, updated_at });
+      }
+      return;
+    }
+    if (sql.startsWith("INSERT INTO sessions")) {
+      const [token_hash, user_id, device_name, created_at, expires_at, last_seen_at] = b;
+      this.sessions.set(token_hash, { token_hash, user_id, device_name, created_at, expires_at, last_seen_at });
+      return;
+    }
+    if (sql.startsWith("DELETE FROM sessions WHERE token_hash = ?1")) {
+      this.sessions.delete(b[0]);
+      return;
+    }
+    if (sql.startsWith("DELETE FROM sessions WHERE user_id = ?1")) {
+      for (const [k, v] of this.sessions.entries()) {
+        if (v.user_id === b[0]) this.sessions.delete(k);
+      }
+      return;
+    }
+    if (sql.startsWith("DELETE FROM user_sync_items WHERE user_id = ?1")) {
+      for (const [k, v] of this.syncItems.entries()) {
+        if (v.user_id === b[0]) this.syncItems.delete(k);
+      }
+      return;
+    }
+    if (sql.startsWith("DELETE FROM users WHERE id = ?1")) {
+      this.users.delete(b[0]);
+      return;
+    }
+    if (sql.startsWith("INSERT INTO user_sync_items")) {
+      const [user_id, collection, item_id, payload_json, updated_at, deleted] = b;
+      const key = `${user_id}::${collection}::${item_id}`;
+      const existing = this.syncItems.get(key);
+      if (!existing) {
+        this.syncItems.set(key, { user_id, collection, item_id, payload_json, updated_at, deleted });
+        return;
+      }
+      if (
+        updated_at > existing.updated_at ||
+        (updated_at === existing.updated_at && deleted >= existing.deleted)
+      ) {
+        this.syncItems.set(key, { user_id, collection, item_id, payload_json, updated_at, deleted });
+      }
+      return;
+    }
+    throw new Error(`Unsupported execRun SQL in test mock: ${sql}`);
+  }
+}
+
+function toBase64Url(input) {
+  const buf = typeof input === "string" ? Buffer.from(input, "utf8") : Buffer.from(input);
+  return buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+async function createTestRsaIdentity(kid = "test-kid-1") {
+  const keyPair = await crypto.subtle.generateKey(
+    {
+      name: "RSASSA-PKCS1-v1_5",
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: "SHA-256",
+    },
+    true,
+    ["sign", "verify"]
+  );
+  const publicJwk = await crypto.subtle.exportKey("jwk", keyPair.publicKey);
+  publicJwk.kid = kid;
+  publicJwk.use = "sig";
+  publicJwk.alg = "RS256";
+  return { keyPair, publicJwk, kid };
+}
+
+async function signJwt(privateKey, header, claims) {
+  const h = toBase64Url(JSON.stringify(header));
+  const p = toBase64Url(JSON.stringify(claims));
+  const signingInput = new TextEncoder().encode(`${h}.${p}`);
+  const sig = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", privateKey, signingInput);
+  return `${h}.${p}.${toBase64Url(sig)}`;
+}
+
+function createEnvAndFetch(jwksKeys, extraEnv = {}, geminiResponder = null) {
+  const db = new MockD1Database();
+  const env = {
+    DB: db,
+    GOOGLE_CLIENT_IDS: "desktop-client-id.apps.googleusercontent.com",
+    GEMINI_API_KEY: "test-gemini-secret-value",
+    ...extraEnv,
+  };
+  let jwksFetchCount = 0;
+  let geminiFetchCount = 0;
+
+  const fetchImpl = async (url, init) => {
+    const target = String(url);
+    if (target.includes("oauth2/v3/certs")) {
+      jwksFetchCount += 1;
+      return new Response(JSON.stringify({ keys: jwksKeys }), {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json",
+          "Cache-Control": "public, max-age=300",
+        },
+      });
+    }
+    if (target.includes("generativelanguage.googleapis.com")) {
+      geminiFetchCount += 1;
+      if (geminiResponder) {
+        return geminiResponder(url, init);
+      }
+      const sse = 'data: {"candidates":[{"content":{"parts":[{"text":"Xin chao"}]}}]}\n\n';
+      return new Response(sse, {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+      });
+    }
+    throw new Error(`Unexpected external fetch in test: ${target}`);
+  };
+
+  return {
+    db,
+    env,
+    fetchImpl,
+    getJwksFetchCount: () => jwksFetchCount,
+    getGeminiFetchCount: () => geminiFetchCount,
+  };
+}
+
+test("health and read-only config endpoints + CORS safety", async () => {
+  _resetTestState();
+  const { env } = createEnvAndFetch([]);
+
+  const healthRes = await handleRequest(
+    new Request("https://pineplay-bridge.minhduonggold168.workers.dev/health", {
+      headers: { Origin: "https://minhduonggold168-stack.github.io" },
+    }),
+    env
+  );
+  assert.equal(healthRes.status, 200);
+  assert.equal(
+    healthRes.headers.get("Access-Control-Allow-Origin"),
+    "https://minhduonggold168-stack.github.io"
+  );
+  assert.deepEqual(await healthRes.json(), { ok: true, auth_mode: "cloud-google" });
+
+  const cfgRes = await handleRequest(
+    new Request("https://pineplay-bridge.minhduonggold168.workers.dev/config", {
+      headers: { Origin: "https://evil.example" },
+    }),
+    env
+  );
+  assert.equal(cfgRes.status, 200);
+  assert.equal(cfgRes.headers.get("Access-Control-Allow-Origin"), null);
+  assert.equal(cfgRes.headers.get("Cache-Control"), "no-store");
+  const cfgJson = await cfgRes.json();
+  assert.equal(cfgJson.auth_mode, "cloud-google");
+  assert.equal(cfgJson.cloud_sync, true);
+  assert.equal(cfgJson.vault_url, "");
+
+  const postCfgRes = await handleRequest(
+    new Request("https://pineplay-bridge.minhduonggold168.workers.dev/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ vault_url: "https://bad.trycloudflare.com" }),
+    }),
+    env
+  );
+  assert.equal(postCfgRes.status, 405);
+});
+
+test("POST /auth/google rejects invalid signature, wrong aud, expired exp, unverified email", async () => {
+  _resetTestState();
+  const idA = await createTestRsaIdentity("kid-main");
+  const idOther = await createTestRsaIdentity("kid-main");
+  const { env, fetchImpl } = createEnvAndFetch([idA.publicJwk]);
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  const baseClaims = {
+    iss: "https://accounts.google.com",
+    aud: "desktop-client-id.apps.googleusercontent.com",
+    sub: "google-sub-123",
+    email: "creator@gmail.com",
+    email_verified: true,
+    name: "Creator",
+    exp: nowSec + 3600,
+  };
+
+  // 1. Wrong key signature
+  const wrongSigToken = await signJwt(idOther.keyPair.privateKey, { alg: "RS256", kid: "kid-main" }, baseClaims);
+  const resWrongSig = await handleRequest(
+    new Request("https://bridge.example/auth/google", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id_token: wrongSigToken }),
+    }),
+    env,
+    { fetchImpl }
+  );
+  assert.equal(resWrongSig.status, 401);
+
+  // 2. Wrong audience
+  const wrongAudToken = await signJwt(
+    idA.keyPair.privateKey,
+    { alg: "RS256", kid: "kid-main" },
+    { ...baseClaims, aud: "wrong-client.apps.googleusercontent.com" }
+  );
+  const resWrongAud = await handleRequest(
+    new Request("https://bridge.example/auth/google", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id_token: wrongAudToken }),
+    }),
+    env,
+    { fetchImpl }
+  );
+  assert.equal(resWrongAud.status, 401);
+
+  // 3. Expired token
+  const expiredToken = await signJwt(
+    idA.keyPair.privateKey,
+    { alg: "RS256", kid: "kid-main" },
+    { ...baseClaims, exp: nowSec - 120 }
+  );
+  const resExpired = await handleRequest(
+    new Request("https://bridge.example/auth/google", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id_token: expiredToken }),
+    }),
+    env,
+    { fetchImpl }
+  );
+  assert.equal(resExpired.status, 401);
+
+  // 4. email_verified: false
+  const unverifiedToken = await signJwt(
+    idA.keyPair.privateKey,
+    { alg: "RS256", kid: "kid-main" },
+    { ...baseClaims, email_verified: false }
+  );
+  const resUnverified = await handleRequest(
+    new Request("https://bridge.example/auth/google", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id_token: unverifiedToken }),
+    }),
+    env,
+    { fetchImpl }
+  );
+  assert.equal(resUnverified.status, 401);
+});
+
+test("POST /auth/google hashes session token and supports multi-account LWW /sync + DELETE /account", async () => {
+  _resetTestState();
+  const rsa = await createTestRsaIdentity("kid-valid");
+  const { db, env, fetchImpl, getJwksFetchCount } = createEnvAndFetch([rsa.publicJwk]);
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  const tokenUser1 = await signJwt(
+    rsa.keyPair.privateKey,
+    { alg: "RS256", kid: "kid-valid" },
+    {
+      iss: "https://accounts.google.com",
+      aud: "desktop-client-id.apps.googleusercontent.com",
+      sub: "sub-user-1",
+      email: "User1@Gmail.com",
+      email_verified: true,
+      name: "KenH 1",
+      exp: nowSec + 3600,
+    }
+  );
+  const tokenUser2 = await signJwt(
+    rsa.keyPair.privateKey,
+    { alg: "RS256", kid: "kid-valid" },
+    {
+      iss: "accounts.google.com",
+      aud: "desktop-client-id.apps.googleusercontent.com",
+      sub: "sub-user-2",
+      email: "user2@gmail.com",
+      email_verified: true,
+      name: "Kenh 2",
+      exp: nowSec + 3600,
+    }
+  );
+
+  const authRes1 = await handleRequest(
+    new Request("https://bridge.example/auth/google", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id_token: tokenUser1, device_name: "Win11-PC" }),
+    }),
+    env,
+    { fetchImpl }
+  );
+  assert.equal(authRes1.status, 200);
+  const auth1 = await authRes1.json();
+  assert.ok(auth1.session_token && auth1.session_token.length === 64);
+  assert.equal(auth1.user.email, "user1@gmail.com");
+
+  // Verify raw token is NEVER stored in DB, only SHA-256 hash
+  assert.equal(db.sessions.has(auth1.session_token), false);
+  const expectedHash1 = await sha256Hex(auth1.session_token);
+  assert.equal(db.sessions.has(expectedHash1), true);
+
+  // Second login should reuse cached JWKS
+  const authRes2 = await handleRequest(
+    new Request("https://bridge.example/auth/google", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id_token: tokenUser2 }),
+    }),
+    env,
+    { fetchImpl }
+  );
+  assert.equal(authRes2.status, 200);
+  const auth2 = await authRes2.json();
+  assert.equal(getJwksFetchCount(), 1);
+
+  // Sync LWW merge: initial write at T10
+  const postSync1 = await handleRequest(
+    new Request("https://bridge.example/sync", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${auth1.session_token}`,
+      },
+      body: JSON.stringify({
+        items: [
+          {
+            collection: "ideas",
+            item_id: "idea-1",
+            updated_at: "2026-12-18T10:00:00.000Z",
+            payload: { note: "Initial idea" },
+          },
+          {
+            collection: "liked",
+            item_id: "yt-abc",
+            updated_at: "2026-12-18T10:01:00.000Z",
+            payload: { title: "Video hay" },
+          },
+        ],
+      }),
+    }),
+    env
+  );
+  assert.equal(postSync1.status, 200);
+
+  // Overwrite idea-1 with NEWER timestamp T15
+  await handleRequest(
+    new Request("https://bridge.example/sync", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${auth1.session_token}`,
+      },
+      body: JSON.stringify({
+        items: [
+          {
+            collection: "ideas",
+            item_id: "idea-1",
+            updated_at: "2026-12-18T10:15:00.000Z",
+            payload: { note: "Updated idea v2" },
+          },
+        ],
+      }),
+    }),
+    env
+  );
+
+  // Attempt STALE write at T12 -> must NOT overwrite T15
+  await handleRequest(
+    new Request("https://bridge.example/sync", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${auth1.session_token}`,
+      },
+      body: JSON.stringify({
+        items: [
+          {
+            collection: "ideas",
+            item_id: "idea-1",
+            updated_at: "2026-12-18T10:12:00.000Z",
+            payload: { note: "Stale overwrite attempt" },
+          },
+        ],
+      }),
+    }),
+    env
+  );
+
+  const getSync1 = await handleRequest(
+    new Request("https://bridge.example/sync?collection=ideas", {
+      headers: { Authorization: `Bearer ${auth1.session_token}` },
+    }),
+    env
+  );
+  assert.equal(getSync1.status, 200);
+  const sync1Data = await getSync1.json();
+  assert.equal(sync1Data.items.length, 1);
+  assert.equal(sync1Data.items[0].payload.note, "Updated idea v2");
+
+  // Account 2 cannot see Account 1's items
+  const getSync2 = await handleRequest(
+    new Request("https://bridge.example/sync", {
+      headers: { Authorization: `Bearer ${auth2.session_token}` },
+    }),
+    env
+  );
+  assert.equal((await getSync2.json()).items.length, 0);
+
+  // Check /me counts
+  const meRes = await handleRequest(
+    new Request("https://bridge.example/me", {
+      headers: { Authorization: `Bearer ${auth1.session_token}` },
+    }),
+    env
+  );
+  assert.equal(meRes.status, 200);
+  const meJson = await meRes.json();
+  assert.equal(meJson.counts.ideas, 1);
+  assert.equal(meJson.counts.liked, 1);
+  assert.equal(meJson.total_items, 2);
+
+  // Delete tombstone at T20
+  await handleRequest(
+    new Request("https://bridge.example/sync", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${auth1.session_token}`,
+      },
+      body: JSON.stringify({
+        items: [
+          {
+            collection: "liked",
+            item_id: "yt-abc",
+            updated_at: "2026-12-18T10:20:00.000Z",
+            deleted: true,
+          },
+        ],
+      }),
+    }),
+    env
+  );
+  const meAfterDel = await (
+    await handleRequest(
+      new Request("https://bridge.example/me", {
+        headers: { Authorization: `Bearer ${auth1.session_token}` },
+      }),
+      env
+    )
+  ).json();
+  assert.equal(meAfterDel.counts.liked, 0);
+
+  // DELETE /account deletes user 1 only (even if client passes fake user_id of user 2)
+  const delAcc1 = await handleRequest(
+    new Request(`https://bridge.example/account?user_id=${encodeURIComponent(auth2.user.id)}`, {
+      method: "DELETE",
+      headers: {
+        Authorization: `Bearer ${auth1.session_token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ user_id: auth2.user.id, email: auth2.user.email }),
+    }),
+    env
+  );
+  assert.equal(delAcc1.status, 200);
+  assert.ok(db.batchCalls >= 1);
+  assert.equal(db.users.has(auth1.user.id), false);
+  assert.equal(db.users.has(auth2.user.id), true);
+
+  // Deleted user token immediately fails
+  const meAfterDelete = await handleRequest(
+    new Request("https://bridge.example/me", {
+      headers: { Authorization: `Bearer ${auth1.session_token}` },
+    }),
+    env
+  );
+  assert.equal(meAfterDelete.status, 401);
+
+  // Logout deletes session 2
+  const logoutRes = await handleRequest(
+    new Request("https://bridge.example/auth/logout", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${auth2.session_token}` },
+    }),
+    env
+  );
+  assert.equal(logoutRes.status, 200);
+  const meAfterLogout = await handleRequest(
+    new Request("https://bridge.example/me", {
+      headers: { Authorization: `Bearer ${auth2.session_token}` },
+    }),
+    env
+  );
+  assert.equal(meAfterLogout.status, 401);
+});
+
+test("POST /ai/gemini enforces auth and streams response when authenticated", async () => {
+  _resetTestState();
+  const rsa = await createTestRsaIdentity("kid-ai");
+  let seenApiKeyHeader = "";
+  const { env, fetchImpl, getGeminiFetchCount } = createEnvAndFetch([rsa.publicJwk], {}, (_url, init) => {
+    seenApiKeyHeader = init.headers["x-goog-api-key"];
+    return new Response('data: {"candidates":[{"content":{"parts":[{"text":"Tom tat xong"}]}}]}\n\n', {
+      status: 200,
+      headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+    });
+  });
+
+  // Unauthenticated blocked
+  const unauthRes = await handleRequest(
+    new Request("https://bridge.example/ai/gemini", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt: "Tom tat", mode: "fast" }),
+    }),
+    env,
+    { fetchImpl }
+  );
+  assert.equal(unauthRes.status, 401);
+  assert.equal(getGeminiFetchCount(), 0);
+
+  // Sign in cleanly
+  const nowSec = Math.floor(Date.now() / 1000);
+  const idToken = await signJwt(
+    rsa.keyPair.privateKey,
+    { alg: "RS256", kid: "kid-ai" },
+    {
+      iss: "https://accounts.google.com",
+      aud: "desktop-client-id.apps.googleusercontent.com",
+      sub: "sub-ai-user",
+      email: "aiuser@gmail.com",
+      email_verified: true,
+      exp: nowSec + 3600,
+    }
+  );
+  const authJson = await (
+    await handleRequest(
+      new Request("https://bridge.example/auth/google", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id_token: idToken }),
+      }),
+      env,
+      { fetchImpl }
+    )
+  ).json();
+
+  const aiRes = await handleRequest(
+    new Request("https://bridge.example/ai/gemini", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${authJson.session_token}`,
+      },
+      body: JSON.stringify({ prompt: "Tom tat noi dung", mode: "deep" }),
+    }),
+    env,
+    { fetchImpl }
+  );
+  assert.equal(aiRes.status, 200);
+  assert.equal(seenApiKeyHeader, "test-gemini-secret-value");
+  const streamText = await aiRes.text();
+  assert.match(streamText, /Tom tat xong/);
+});

@@ -6,3 +6,12 @@ compatibility_date = "2025-05-01"
 binding = "DB"
 database_name = "pineplay-bridge-db"
 database_id = "DAN_DATABASE_ID_VAO_DAY"
+
+# Cau hinh bien moi truong (Vars) tren Cloudflare Dashboard -> Settings -> Variables and Secrets:
+# [vars]
+# GOOGLE_CLIENT_IDS = "<GOOGLE_DESKTOP_CLIENT_ID>.apps.googleusercontent.com"
+# GEMINI_MODEL_FAST = "gemini-2.5-flash"
+# GEMINI_MODEL_DEEP = "gemini-2.5-pro"
+#
+# Cau hinh Secret (chi luu trong Cloudflare Secret, khong commit vao Git):
+# npx wrangler secret put GEMINI_API_KEY

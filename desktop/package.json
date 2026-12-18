@@ -1,0 +1,66 @@
+{
+  "name": "pineplay-pc",
+  "version": "1.0.0",
+  "description": "PinePlay PC — Khong gian sang tao va giai tri OLED Dark khong quang cao",
+  "main": "src/main/main.js",
+  "author": "PinePlay",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test tests/desktop.test.mjs",
+    "build": "electron-builder --win nsis portable --x64"
+  },
+  "dependencies": {
+    "ffmpeg-static": "^5.2.0"
+  },
+  "devDependencies": {
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.pineplay.pc",
+    "productName": "PinePlay PC",
+    "asar": true,
+    "asarUnpack": [
+      "**/ffmpeg-static/**"
+    ],
+    "files": [
+      "package.json",
+      "src/**/*",
+      "assets/**/*"
+    ],
+    "directories": {
+      "output": "dist",
+      "buildResources": "assets"
+    },
+    "win": {
+      "icon": "assets/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "PinePlay PC",
+      "artifactName": "PinePlay-PC-Setup.exe"
+    },
+    "portable": {
+      "artifactName": "PinePlay-PC-Portable.exe"
+    }
+  }
+}

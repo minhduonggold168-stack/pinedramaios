@@ -1,72 +1,45 @@
 # PinePlay Bridge (Cloudflare Workers + D1, 0$ không cần R2)
 
-Trạm điều phối siêu nhẹ giữ URL động (`trycloudflare.com`) của máy chủ Windows `PineVault` trong bảng `app_config` trên Cloudflare D1 (`$0`, không cần thẻ quốc tế, **không đụng vào `vault-worker/` hay R2**).
+Trạm điều phối Cloud Google + đồng bộ đa tài khoản trên Cloudflare D1 (`$0`, không cần thẻ quốc tế, **không đụng vào `vault-worker/` hay R2**). Không còn dùng PC làm trạm lưu trữ.
 
 > [!WARNING]
-> **Tuyệt đối KHÔNG kết nối thẳng thư mục gốc của repo `pinedramaios` vào luồng tạo Worker trên web Cloudflare.** Việc kết nối thẳng repo gốc có thể kích hoạt cấu hình R2 của `vault-worker/`. Chỉ triển khai riêng thư mục `bridge/` này.
+> **Tuyệt đối KHÔNG kết nối thẳng thư mục gốc của repo `pinedramaios` vào luồng tạo Worker trên web Cloudflare.** Chỉ triển khai riêng thư mục `bridge/` (hoặc copy-paste trực tiếp file `bridge/worker.js` và `bridge/schema.sql`).
 
 ---
 
-## Cách 1: Triển khai nhanh trên PowerShell (`npx wrangler`)
+## Biến & Secret cần cấu hình trên Cloudflare
 
-Yêu cầu máy Windows đã cài Node.js (`npx`). Mở PowerShell ngay tại thư mục `bridge/`:
+1. **D1 Binding:** Variable name **`DB`**, trỏ tới `pineplay-bridge-db`.
+2. **Environment Variable (Plaintext):** **`GOOGLE_CLIENT_IDS`** = danh sách Client ID được phép đăng nhập (tách bằng dấu phẩy, ví dụ `xxxx.apps.googleusercontent.com`).
+3. **Secret (Encrypted):** **`GEMINI_API_KEY`** = khóa Google AI Studio (chỉ bắt buộc nếu muốn dùng trợ lý AI qua proxy Worker; người dùng cũng có thể tự gắn khóa cá nhân trong Cài đặt ứng dụng).
+4. *(Tùy chọn)* **`GEMINI_MODEL_FAST`** (mặc định `gemini-2.5-flash`) và **`GEMINI_MODEL_DEEP`** (mặc định `gemini-2.5-pro`).
+
+---
+
+## Cách 1: Dán trực tiếp trên Web Dashboard Cloudflare (Khuyên dùng)
+
+1. Mở **Storage & Databases → D1 SQL Database → `pineplay-bridge-db` → Console**.
+2. Dán toàn bộ nội dung file `bridge/schema.sql` rồi bấm **Execute** để bổ sung bảng `users`, `sessions`, `user_sync_items` (giữ nguyên `app_config`).
+3. Quay lại Worker **`pineplay-bridge` → Edit code**, xóa hết mã cũ và dán đè toàn bộ nội dung file `bridge/worker.js` mới rồi bấm **Deploy**.
+4. Vào **Settings → Variables and Secrets → Add**:
+   - Thêm biến thường **`GOOGLE_CLIENT_IDS`** (nhập Google Desktop OAuth Client ID của bạn).
+   - Thêm Secret **`GEMINI_API_KEY`** (nếu muốn chia sẻ proxy Gemini cho tài khoản đăng nhập).
+
+---
+
+## Cách 2: Triển khai bằng `npx wrangler`
 
 ```powershell
 cd bridge
 npx wrangler login
-npx wrangler d1 create pineplay-bridge-db
-```
-
-1. Copy giá trị `database_id` vừa tạo và dán vào file `bridge/wrangler.toml` thay cho `"DAN_DATABASE_ID_VAO_DAY"`.
-2. Khởi tạo bảng D1 từ xa:
-
-```powershell
 npx wrangler d1 execute pineplay-bridge-db --remote --file=./schema.sql
-```
-
-3. Tạo secret `ADMIN_TOKEN` (chuỗi ngẫu nhiên dài tự chọn — ghi nhớ để nhập vào `scripts/pinevault.local.ps1`):
-
-```powershell
-npx wrangler secret put ADMIN_TOKEN
-```
-
-4. Deploy Worker:
-
-```powershell
+npx wrangler secret put GEMINI_API_KEY
 npx wrangler deploy
 ```
 
 ---
 
-## Cách 2: Triển khai trực tiếp trên Web Dashboard Cloudflare (Không cần Node.js)
-
-1. Vào **Cloudflare Dashboard → Workers & Pages → Create → Create Worker** (chọn **Start with Hello World!**, đặt tên `pineplay-bridge` — không gắn Git repo).
-2. Bấm **Edit code**, xóa code mẫu và dán toàn bộ nội dung file `bridge/worker.js` vào rồi bấm **Deploy**.
-3. Vào **Storage & Databases → D1 SQL Database → Create** tạo database tên `pineplay-bridge-db`.
-4. Mở tab **Console** của D1 vừa tạo, dán nội dung `bridge/schema.sql` và bấm **Execute**:
-   ```sql
-   CREATE TABLE IF NOT EXISTS app_config (
-     key TEXT PRIMARY KEY,
-     value TEXT NOT NULL,
-     updated_at TEXT NOT NULL
-   );
-   ```
-5. Quay lại Worker `pineplay-bridge` → **Settings → Bindings → Add**:
-   - Chọn **D1 Database**, Variable name: **`DB`**, chọn **`pineplay-bridge-db`**.
-6. Vẫn trong **Settings → Variables and Secrets → Add**:
-   - Chọn type **Secret**, Name: **`ADMIN_TOKEN`**, nhập mật khẩu bí mật của bạn rồi **Deploy/Save**.
-
----
-
 ## Kiểm tra nhanh sau khi Deploy
 
-- `GET https://pineplay-bridge.<subdomain>.workers.dev/health` → `{"ok":true}`
-- `GET https://pineplay-bridge.<subdomain>.workers.dev/config` → `{"vault_url":"","updated_at":null}`
-
-Sau đó:
-1. Tạo file cục bộ `scripts/pinevault.local.ps1` (đã nằm trong `.gitignore`, không bị push lên Git):
-   ```powershell
-   $env:PINEPLAY_BRIDGE_URL = "https://pineplay-bridge.<subdomain>.workers.dev/config"
-   $env:PINEPLAY_ADMIN_TOKEN = "<TOKEN_BAN_DA_DAT_O_TREN>"
-   ```
-2. Điền `BRIDGE_CONFIG_URL` vào `ios/PineShield/AppConfig.swift` và `docs/app.js` rồi commit để app iOS và trang GitHub Pages tự lấy URL máy chủ mới nhất.
+- `GET https://pineplay-bridge.minhduonggold168.workers.dev/health` → `{"ok":true,"auth_mode":"cloud-google"}`
+- `GET https://pineplay-bridge.minhduonggold168.workers.dev/config` → trả JSON trạng thái `cloud-google` (chỉ đọc).

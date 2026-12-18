@@ -1,0 +1,1182 @@
+(() => {
+  "use strict";
+
+  const state = {
+    route: "youtube",
+    accounts: [],
+    activeAccount: null,
+    settings: {},
+    unreadCounts: { facebook: 0, messenger: 0, discord: 0 },
+    hasAiCredential: false,
+    downloads: [],
+    studioClips: [],
+    selectedClipPath: "",
+    studioMasks: [],
+    spotlightHits: [],
+    spotlightIdx: 0,
+    activeDownloadJobId: "",
+    drawerOpen: false,
+    drawerPinned: false,
+    sidebarExpanded: false,
+    accountMenuOpen: false,
+    spotlightOpen: false,
+    modalOpen: false,
+    focusMode: false,
+    hasActiveMedia: false,
+    lastRawExcerpt: "",
+    recorder: null,
+    recordingStream: null,
+    recordedChunks: [],
+    recordingTimer: null,
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function showToast(msg) {
+    const el = $("toast");
+    el.textContent = String(msg || "");
+    el.classList.remove("hidden");
+    clearTimeout(showToast._timer);
+    showToast._timer = setTimeout(() => el.classList.add("hidden"), 2800);
+  }
+
+  function syncOverlayToMain() {
+    document.body.classList.toggle("sidebar-expanded", state.sidebarExpanded);
+    document.body.classList.toggle("drawer-open", state.drawerOpen);
+    document.body.classList.toggle("focus-mode", state.focusMode);
+
+    window.pineplay.setUiOverlay({
+      sidebarExpanded: state.sidebarExpanded,
+      drawerOpen: state.drawerOpen,
+      spotlightOpen: state.spotlightOpen,
+      accountMenuOpen: state.accountMenuOpen,
+      modalOpen: state.modalOpen,
+      focusMode: state.focusMode,
+      hasActiveMedia: state.hasActiveMedia,
+    });
+  }
+
+  function formatDuration(sec) {
+    const total = Math.max(0, Math.floor(Number(sec || 0)));
+    const m = Math.floor(total / 60);
+    const s = total % 60;
+    return `${m}:${String(s).padStart(2, "0")}`;
+  }
+
+  function formatBytes(bytes) {
+    const mb = Number(bytes || 0) / (1024 * 1024);
+    if (mb >= 1024) return `${(mb / 1024).toFixed(2)} GB`;
+    return `${mb.toFixed(1)} MB`;
+  }
+
+  function speakVietnamese(text) {
+    if (!text || typeof window.speechSynthesis === "undefined") return;
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(String(text).slice(0, 1200));
+    const voices = window.speechSynthesis.getVoices();
+    const viVoice = voices.find((v) => String(v.lang || "").toLowerCase().startsWith("vi"));
+    if (viVoice) utter.voice = viVoice;
+    utter.lang = "vi-VN";
+    utter.rate = 1.05;
+    $("drawerSpeakBtn").classList.add("hidden");
+    $("drawerStopSpeakBtn").classList.remove("hidden");
+    utter.onend = () => {
+      $("drawerSpeakBtn").classList.remove("hidden");
+      $("drawerStopSpeakBtn").classList.add("hidden");
+    };
+    utter.onerror = utter.onend;
+    window.speechSynthesis.speak(utter);
+  }
+
+  function stopSpeaking() {
+    if (typeof window.speechSynthesis !== "undefined") {
+      window.speechSynthesis.cancel();
+    }
+    $("drawerSpeakBtn").classList.remove("hidden");
+    $("drawerStopSpeakBtn").classList.add("hidden");
+  }
+
+  function openDrawer(metaLabel = "") {
+    state.drawerOpen = true;
+    $("aiDrawer").classList.add("open");
+    $("aiDoneDot").classList.add("hidden");
+    if (metaLabel) $("drawerMetaLabel").textContent = metaLabel;
+    syncOverlayToMain();
+  }
+
+  function closeDrawer(force = false) {
+    if (!force && state.drawerPinned) return;
+    state.drawerOpen = false;
+    $("aiDrawer").classList.remove("open");
+    syncOverlayToMain();
+  }
+
+  function closeTransientPopups() {
+    let changed = false;
+    if (state.spotlightOpen) {
+      state.spotlightOpen = false;
+      $("spotlightDropdown").classList.add("hidden");
+      changed = true;
+    }
+    if (state.accountMenuOpen) {
+      state.accountMenuOpen = false;
+      $("accountDropdown").classList.add("hidden");
+      changed = true;
+    }
+    if (changed) syncOverlayToMain();
+  }
+
+  function updateSidebarNavActive() {
+    document.querySelectorAll(".nav-item[data-route]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.route === state.route);
+    });
+    const isTool = ["adblock", "downloads", "studio", "scripts", "calendar", "settings"].includes(state.route);
+    $("toolViewport").classList.toggle("hidden", !isTool);
+    document.querySelectorAll(".tool-view").forEach((sec) => {
+      sec.classList.toggle("hidden", sec.id !== `view-${state.route}`);
+    });
+  }
+
+  async function navigate(routeId, url = "") {
+    closeTransientPopups();
+    state.route = routeId;
+    updateSidebarNavActive();
+    await window.pineplay.switchPlatform(routeId, url);
+    if (routeId === "downloads") await refreshDownloadsList();
+    if (routeId === "studio") await refreshStudioClips();
+    if (routeId === "scripts") await refreshScriptsView();
+    if (routeId === "calendar") await refreshCalendarView();
+    if (routeId === "settings") await refreshStorageStats();
+  }
+
+  function renderAccountHeaderAndList() {
+    const active = state.activeAccount;
+    const tag = active ? active.shortTag || "G1" : "Đăng nhập";
+    $("accountShortLabel").textContent = tag;
+
+    const topAdblock = $("topAdblockBtn");
+    topAdblock.classList.toggle("active", state.settings.adblockEnabled !== false);
+
+    // Popover menu
+    const dd = $("accountDropdown");
+    const accRows = state.accounts
+      .map(
+        (acc) => `
+        <div class="acc-row ${acc.isActive ? "active" : ""}" data-switch-id="${acc.id}">
+          <div style="min-width:0;">
+            <div style="font-weight:500; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${acc.shortTag} · ${acc.name || acc.email}</div>
+            <div class="muted" style="font-size:11px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${acc.email}</div>
+          </div>
+          <span>${acc.isActive ? "✓" : ""}</span>
+        </div>`
+      )
+      .join("");
+
+    dd.innerHTML = `
+      <div style="padding:4px 8px 6px; font-weight:600; font-size:12px;">Tài khoản Google</div>
+      ${accRows || '<div class="muted" style="padding:6px 8px;">Chưa đăng nhập tài khoản Google nào.</div>'}
+      <div class="nav-divider"></div>
+      <div class="acc-row" id="ddAddAccBtn"><span>+ Thêm tài khoản Google</span></div>
+      ${active ? '<div class="acc-row" id="ddSyncNowBtn"><span>↻ Đồng bộ ngay</span></div>' : ""}
+      ${active ? '<div class="acc-row" id="ddLogoutBtn"><span>Đăng xuất tài khoản này</span></div>' : ""}
+    `;
+
+    dd.querySelectorAll("[data-switch-id]").forEach((el) => {
+      el.addEventListener("click", async () => {
+        closeTransientPopups();
+        await window.pineplay.switchGoogleAccount(el.dataset.switchId);
+        showToast("Đã chuyển tài khoản Google.");
+      });
+    });
+    const addBtn = $("ddAddAccBtn");
+    if (addBtn) {
+      addBtn.addEventListener("click", async () => {
+        closeTransientPopups();
+        try {
+          await window.pineplay.addGoogleAccount();
+          showToast("Đã thêm và đồng bộ tài khoản Google.");
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+    }
+    const syncBtn = $("ddSyncNowBtn");
+    if (syncBtn) {
+      syncBtn.addEventListener("click", async () => {
+        closeTransientPopups();
+        try {
+          await window.pineplay.syncNow();
+          showToast("Đã đồng bộ dữ liệu lên đám mây.");
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+    }
+    const logoutBtn = $("ddLogoutBtn");
+    if (logoutBtn) {
+      logoutBtn.addEventListener("click", async () => {
+        closeTransientPopups();
+        await window.pineplay.logoutAccount();
+        showToast("Đã đăng xuất.");
+      });
+    }
+
+    // Settings account list
+    const setList = $("settingsAccountList");
+    if (setList) {
+      setList.innerHTML =
+        state.accounts
+          .map(
+            (a) => `
+          <div class="row-between" style="padding:6px 0; border-bottom:1px solid var(--border-subtle);">
+            <div><strong>${a.shortTag} · ${a.name || a.email}</strong> <span class="muted">(${a.email})</span></div>
+            <button data-set-switch="${a.id}">${a.isActive ? "Đang dùng" : "Chuyển"}</button>
+          </div>`
+          )
+          .join("") || '<div class="muted">Chưa đăng nhập Google. Bạn vẫn có thể xem và tải video bình thường.</div>';
+      setList.querySelectorAll("[data-set-switch]").forEach((btn) => {
+        btn.addEventListener("click", () => window.pineplay.switchGoogleAccount(btn.dataset.setSwitch));
+      });
+    }
+  }
+
+  function applySettingsToInputs() {
+    const s = state.settings || {};
+    $("abMainToggle").checked = s.adblockEnabled !== false;
+    $("abFbToggle").checked = s.hideFacebookSponsored !== false;
+    $("abDiscordToggle").checked = s.cleanDiscordPromo !== false;
+
+    $("setAiMode").value = s.aiMode || "fast";
+    $("drawerModeSelect").value = s.aiMode || "fast";
+    $("setWakeWord").checked = Boolean(s.wakeWordEnabled);
+    $("setAutoStart").checked = Boolean(s.autoStartWindows);
+    $("setAutoSleep").checked = s.autoSleepTabs !== false;
+    $("setLightMode").checked = Boolean(s.lightMode);
+    $("setMediaDir").value = s.mediaBaseDir || "";
+    $("setWhisperBin").value = s.whisperBinaryPath || "";
+    $("setWhisperModel").value = s.whisperModelPath || "";
+    $("setGoogleClientId").value = s.googleClientIdOverride || "";
+    $("setGeminiKey").placeholder = s.hasPersonalGeminiKey
+      ? "Đã lưu khóa cá nhân (nhập mới để thay đổi)..."
+      : "Nhập khóa Google AI Studio cá nhân...";
+  }
+
+  function updateUnreadBadges() {
+    for (const key of ["facebook", "messenger", "discord"]) {
+      const el = $(`badge-${key}`);
+      if (!el) continue;
+      const count = Number(state.unreadCounts[key] || 0);
+      el.textContent = count > 99 ? "99+" : String(count);
+      el.classList.toggle("hidden", count <= 0);
+    }
+  }
+
+  function renderSpotlight(hits) {
+    state.spotlightHits = hits || [];
+    state.spotlightIdx = 0;
+    const dd = $("spotlightDropdown");
+    if (state.spotlightHits.length === 0) {
+      closeTransientPopups();
+      return;
+    }
+    state.spotlightOpen = true;
+    state.accountMenuOpen = false;
+    $("accountDropdown").classList.add("hidden");
+    dd.classList.remove("hidden");
+
+    dd.innerHTML = state.spotlightHits
+      .map(
+        (hit, i) => `
+      <div class="spotlight-item ${i === state.spotlightIdx ? "selected" : ""}" data-spot-idx="${i}">
+        <div style="min-width:0;">
+          <div style="font-weight:500; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${hit.title}</div>
+          <div class="muted" style="font-size:11px;">${hit.subtitle || ""}</div>
+        </div>
+        <span class="spotlight-badge">${hit.badge || hit.platform}</span>
+      </div>`
+      )
+      .join("");
+
+    dd.querySelectorAll("[data-spot-idx]").forEach((row) => {
+      row.addEventListener("click", () => selectSpotlightHit(Number(row.dataset.spotIdx)));
+    });
+    syncOverlayToMain();
+  }
+
+  async function selectSpotlightHit(index) {
+    const hit = state.spotlightHits[index];
+    closeTransientPopups();
+    if (!hit) return;
+    if (hit.toolRoute) {
+      await navigate(hit.toolRoute);
+    } else if (hit.actionPlatform) {
+      await navigate(hit.actionPlatform);
+    } else if (hit.platform && hit.url) {
+      await navigate(hit.platform, hit.url);
+    }
+  }
+
+  function handleAiResultPayload(res) {
+    if (!res) return;
+    if (res.spotlightResults) {
+      renderSpotlight(res.spotlightResults);
+      return;
+    }
+    if (res.rawExcerpt) state.lastRawExcerpt = res.rawExcerpt;
+    if (res.needsSetup) {
+      $("drawerSendGeminiWebBtn").classList.remove("hidden");
+    } else {
+      $("drawerSendGeminiWebBtn").classList.add("hidden");
+    }
+    if (res.text) {
+      $("drawerResultText").value = res.text;
+    }
+    if (res.openDrawer) {
+      const metaText = res.meta && res.meta.title ? res.meta.title : "Kết quả từ Trợ lý";
+      openDrawer(metaText);
+    } else if (res.text) {
+      $("aiDoneDot").classList.remove("hidden");
+      showToast(res.text);
+    }
+    if (res.speakResponse && res.text) {
+      speakVietnamese(res.text);
+    }
+  }
+
+  async function submitTextCommand(rawText, triggerSource = "keyboard") {
+    const text = String(rawText || "").trim();
+    if (!text) return;
+    const mode = $("drawerModeSelect").value || "fast";
+    const res = await window.pineplay.submitCommand({ text, triggerSource, mode });
+    handleAiResultPayload(res);
+  }
+
+  async function toggleVoiceRecording() {
+    if (state.recorder && state.recorder.state === "recording") {
+      clearTimeout(state.recordingTimer);
+      state.recorder.stop();
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      state.recordingStream = stream;
+      state.recordedChunks = [];
+      const rec = new MediaRecorder(stream);
+      state.recorder = rec;
+      $("micBtn").classList.add("recording");
+      showToast("Đang nghe... bấm lại mic hoặc Ctrl+Space để gửi");
+
+      rec.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) state.recordedChunks.push(ev.data);
+      };
+      rec.onstop = async () => {
+        $("micBtn").classList.remove("recording");
+        stream.getTracks().forEach((t) => t.stop());
+        const blob = new Blob(state.recordedChunks, { type: rec.mimeType || "audio/webm" });
+        if (blob.size < 400) return;
+        const base64 = await new Promise((resolve) => {
+          const reader = new FileReader();
+          reader.onloadend = () => {
+            const parts = String(reader.result || "").split(",");
+            resolve(parts[1] || "");
+          };
+          reader.readAsDataURL(blob);
+        });
+        if (!base64) return;
+        const res = await window.pineplay.submitCommand({
+          audio: { data: base64, mimeType: blob.type || "audio/webm" },
+          triggerSource: "voice",
+          mode: $("drawerModeSelect").value || "fast",
+        });
+        handleAiResultPayload(res);
+      };
+
+      rec.start();
+      state.recordingTimer = setTimeout(() => {
+        if (rec.state === "recording") rec.stop();
+      }, 9500);
+    } catch {
+      $("micBtn").classList.remove("recording");
+      showToast("Không truy cập được micro trên máy. Hãy gõ lệnh trực tiếp vào ô trên.");
+    }
+  }
+
+  // --- Downloads ---
+  async function refreshDownloadsList() {
+    state.downloads = await window.pineplay.listDownloads();
+    const listEl = $("downloadsList");
+    listEl.innerHTML =
+      state.downloads
+        .map(
+          (item) => `
+      <div class="row-between" style="padding:10px 0; border-bottom:1px solid var(--border-subtle);">
+        <div style="min-width:0;">
+          <div style="font-weight:500; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${item.title}</div>
+          <div class="muted">${formatBytes(item.sizeBytes)} · ${item.ext}</div>
+        </div>
+        <div class="row">
+          <button data-dl-play="${item.filePath}" data-dl-title="${item.title}">Phát</button>
+          <button data-dl-pip="${item.filePath}" data-dl-title="${item.title}">Cửa sổ nổi</button>
+          <button data-dl-studio="${item.filePath}">Studio</button>
+          <button class="danger" data-dl-del="${item.filePath}">Xóa</button>
+        </div>
+      </div>`
+        )
+        .join("") || '<div class="muted">Chưa có tệp tải về nào.</div>';
+
+    listEl.querySelectorAll("[data-dl-play]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        $("offlinePlayerCard").classList.remove("hidden");
+        $("offlinePlayerTitle").textContent = btn.dataset.dlTitle;
+        const v = $("offlinePlayerEl");
+        v.src = "file:///" + btn.dataset.dlPlay.replace(/\\/g, "/");
+        v.dataset.currentPath = btn.dataset.dlPlay;
+        v.play().catch(() => null);
+      });
+    });
+    listEl.querySelectorAll("[data-dl-pip]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        window.pineplay.togglePiP({ filePath: btn.dataset.dlPip, title: btn.dataset.dlTitle });
+      });
+    });
+    listEl.querySelectorAll("[data-dl-studio]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        state.selectedClipPath = btn.dataset.dlStudio;
+        await navigate("studio");
+        loadStudioClip(btn.dataset.dlStudio);
+      });
+    });
+    listEl.querySelectorAll("[data-dl-del]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await window.pineplay.deleteDownload(btn.dataset.dlDel);
+        await refreshDownloadsList();
+      });
+    });
+  }
+
+  // --- Studio ---
+  async function refreshStudioClips() {
+    state.studioClips = await window.pineplay.listStudioClips();
+    const el = $("studioClipList");
+    el.innerHTML =
+      state.studioClips
+        .map(
+          (clip) => `
+      <div class="clip-item ${clip.filePath === state.selectedClipPath ? "active" : ""}" data-clip-path="${clip.filePath}">
+        <div style="font-weight:500; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${clip.title}</div>
+        <div class="muted" style="font-size:11px;">${clip.folder} · ${formatBytes(clip.sizeBytes)}</div>
+      </div>`
+        )
+        .join("") || '<div class="muted">Thư mục Bản ghi màn hình hiện đang trống.</div>';
+
+    el.querySelectorAll("[data-clip-path]").forEach((item) => {
+      item.addEventListener("click", () => loadStudioClip(item.dataset.clipPath));
+    });
+  }
+
+  async function loadStudioClip(filePath) {
+    state.selectedClipPath = filePath;
+    $("studioCurrentTitle").textContent = filePath.split(/[\\/]/).pop();
+    const v = $("studioPreviewVideo");
+    v.src = "file:///" + filePath.replace(/\\/g, "/");
+    const info = await window.pineplay.probeVideo(filePath);
+    $("studioStartSec").value = 0;
+    $("studioEndSec").value = info.durationSec ? Math.round(info.durationSec) : 0;
+    await refreshStudioClips();
+  }
+
+  function renderStudioMasks() {
+    const el = $("studioMasksList");
+    if (state.studioMasks.length === 0) {
+      el.innerHTML = '<div class="muted">Chưa thêm vùng che mờ nào.</div>';
+      return;
+    }
+    el.innerHTML = state.studioMasks
+      .map(
+        (m, idx) => `
+      <div class="row" style="margin-bottom:6px; flex-wrap:wrap;">
+        <span class="muted">Vùng ${idx + 1}:</span>
+        <input type="number" step="0.05" min="0" max="0.95" value="${m.x}" data-m="${idx}:x" title="Vị trí ngang (0-1)" style="width:68px;" />
+        <input type="number" step="0.05" min="0" max="0.95" value="${m.y}" data-m="${idx}:y" title="Vị trí dọc (0-1)" style="width:68px;" />
+        <input type="number" step="0.05" min="0.05" max="1" value="${m.w}" data-m="${idx}:w" title="Chiều rộng (0-1)" style="width:68px;" />
+        <input type="number" step="0.05" min="0.05" max="1" value="${m.h}" data-m="${idx}:h" title="Chiều cao (0-1)" style="width:68px;" />
+        <input type="number" min="0" value="${m.startSec}" data-m="${idx}:startSec" title="Từ giây" style="width:66px;" />
+        <input type="number" min="0.5" value="${m.endSec}" data-m="${idx}:endSec" title="Đến giây" style="width:66px;" />
+        <button data-del-mask="${idx}" class="danger">Xóa</button>
+      </div>`
+      )
+      .join("");
+
+    el.querySelectorAll("[data-m]").forEach((inp) => {
+      inp.addEventListener("change", () => {
+        const [idxStr, field] = inp.dataset.m.split(":");
+        state.studioMasks[Number(idxStr)][field] = Number(inp.value || 0);
+      });
+    });
+    el.querySelectorAll("[data-del-mask]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.studioMasks.splice(Number(btn.dataset.delMask), 1);
+        renderStudioMasks();
+      });
+    });
+  }
+
+  // --- Scripts & Snippets ---
+  async function refreshScriptsView() {
+    const projects = await window.pineplay.getSyncItems("projects");
+    $("projectsList").innerHTML =
+      projects
+        .map(
+          (p) => `
+      <div class="row-between" style="padding:7px 0; border-bottom:1px solid var(--border-subtle);">
+        <div><strong>${p.payload.title || "Dự án"}</strong></div>
+        <div class="row">
+          <button data-proj-load="${p.item_id}">Mở</button>
+          <button class="danger" data-proj-del="${p.item_id}">Xóa</button>
+        </div>
+      </div>`
+        )
+        .join("") || '<div class="muted">Chưa có dự án nào được lưu.</div>';
+
+    $("projectsList")
+      .querySelectorAll("[data-proj-load]")
+      .forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const hit = projects.find((x) => x.item_id === btn.dataset.projLoad);
+          if (!hit) return;
+          $("projTitle").value = hit.payload.title || "";
+          $("projCharacters").value = hit.payload.characters || "";
+          $("projSetting").value = hit.payload.setting || "";
+          $("projStyle").value = hit.payload.style || "";
+          $("projScenes").value = hit.payload.scenes || "";
+        });
+      });
+    $("projectsList")
+      .querySelectorAll("[data-proj-del]")
+      .forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          await window.pineplay.saveSyncItem("projects", btn.dataset.projDel, {}, true);
+          await refreshScriptsView();
+        });
+      });
+
+    const snippets = await window.pineplay.getSyncItems("snippets");
+    $("snippetsList").innerHTML =
+      snippets
+        .map(
+          (s) => `
+      <div class="row-between" style="padding:6px 0; border-bottom:1px solid var(--border-subtle);">
+        <div style="min-width:0;"><strong>${s.payload.title}</strong><div class="muted">${s.payload.text}</div></div>
+        <div class="row">
+          <button data-snip-copy="${encodeURIComponent(s.payload.text || "")}">Chép</button>
+          <button class="danger" data-snip-del="${s.item_id}">Xóa</button>
+        </div>
+      </div>`
+        )
+        .join("") || '<div class="muted">Chưa có mẫu dán nhanh nào.</div>';
+
+    $("snippetsList")
+      .querySelectorAll("[data-snip-copy]")
+      .forEach((btn) => {
+        btn.addEventListener("click", () => {
+          navigator.clipboard.writeText(decodeURIComponent(btn.dataset.snipCopy));
+          showToast("Đã sao chép mẫu dán nhanh.");
+        });
+      });
+    $("snippetsList")
+      .querySelectorAll("[data-snip-del]")
+      .forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          await window.pineplay.saveSyncItem("snippets", btn.dataset.snipDel, {}, true);
+          await refreshScriptsView();
+        });
+      });
+  }
+
+  // --- Calendar Kanban & Revenue ---
+  async function refreshCalendarView() {
+    const items = await window.pineplay.getSyncItems("calendar");
+    const stages = [
+      { key: "idea", title: "Ý tưởng", next: "editing" },
+      { key: "editing", title: "Đang dựng", next: "ready" },
+      { key: "ready", title: "Chờ đăng", next: "published" },
+      { key: "published", title: "Đã đăng", next: "idea" },
+    ];
+    const cards = items.filter((i) => !i.item_id.startsWith("rev_"));
+    const revs = items.filter((i) => i.item_id.startsWith("rev_"));
+
+    $("kanbanBoard").innerHTML = stages
+      .map((st) => {
+        const list = cards.filter((c) => (c.payload.stage || "idea") === st.key);
+        return `
+        <div class="kanban-col">
+          <strong>${st.title} (${list.length})</strong>
+          ${list
+            .map(
+              (card) => `
+            <div class="kanban-card">
+              <div style="margin-bottom:6px;">${card.payload.title || "Ý tưởng mới"}</div>
+              <div class="row-between">
+                <button data-kb-next="${card.item_id}" data-next="${st.next}">Chuyển →</button>
+                <button class="danger" data-kb-del="${card.item_id}">×</button>
+              </div>
+            </div>`
+            )
+            .join("")}
+        </div>`;
+      })
+      .join("");
+
+    $("kanbanBoard")
+      .querySelectorAll("[data-kb-next]")
+      .forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const item = cards.find((c) => c.item_id === btn.dataset.kbNext);
+          if (!item) return;
+          await window.pineplay.saveSyncItem(
+            "calendar",
+            item.item_id,
+            { ...item.payload, stage: btn.dataset.next },
+            false
+          );
+          await refreshCalendarView();
+        });
+      });
+    $("kanbanBoard")
+      .querySelectorAll("[data-kb-del]")
+      .forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          await window.pineplay.saveSyncItem("calendar", btn.dataset.kbDel, {}, true);
+          await refreshCalendarView();
+        });
+      });
+
+    $("revenueList").innerHTML =
+      revs
+        .map(
+          (r) =>
+            `<div class="row-between" style="padding:5px 0; border-bottom:1px solid var(--border-subtle);"><span>Tháng ${r.payload.month}: <strong>${r.payload.views}</strong> lượt xem · <strong>${r.payload.money}</strong></span><button class="danger" data-rev-del="${r.item_id}">Xóa</button></div>`
+        )
+        .join("") || "Chưa có số liệu tháng nào.";
+    $("revenueList")
+      .querySelectorAll("[data-rev-del]")
+      .forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          await window.pineplay.saveSyncItem("calendar", btn.dataset.revDel, {}, true);
+          await refreshCalendarView();
+        });
+      });
+  }
+
+  async function refreshStorageStats() {
+    const st = await window.pineplay.getStorageStats();
+    $("storageStatsLabel").textContent = `Đã dùng: ${formatBytes(st.totalBytes)} (Tải về ${formatBytes(
+      st.downloadsBytes
+    )} · Đã xuất ${formatBytes(st.exportsBytes)})`;
+  }
+
+  function wireEvents() {
+    $("winMinBtn").addEventListener("click", () => window.pineplay.windowAction("minimize"));
+    $("winMaxBtn").addEventListener("click", () => window.pineplay.windowAction("maximize"));
+    $("winCloseBtn").addEventListener("click", () => window.pineplay.windowAction("close"));
+
+    const sidebar = $("sidebar");
+    $("toggleSidebarBtn").addEventListener("click", () => {
+      state.sidebarExpanded = !state.sidebarExpanded;
+      sidebar.classList.toggle("expanded", state.sidebarExpanded);
+      syncOverlayToMain();
+    });
+    sidebar.addEventListener("mouseenter", () => {
+      if (!state.sidebarExpanded) {
+        state.sidebarExpanded = true;
+        sidebar.classList.add("expanded");
+        syncOverlayToMain();
+      }
+    });
+    sidebar.addEventListener("mouseleave", () => {
+      if (state.sidebarExpanded) {
+        state.sidebarExpanded = false;
+        sidebar.classList.remove("expanded");
+        syncOverlayToMain();
+      }
+    });
+
+    document.querySelectorAll(".nav-item[data-route]").forEach((btn) => {
+      btn.addEventListener("click", () => navigate(btn.dataset.route));
+    });
+
+    $("topAdblockBtn").addEventListener("click", () => navigate("adblock"));
+    $("topDrawerBtn").addEventListener("click", () => {
+      if (state.drawerOpen) closeDrawer(true);
+      else openDrawer();
+    });
+
+    $("accountSwitchBtn").addEventListener("click", () => {
+      state.accountMenuOpen = !state.accountMenuOpen;
+      state.spotlightOpen = false;
+      $("spotlightDropdown").classList.add("hidden");
+      $("accountDropdown").classList.toggle("hidden", !state.accountMenuOpen);
+      syncOverlayToMain();
+    });
+
+    // Command Bar
+    const cmdInput = $("commandInput");
+    cmdInput.addEventListener("keydown", async (ev) => {
+      if (state.spotlightOpen) {
+        if (ev.key === "ArrowDown") {
+          ev.preventDefault();
+          state.spotlightIdx = (state.spotlightIdx + 1) % Math.max(1, state.spotlightHits.length);
+          renderSpotlight(state.spotlightHits);
+          return;
+        }
+        if (ev.key === "ArrowUp") {
+          ev.preventDefault();
+          state.spotlightIdx =
+            (state.spotlightIdx - 1 + state.spotlightHits.length) % Math.max(1, state.spotlightHits.length);
+          renderSpotlight(state.spotlightHits);
+          return;
+        }
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          await selectSpotlightHit(state.spotlightIdx);
+          return;
+        }
+        if (ev.key === "Escape") {
+          closeTransientPopups();
+          return;
+        }
+      }
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        await submitTextCommand(cmdInput.value, "keyboard");
+      } else if (ev.key === "Escape") {
+        closeDrawer();
+      }
+    });
+
+    $("micBtn").addEventListener("click", () => toggleVoiceRecording());
+
+    // Drawer Controls
+    $("closeDrawerBtn").addEventListener("click", () => closeDrawer(true));
+    $("pinDrawerBtn").addEventListener("click", () => {
+      state.drawerPinned = !state.drawerPinned;
+      $("pinDrawerBtn").style.opacity = state.drawerPinned ? "1" : "0.6";
+      showToast(state.drawerPinned ? "Đã ghim ngăn trợ lý." : "Đã bỏ ghim.");
+    });
+    $("openGeminiWebBtn").addEventListener("click", () => navigate("gemini"));
+    $("drawerSendGeminiWebBtn").addEventListener("click", async () => {
+      const prompt = state.lastRawExcerpt || $("drawerResultText").value;
+      await window.pineplay.handoffToGeminiWeb(prompt);
+      closeDrawer(true);
+    });
+    $("drawerSpeakBtn").addEventListener("click", () => speakVietnamese($("drawerResultText").value));
+    $("drawerStopSpeakBtn").addEventListener("click", () => stopSpeaking());
+    $("drawerCopyBtn").addEventListener("click", () => {
+      navigator.clipboard.writeText($("drawerResultText").value || "");
+      showToast("Đã sao chép.");
+    });
+    $("drawerPushScriptBtn").addEventListener("click", async () => {
+      const content = $("drawerResultText").value || "";
+      $("projScenes").value = content;
+      await navigate("scripts");
+      showToast("Đã chuyển nội dung sang Kịch bản.");
+    });
+    $("drawerFollowupBtn").addEventListener("click", async () => {
+      const q = $("drawerFollowupInput").value.trim();
+      if (!q) return;
+      $("drawerFollowupInput").value = "";
+      const res = await window.pineplay.askFollowUp(
+        q,
+        $("drawerResultText").value,
+        $("drawerModeSelect").value
+      );
+      if (res && res.text) $("drawerResultText").value = res.text;
+    });
+
+    // Global Esc & outside click dismissal
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") {
+        closeTransientPopups();
+        closeDrawer();
+      }
+    });
+    document.addEventListener("click", (ev) => {
+      if (!ev.target.closest(".command-wrap") && !ev.target.closest("#spotlightDropdown")) {
+        if (state.spotlightOpen) closeTransientPopups();
+      }
+      if (!ev.target.closest("#accountSwitchBtn") && !ev.target.closest("#accountDropdown")) {
+        if (state.accountMenuOpen) closeTransientPopups();
+      }
+    });
+
+    // Bottom media bar
+    $("bottomPrevBtn").addEventListener("click", () => window.pineplay.mediaControl("prev"));
+    $("bottomBack10Btn").addEventListener("click", () => window.pineplay.mediaControl("seekRel", -10));
+    $("bottomToggleBtn").addEventListener("click", () => window.pineplay.mediaControl("toggle"));
+    $("bottomFwd10Btn").addEventListener("click", () => window.pineplay.mediaControl("seekRel", 10));
+    $("bottomNextBtn").addEventListener("click", () => window.pineplay.mediaControl("next"));
+    $("bottomPipBtn").addEventListener("click", () => window.pineplay.togglePiP());
+
+    // Adblock single card
+    $("abMainToggle").addEventListener("change", (e) =>
+      window.pineplay.updateSettings({ adblockEnabled: e.target.checked })
+    );
+    $("abFbToggle").addEventListener("change", (e) =>
+      window.pineplay.updateSettings({ hideFacebookSponsored: e.target.checked })
+    );
+    $("abDiscordToggle").addEventListener("change", (e) =>
+      window.pineplay.updateSettings({ cleanDiscordPromo: e.target.checked })
+    );
+
+    // Downloads
+    $("dlStartBtn").addEventListener("click", async () => {
+      const url = $("dlUrlInput").value.trim();
+      const quality = $("dlQualitySelect").value;
+      if (!url) return showToast("Hãy dán đường dẫn video trước.");
+      $("dlProgressWrap").classList.remove("hidden");
+      $("dlStatusText").textContent = "Đang chuẩn bị tải...";
+      try {
+        const res = await window.pineplay.downloadVideo(url, quality);
+        state.activeDownloadJobId = res.jobId || "";
+        $("dlUrlInput").value = "";
+        await refreshDownloadsList();
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        $("dlProgressWrap").classList.add("hidden");
+      }
+    });
+    $("dlCancelBtn").addEventListener("click", () => {
+      if (state.activeDownloadJobId) window.pineplay.cancelDownload(state.activeDownloadJobId);
+    });
+    $("dlOpenFolderBtn").addEventListener("click", () => window.pineplay.openFolder("downloads"));
+    $("offlineCloseBtn").addEventListener("click", () => {
+      $("offlinePlayerEl").pause();
+      $("offlinePlayerCard").classList.add("hidden");
+    });
+    $("offlinePipBtn").addEventListener("click", () => {
+      window.pineplay.togglePiP({
+        filePath: $("offlinePlayerEl").dataset.currentPath || "",
+        title: $("offlinePlayerTitle").textContent,
+      });
+    });
+
+    // Studio
+    $("studioOpenExportDirBtn").addEventListener("click", () => window.pineplay.openFolder("exports"));
+    $("studioPickFileBtn").addEventListener("click", async () => {
+      const p = await window.pineplay.pickFile([{ name: "Video", extensions: ["mp4", "mov", "mkv", "webm"] }]);
+      if (p) loadStudioClip(p);
+    });
+    $("studioPickLogoBtn").addEventListener("click", async () => {
+      const p = await window.pineplay.pickFile([{ name: "Hình ảnh", extensions: ["png", "jpg", "webp"] }]);
+      if (p) $("studioLogoPath").value = p;
+    });
+    $("studioAddMaskBtn").addEventListener("click", () => {
+      state.studioMasks.push({ x: 0.25, y: 0.65, w: 0.4, h: 0.15, startSec: 0, endSec: 5, strength: 18 });
+      renderStudioMasks();
+    });
+    $("studioExportBtn").addEventListener("click", async () => {
+      if (!state.selectedClipPath) return showToast("Hãy chọn video nguồn trước.");
+      $("studioCancelBtn").classList.remove("hidden");
+      try {
+        const res = await window.pineplay.exportStudioClip({
+          inputPath: state.selectedClipPath,
+          startSec: Number($("studioStartSec").value || 0),
+          endSec: Number($("studioEndSec").value || 0),
+          aspectMode: $("studioAspectMode").value,
+          focusX: Number($("studioFocusX").value || 0.5),
+          blurMasks: state.studioMasks,
+          logoPath: $("studioLogoPath").value,
+          logoPosition: $("studioLogoPos").value,
+        });
+        $("studioProgressText").textContent = `Đã xuất xong: ${res.outputPath}`;
+        showToast("Đã xuất video hoàn tất!");
+      } catch (err) {
+        $("studioProgressText").textContent = err.message;
+      } finally {
+        $("studioCancelBtn").classList.add("hidden");
+      }
+    });
+    $("studioCancelBtn").addEventListener("click", () => window.pineplay.cancelStudioExport());
+    $("studioThumbBtn").addEventListener("click", async () => {
+      if (!state.selectedClipPath) return showToast("Hãy chọn video nguồn trước.");
+      const t = $("studioPreviewVideo").currentTime || 1;
+      const res = await window.pineplay.captureThumbnail({ inputPath: state.selectedClipPath, timeSec: t });
+      $("studioProgressText").textContent = `Đã chụp ảnh bìa: ${res.outputPath}`;
+      showToast("Đã lưu ảnh bìa vào thư mục Thumbnail.");
+    });
+    $("studioMp3Btn").addEventListener("click", async () => {
+      if (!state.selectedClipPath) return showToast("Hãy chọn video nguồn trước.");
+      const res = await window.pineplay.extractAudio({ inputPath: state.selectedClipPath, format: "mp3" });
+      $("studioProgressText").textContent = `Đã tách nhạc MP3: ${res.outputPath}`;
+    });
+    $("studioWavBtn").addEventListener("click", async () => {
+      if (!state.selectedClipPath) return showToast("Hãy chọn video nguồn trước.");
+      const res = await window.pineplay.extractAudio({ inputPath: state.selectedClipPath, format: "wav" });
+      $("studioProgressText").textContent = `Đã tách âm WAV: ${res.outputPath}`;
+    });
+    $("studioSubBtn").addEventListener("click", async () => {
+      if (!state.selectedClipPath) return showToast("Hãy chọn video nguồn trước.");
+      try {
+        const res = await window.pineplay.runOfflineSubtitles({ inputPath: state.selectedClipPath });
+        $("studioProgressText").textContent = `Đã tạo phụ đề: ${res.srtPath}`;
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    // Scripts
+    $("saveProjectBtn").addEventListener("click", async () => {
+      const title = $("projTitle").value.trim() || `Dự án ${new Date().toLocaleDateString("vi-VN")}`;
+      await window.pineplay.saveSyncItem(
+        "projects",
+        `proj_${Date.now()}`,
+        {
+          title,
+          characters: $("projCharacters").value,
+          setting: $("projSetting").value,
+          style: $("projStyle").value,
+          scenes: $("projScenes").value,
+        },
+        false
+      );
+      showToast("Đã lưu dự án.");
+      await refreshScriptsView();
+    });
+    const copyCaptionFormat = (platformName) => {
+      const title = $("capTitle").value.trim();
+      const body = $("capBody").value.trim();
+      const tags = $("capTags").value.trim();
+      const formatted =
+        platformName === "YouTube Shorts"
+          ? `${title}\n\n${body}\n\n#Shorts ${tags}`.trim()
+          : platformName === "TikTok"
+            ? `${title} — ${body} ${tags}`.trim()
+            : `${title}\n${body}\n\n${tags}`.trim();
+      navigator.clipboard.writeText(formatted);
+      showToast(`Đã chép mô tả chuẩn ${platformName}.`);
+    };
+    $("copyCapYt").addEventListener("click", () => copyCaptionFormat("YouTube Shorts"));
+    $("copyCapTt").addEventListener("click", () => copyCaptionFormat("TikTok"));
+    $("copyCapFb").addEventListener("click", () => copyCaptionFormat("Facebook Reels"));
+    $("addSnippetBtn").addEventListener("click", async () => {
+      const title = $("snippetTitle").value.trim();
+      const text = $("snippetText").value.trim();
+      if (!title || !text) return showToast("Nhập đủ tên và nội dung mẫu.");
+      await window.pineplay.saveSyncItem("snippets", `snip_${Date.now()}`, { title, text }, false);
+      $("snippetTitle").value = "";
+      $("snippetText").value = "";
+      await refreshScriptsView();
+    });
+
+    // Calendar
+    $("calAddBtn").addEventListener("click", async () => {
+      const title = $("calNewTitle").value.trim();
+      if (!title) return;
+      await window.pineplay.saveSyncItem(
+        "calendar",
+        `cal_${Date.now()}`,
+        { title, stage: $("calNewStage").value },
+        false
+      );
+      $("calNewTitle").value = "";
+      await refreshCalendarView();
+    });
+    $("revAddBtn").addEventListener("click", async () => {
+      const month = $("revMonth").value.trim();
+      if (!month) return;
+      await window.pineplay.saveSyncItem(
+        "calendar",
+        `rev_${Date.now()}`,
+        { month, views: Number($("revViews").value || 0), money: $("revMoney").value.trim() || "0" },
+        false
+      );
+      $("revMonth").value = "";
+      $("revViews").value = "";
+      $("revMoney").value = "";
+      await refreshCalendarView();
+    });
+
+    // Settings
+    $("setAddGoogleBtn").addEventListener("click", async () => {
+      try {
+        await window.pineplay.addGoogleAccount();
+        showToast("Đã thêm tài khoản Google.");
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+    $("setSyncNowBtn").addEventListener("click", async () => {
+      try {
+        await window.pineplay.syncNow();
+        showToast("Đã đồng bộ.");
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+    $("setLogoutBtn").addEventListener("click", () => window.pineplay.logoutAccount());
+    $("setDeleteAccBtn").addEventListener("click", async () => {
+      if (!confirm("Bạn có chắc chắn muốn xóa vĩnh viễn tài khoản và dữ liệu đồng bộ này?")) return;
+      try {
+        await window.pineplay.deleteAccount();
+        showToast("Đã xóa tài khoản và dữ liệu.");
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+    $("saveGoogleClientBtn").addEventListener("click", () => {
+      window.pineplay.updateSettings({ googleClientIdOverride: $("setGoogleClientId").value.trim() });
+      showToast("Đã lưu mã ứng dụng Google.");
+    });
+    $("saveGoogleSecretBtn").addEventListener("click", () => {
+      window.pineplay.updateSettings({ googleClientSecretOverride: $("setGoogleClientSecret").value.trim() });
+      $("setGoogleClientSecret").value = "";
+      showToast("Đã lưu mã phụ trợ.");
+    });
+    $("setAiMode").addEventListener("change", (e) => {
+      $("drawerModeSelect").value = e.target.value;
+      window.pineplay.updateSettings({ aiMode: e.target.value });
+    });
+    $("saveGeminiKeyBtn").addEventListener("click", async () => {
+      const k = $("setGeminiKey").value.trim();
+      await window.pineplay.setPersonalGeminiKey(k);
+      $("setGeminiKey").value = "";
+      showToast(k ? "Đã mã hóa và lưu khóa cá nhân." : "Đã gỡ khóa cá nhân.");
+    });
+    $("setWakeWord").addEventListener("change", (e) =>
+      window.pineplay.updateSettings({ wakeWordEnabled: e.target.checked })
+    );
+    $("setAutoStart").addEventListener("change", (e) =>
+      window.pineplay.updateSettings({ autoStartWindows: e.target.checked })
+    );
+    $("setAutoSleep").addEventListener("change", (e) =>
+      window.pineplay.updateSettings({ autoSleepTabs: e.target.checked })
+    );
+    $("setLightMode").addEventListener("change", (e) =>
+      window.pineplay.updateSettings({ lightMode: e.target.checked })
+    );
+    $("pickMediaDirBtn").addEventListener("click", async () => {
+      const dir = await window.pineplay.pickDirectory();
+      if (dir) {
+        await window.pineplay.updateSettings({ mediaBaseDir: dir });
+        await refreshStorageStats();
+      }
+    });
+    $("openMediaDirBtn").addEventListener("click", () => window.pineplay.openFolder("base"));
+    $("pickWhisperBinBtn").addEventListener("click", async () => {
+      const f = await window.pineplay.pickFile();
+      if (f) window.pineplay.updateSettings({ whisperBinaryPath: f });
+    });
+    $("pickWhisperModelBtn").addEventListener("click", async () => {
+      const f = await window.pineplay.pickFile();
+      if (f) window.pineplay.updateSettings({ whisperModelPath: f });
+    });
+    $("clearCacheBtn").addEventListener("click", async () => {
+      await window.pineplay.clearCache();
+      showToast("Đã dọn bộ nhớ đệm, vẫn giữ nguyên đăng nhập.");
+    });
+
+    // Quick Capture Modal
+    $("quickCaptureCloseBtn").addEventListener("click", () => {
+      state.modalOpen = false;
+      $("quickCaptureModal").classList.add("hidden");
+      syncOverlayToMain();
+    });
+    $("quickCaptureSaveBtn").addEventListener("click", async () => {
+      const note = $("quickCaptureText").value.trim();
+      if (!note) return;
+      await window.pineplay.saveSyncItem("ideas", `idea_${Date.now()}`, { note }, false);
+      $("quickCaptureText").value = "";
+      state.modalOpen = false;
+      $("quickCaptureModal").classList.add("hidden");
+      syncOverlayToMain();
+      showToast("Đã lưu nhanh ý tưởng.");
+    });
+
+    // Push events from Main process
+    window.pineplay.onEvent("app:state-updated", (payload) => {
+      state.route = payload.route || state.route;
+      state.accounts = payload.accounts || [];
+      state.activeAccount = payload.activeAccount || null;
+      state.settings = payload.settings || {};
+      state.unreadCounts = payload.unreadCounts || state.unreadCounts;
+      state.hasAiCredential = Boolean(payload.hasAiCredential);
+      updateSidebarNavActive();
+      renderAccountHeaderAndList();
+      applySettingsToInputs();
+      updateUnreadBadges();
+    });
+
+    window.pineplay.onEvent("platform:unread-updated", (counts) => {
+      state.unreadCounts = counts || state.unreadCounts;
+      updateUnreadBadges();
+    });
+
+    window.pineplay.onEvent("media:now-playing", (info) => {
+      if (!info || !info.title) return;
+      state.hasActiveMedia = true;
+      $("bottomMediaBar").classList.remove("hidden");
+      $("bottomPlayTitle").textContent = info.title;
+      $("bottomPlayAuthor").textContent = info.author ? `· ${info.author}` : "";
+      $("bottomTimeLabel").textContent = `${formatDuration(info.currentTime)} / ${formatDuration(info.duration)}`;
+      syncOverlayToMain();
+    });
+
+    window.pineplay.onEvent("download:progress", (p) => {
+      $("dlProgressWrap").classList.remove("hidden");
+      $("dlStatusText").textContent = `${p.stage} (${p.percent}%)`;
+    });
+
+    window.pineplay.onEvent("studio:progress", (p) => {
+      $("studioProgressText").textContent = `${p.stage} (${p.percent}%)`;
+    });
+
+    window.pineplay.onEvent("studio:recordings-updated", () => {
+      if (state.route === "studio") refreshStudioClips();
+    });
+
+    window.pineplay.onEvent("ai:progress", (p) => {
+      $("aiProgressLine").classList.toggle("busy", Boolean(p && p.busy));
+    });
+
+    window.pineplay.onEvent("ai:stream-delta", (p) => {
+      if (p && p.text) {
+        $("drawerResultText").value = p.text;
+        if (!state.drawerOpen) $("aiDoneDot").classList.remove("hidden");
+      }
+    });
+
+    window.pineplay.onEvent("ai:result", (res) => handleAiResultPayload(res));
+    window.pineplay.onEvent("shortcut:voice", () => toggleVoiceRecording());
+    window.pineplay.onEvent("shortcut:quick-capture", () => {
+      state.modalOpen = true;
+      $("quickCaptureModal").classList.remove("hidden");
+      $("quickCaptureText").focus();
+      syncOverlayToMain();
+    });
+    window.pineplay.onEvent("shortcut:focus-mode", () => {
+      state.focusMode = !state.focusMode;
+      if (state.focusMode) closeDrawer(true);
+      syncOverlayToMain();
+      showToast(state.focusMode ? "Đã bật chế độ tập trung." : "Đã tắt chế độ tập trung.");
+    });
+  }
+
+  async function init() {
+    wireEvents();
+    const boot = await window.pineplay.getBootstrapState();
+    state.route = boot.route || "youtube";
+    state.accounts = boot.accounts || [];
+    state.activeAccount = boot.activeAccount || null;
+    state.settings = boot.settings || {};
+    state.unreadCounts = boot.unreadCounts || state.unreadCounts;
+    state.hasAiCredential = Boolean(boot.hasAiCredential);
+    updateSidebarNavActive();
+    renderAccountHeaderAndList();
+    applySettingsToInputs();
+    updateUnreadBadges();
+    renderStudioMasks();
+  }
+
+  init();
+})();

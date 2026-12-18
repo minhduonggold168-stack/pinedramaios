@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Production-ready Python SQLite + disk server for Multi-User PineVault (local & Docker VPS)."""
+"""[DEPRECATED - Legacy PC Vault server] SQLite + disk server for Multi-User PineVault.
+
+PinePlay PC now uses Cloud Google Sign-In and Cloudflare D1 sync directly via
+bridge/worker.js without requiring a PC-hosted storage server. Kept for legacy
+VPS compatibility and automated regression tests.
+"""
 
 from __future__ import annotations
 
