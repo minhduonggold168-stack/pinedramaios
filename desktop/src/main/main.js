@@ -29,6 +29,7 @@ const { SnipOverlayController } = require("./snip-overlay");
 const { GeminiClient, buildExtractionPrompt } = require("../ai/gemini-client");
 const { ContentScanner } = require("../ai/content-scanner");
 const { ToolsRouter } = require("../ai/tools-router");
+const { AppUpdaterController } = require("./updater");
 const {
   appendStartupLog,
   readGpuCompatState,
@@ -89,6 +90,7 @@ let snipController = null;
 let geminiClient = null;
 let contentScanner = null;
 let toolsRouter = null;
+let appUpdater = null;
 
 const platformViews = new Map();
 const sleepingViewUrls = new Map();
@@ -111,6 +113,7 @@ let uiOverlayState = {
   modalOpen: false,
   focusMode: false,
   hasActiveMedia: false,
+  updateBannerOpen: false,
 };
 
 let lastMediaMeta = {
@@ -369,8 +372,8 @@ function layoutViews() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   const [width, height] = mainWindow.getContentSize();
   const leftWidth = uiOverlayState.sidebarExpanded ? 196 : 52;
-  const topHeight = 48;
-  const rightWidth = uiOverlayState.drawerOpen ? 320 : 0;
+  const topHeight = uiOverlayState.updateBannerOpen ? 82 : 48;
+  const rightWidth = uiOverlayState.drawerOpen ? 340 : 0;
   const bottomHeight = uiOverlayState.hasActiveMedia
     ? uiOverlayState.focusMode
       ? 36
@@ -882,6 +885,11 @@ function registerIpcHandlers() {
   });
 
   ipcMain.handle("app:get-log-path", () => STARTUP_LOG_FILE);
+  ipcMain.handle("app:get-version", () => app.getVersion());
+  ipcMain.handle("app:check-updates", () => (appUpdater ? appUpdater.checkForUpdates(true) : { ok: false }));
+  ipcMain.handle("app:install-update", () =>
+    appUpdater ? appUpdater.downloadAndInstall() : { ok: false }
+  );
 
   ipcMain.handle("media:control", async (_ev, { action, payload }) => {
     await controlActiveMedia(action, payload);
@@ -910,6 +918,7 @@ function registerIpcHandlers() {
 
   ipcMain.handle("app:bootstrap", () => ({
     route: currentRoute,
+    appVersion: app.getVersion(),
     accounts: accountStore.listAccounts(),
     activeAccount: accountStore.getActiveAccount(),
     settings: accountStore.getPublicSettings(),
@@ -1126,6 +1135,21 @@ function initServices() {
 
   geminiClient = new GeminiClient(accountStore);
   contentScanner = new ContentScanner(accountStore, geminiClient);
+  appUpdater = new AppUpdaterController({
+    emitEvent: emitToShell,
+    onBeforeInstall: () => {
+      if (pollTimer) clearInterval(pollTimer);
+      if (sweepTimer) clearInterval(sweepTimer);
+      try {
+        globalShortcut.unregisterAll();
+      } catch {
+        // ignore
+      }
+      if (studioEngine) studioEngine.stopWatchingRecordings();
+      if (tray && !tray.isDestroyed()) tray.destroy();
+    },
+    log: (lvl, msg, extra) => appendStartupLog(STARTUP_LOG_FILE, lvl, msg, extra),
+  });
 
   pipController = new PipWindowController({
     preloadPath: path.join(PRELOAD_DIR, "pip-preload.js"),
@@ -1206,6 +1230,7 @@ async function runSmokeVerification() {
         return {
           readyState: document.readyState,
           hasPreloadApi: typeof window.pineplay === "object" && window.pineplay !== null,
+          drawerOpenOnBoot: Boolean(document.getElementById("aiDrawer")?.classList.contains("open")),
           rects
         };
       })();`,
@@ -1224,6 +1249,7 @@ async function runSmokeVerification() {
         contentSize[1] >= 540 &&
         domCheck.readyState === "complete" &&
         domCheck.hasPreloadApi &&
+        domCheck.drawerOpenOnBoot === false &&
         allDomValid &&
         Boolean(ytBounds && ytBounds.x >= 52 && ytBounds.y >= 48 && ytBounds.width >= 200 && ytBounds.height >= 200) &&
         ytVisible &&
@@ -1444,6 +1470,9 @@ if (!isSmokeTest && !app.requestSingleInstanceLock()) {
     if (!isSmokeTest) {
       pollTimer = setInterval(() => pollYouTubePlaybackState(), 1400);
       sweepTimer = setInterval(() => runMemoryOptimizationSweep(false), 90 * 1000);
+      setTimeout(() => {
+        if (appUpdater && !isQuitting) appUpdater.checkForUpdates(false).catch(() => null);
+      }, 8000);
     }
   });
 

@@ -23,6 +23,7 @@
     modalOpen: false,
     focusMode: false,
     hasActiveMedia: false,
+    updateBannerOpen: false,
     lastRawExcerpt: "",
     recorder: null,
     recordingStream: null,
@@ -44,6 +45,7 @@
     document.body.classList.toggle("sidebar-expanded", state.sidebarExpanded);
     document.body.classList.toggle("drawer-open", state.drawerOpen);
     document.body.classList.toggle("focus-mode", state.focusMode);
+    document.body.classList.toggle("update-banner-open", state.updateBannerOpen);
 
     window.pineplay.setUiOverlay({
       sidebarExpanded: state.sidebarExpanded,
@@ -53,7 +55,16 @@
       modalOpen: state.modalOpen,
       focusMode: state.focusMode,
       hasActiveMedia: state.hasActiveMedia,
+      updateBannerOpen: state.updateBannerOpen,
     });
+  }
+
+  function setDrawerContent(text) {
+    const clean = String(text || "");
+    const hasContent = Boolean(clean.trim());
+    $("drawerResultText").value = clean;
+    $("drawerResultText").classList.toggle("hidden", !hasContent);
+    $("drawerEmptyState").classList.toggle("hidden", hasContent);
   }
 
   function formatDuration(sec) {
@@ -330,7 +341,7 @@
       $("drawerSendGeminiWebBtn").classList.add("hidden");
     }
     if (res.text) {
-      $("drawerResultText").value = res.text;
+      setDrawerContent(res.text);
     }
     if (res.openDrawer) {
       const metaText = res.meta && res.meta.title ? res.meta.title : "Kết quả từ Trợ lý";
@@ -791,7 +802,8 @@
         $("drawerResultText").value,
         $("drawerModeSelect").value
       );
-      if (res && res.text) $("drawerResultText").value = res.text;
+      if (res && res.needsSetup) $("drawerSendGeminiWebBtn").classList.remove("hidden");
+      if (res && res.text) setDrawerContent(res.text);
     });
 
     // Global Esc & outside click dismissal
@@ -1082,6 +1094,26 @@
       await window.pineplay.clearCache();
       showToast("Đã dọn bộ nhớ đệm, vẫn giữ nguyên đăng nhập.");
     });
+    $("checkUpdatesBtn").addEventListener("click", () => {
+      window.pineplay.checkForUpdates();
+      showToast("Đang kiểm tra bản cập nhật mới...");
+    });
+    $("updateNowBtn").addEventListener("click", async () => {
+      $("updateNowBtn").disabled = true;
+      $("updateNowBtn").textContent = "Đang tải...";
+      try {
+        await window.pineplay.installUpdate();
+      } catch {
+        $("updateNowBtn").disabled = false;
+        $("updateNowBtn").textContent = "Cập nhật ngay";
+        showToast("Không thể tải cập nhật lúc này.");
+      }
+    });
+    $("updateDismissBtn").addEventListener("click", () => {
+      state.updateBannerOpen = false;
+      $("updateBanner").classList.add("hidden");
+      syncOverlayToMain();
+    });
 
     // Quick Capture Modal
     $("quickCaptureCloseBtn").addEventListener("click", () => {
@@ -1149,9 +1181,28 @@
 
     window.pineplay.onEvent("ai:stream-delta", (p) => {
       if (p && p.text) {
-        $("drawerResultText").value = p.text;
+        setDrawerContent(p.text);
         if (!state.drawerOpen) $("aiDoneDot").classList.remove("hidden");
       }
+    });
+
+    window.pineplay.onEvent("update:available", (info) => {
+      const ver = info && info.version ? ` v${info.version}` : "";
+      $("updateBannerText").textContent = `Đã có bản cập nhật mới${ver} cho PinePlay PC.`;
+      state.updateBannerOpen = true;
+      $("updateBanner").classList.remove("hidden");
+      syncOverlayToMain();
+    });
+    window.pineplay.onEvent("update:progress", (p) => {
+      $("updateNowBtn").textContent = `Đang tải ${Math.round((p && p.percent) || 0)}%`;
+    });
+    window.pineplay.onEvent("update:up-to-date", () => {
+      if (state.route === "settings") showToast("Bạn đang dùng phiên bản mới nhất.");
+    });
+    window.pineplay.onEvent("update:error", (e) => {
+      $("updateNowBtn").disabled = false;
+      $("updateNowBtn").textContent = "Cập nhật ngay";
+      if (state.route === "settings" && e && e.message) showToast(e.message);
     });
 
     window.pineplay.onEvent("ai:result", (res) => handleAiResultPayload(res));
@@ -1181,6 +1232,13 @@
       state.unreadCounts = boot.unreadCounts || state.unreadCounts;
       state.hasAiCredential = Boolean(boot.hasAiCredential);
       state.gpuCompat = boot.gpuCompat || null;
+      if (boot.appVersion) {
+        $("appVersionLabel").textContent = `Phiên bản ${boot.appVersion}`;
+      }
+      state.drawerOpen = false;
+      state.drawerPinned = false;
+      $("aiDrawer").classList.remove("open");
+      setDrawerContent("");
       updateSidebarNavActive();
       renderAccountHeaderAndList();
       applySettingsToInputs();

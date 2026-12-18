@@ -225,7 +225,22 @@ class GeminiClient {
 
     if (!response.ok || !response.body) {
       const errBody = await response.text().catch(() => "");
-      throw new Error(`Trợ lý AI phản hồi lỗi (mã ${response.status}): ${errBody.slice(0, 200)}`);
+      if (response.status === 429) {
+        return {
+          ok: false,
+          needsSetup: true,
+          rateLimited: true,
+          text: "Bạn đang hỏi quá nhanh (chạm giới hạn tạm thời). Hãy đợi vài chục giây hoặc bấm Chuyển Gemini Web để tiếp tục miễn phí ngay.",
+        };
+      }
+      if (response.status === 503 || response.status === 401) {
+        return {
+          ok: false,
+          needsSetup: true,
+          text: "Trợ lý dùng chung tạm chưa sẵn sàng. Bấm Chuyển Gemini Web để phân tích trực tiếp bằng tài khoản của bạn hoặc gắn khóa cá nhân trong Tùy chọn nâng cao.",
+        };
+      }
+      throw new Error(`Không thể xử lý yêu cầu lúc này (${errBody.slice(0, 120) || response.status})`);
     }
 
     let fullText = "";

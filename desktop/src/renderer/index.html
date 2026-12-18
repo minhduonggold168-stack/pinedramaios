@@ -22,6 +22,7 @@
         <input
           id="commandInput"
           type="text"
+          spellcheck="false"
           placeholder="Tìm đa nền tảng hoặc ra lệnh (Ctrl+Space nói, Ctrl+Shift+Q khoanh màn hình)..."
         />
         <button id="micBtn" class="mic-btn" title="Nhấn giữ hoặc bấm để nói (Ctrl+Space)">🎙</button>
@@ -43,6 +44,15 @@
   </header>
 
   <div id="aiProgressLine" class="ai-progress-line"></div>
+
+  <!-- Compact Non-Intrusive Update Strip -->
+  <div id="updateBanner" class="update-banner hidden">
+    <span id="updateBannerText">Đã có bản cập nhật mới</span>
+    <div class="row">
+      <button id="updateNowBtn" class="primary" style="padding: 3px 10px; font-size: 11.5px;">Cập nhật ngay</button>
+      <button id="updateDismissBtn" class="icon-btn" title="Ẩn thông báo">×</button>
+    </div>
+  </div>
 
   <!-- Spotlight Dropdown -->
   <div id="spotlightDropdown" class="spotlight-dropdown hidden"></div>
@@ -269,11 +279,11 @@
             <button id="saveProjectBtn" class="primary">Lưu dự án</button>
           </div>
           <div style="display:flex; flex-direction:column; gap:8px;">
-            <input id="projTitle" type="text" placeholder="Tên dự án / Chuỗi nội dung..." />
-            <textarea id="projCharacters" rows="2" placeholder="Nhân vật (ngoại hình, trang phục, tính cách cố định)..."></textarea>
-            <textarea id="projSetting" rows="2" placeholder="Bối cảnh & thời đại (không gian, ánh sáng, màu sắc)..."></textarea>
-            <textarea id="projStyle" rows="2" placeholder="Phong cách kể chuyện & gợi ý ảnh/video..."></textarea>
-            <textarea id="projScenes" rows="4" placeholder="Danh sách từng cảnh quay và câu thoại / mô tả ảnh..."></textarea>
+            <input id="projTitle" type="text" spellcheck="false" placeholder="Tên dự án / Chuỗi nội dung..." />
+            <textarea id="projCharacters" rows="2" spellcheck="false" placeholder="Nhân vật (ngoại hình, trang phục, tính cách cố định)..."></textarea>
+            <textarea id="projSetting" rows="2" spellcheck="false" placeholder="Bối cảnh & thời đại (không gian, ánh sáng, màu sắc)..."></textarea>
+            <textarea id="projStyle" rows="2" spellcheck="false" placeholder="Phong cách kể chuyện & gợi ý ảnh/video..."></textarea>
+            <textarea id="projScenes" rows="4" spellcheck="false" placeholder="Danh sách từng cảnh quay và câu thoại / mô tả ảnh..."></textarea>
           </div>
           <div id="projectsList" style="margin-top: 12px;"></div>
         </div>
@@ -281,9 +291,9 @@
         <div>
           <div class="card">
             <div class="section-title">Soạn mô tả & thẻ 3 nền tảng</div>
-            <input id="capTitle" type="text" placeholder="Tiêu đề / Hook chính..." style="margin-bottom: 8px;" />
-            <textarea id="capBody" rows="3" placeholder="Nội dung mô tả chung..." style="margin-bottom: 8px;"></textarea>
-            <input id="capTags" type="text" placeholder="#hashtag cách nhau bởi dấu cách..." style="margin-bottom: 10px;" />
+            <input id="capTitle" type="text" spellcheck="false" placeholder="Tiêu đề / Hook chính..." style="margin-bottom: 8px;" />
+            <textarea id="capBody" rows="3" spellcheck="false" placeholder="Nội dung mô tả chung..." style="margin-bottom: 8px;"></textarea>
+            <input id="capTags" type="text" spellcheck="false" placeholder="#hashtag cách nhau bởi dấu cách..." style="margin-bottom: 10px;" />
             <div class="row" style="flex-wrap: wrap;">
               <button id="copyCapYt">Sao chép bản YouTube Shorts</button>
               <button id="copyCapTt">Sao chép bản TikTok</button>
@@ -348,37 +358,22 @@
             Mỗi tài khoản Google giữ riêng danh sách phát và dữ liệu sáng tạo, không làm đăng xuất Facebook, Messenger hay Discord.
           </p>
           <div id="settingsAccountList" style="margin-bottom: 10px;"></div>
-          <div class="row" style="flex-wrap: wrap; margin-bottom: 12px;">
+          <div class="row" style="flex-wrap: wrap;">
             <button id="setAddGoogleBtn" class="primary">+ Thêm tài khoản Google</button>
             <button id="setSyncNowBtn">Đồng bộ ngay</button>
             <button id="setLogoutBtn">Đăng xuất</button>
             <button id="setDeleteAccBtn" class="danger">Xóa tài khoản & dữ liệu</button>
           </div>
-          <label class="muted">Mã ứng dụng Google (Desktop)</label>
-          <div class="row" style="margin-top:4px; margin-bottom:8px;">
-            <input id="setGoogleClientId" type="text" placeholder="Dán mã ứng dụng Google nếu chưa cấu hình sẵn..." />
-            <button id="saveGoogleClientBtn">Lưu</button>
-          </div>
-          <label class="muted">Mã phụ trợ Google (nếu có)</label>
-          <div class="row" style="margin-top:4px;">
-            <input id="setGoogleClientSecret" type="password" placeholder="Tùy chọn..." />
-            <button id="saveGoogleSecretBtn">Lưu</button>
-          </div>
         </div>
 
         <div class="card">
-          <div class="section-title">Trợ lý AI & Giọng nói</div>
-          <div class="row-between" style="margin-bottom: 10px;">
-            <span>Chế độ phản hồi mặc định</span>
+          <div class="section-title">Trợ lý & Giọng nói</div>
+          <div class="row-between" style="margin-bottom: 12px;">
+            <span>Chế độ phản hồi</span>
             <select id="setAiMode" style="width: 170px;">
               <option value="fast">Nhanh</option>
               <option value="deep">Phân tích sâu</option>
             </select>
-          </div>
-          <label class="muted">Khóa Google AI Studio cá nhân (mã hóa an toàn trên máy)</label>
-          <div class="row" style="margin-top:4px; margin-bottom:12px;">
-            <input id="setGeminiKey" type="password" placeholder="Nhập khóa Google AI Studio mới..." />
-            <button id="saveGeminiKeyBtn">Lưu khóa</button>
           </div>
           <div class="row-between" style="padding: 8px 0; border-top: 1px solid var(--border-subtle);">
             <div>
@@ -409,7 +404,63 @@
             </div>
             <label class="switch"><input id="setLightMode" type="checkbox" /><span class="slider"></span></label>
           </div>
+        </div>
+
+        <div class="card">
+          <div class="section-title">Thư mục lưu & Bộ nhớ đệm</div>
+          <label class="muted">Thư mục gốc (chứa TaiVe, DaXuat, Thumbnail, BanGhiManHinh)</label>
+          <div class="row" style="margin-top:6px; margin-bottom:12px;">
+            <input id="setMediaDir" class="flex-input" type="text" readonly />
+            <button id="pickMediaDirBtn">Đổi thư mục</button>
+            <button id="openMediaDirBtn">Mở</button>
+          </div>
           <div class="row-between" style="padding: 8px 0; border-top: 1px solid var(--border-subtle);">
+            <span id="storageStatsLabel" class="muted">Đang tính dung lượng...</span>
+            <button id="clearCacheBtn">Dọn bộ nhớ đệm</button>
+          </div>
+          <div class="row-between" style="padding-top: 8px; border-top: 1px solid var(--border-subtle);">
+            <span id="appVersionLabel" class="muted">Phiên bản 1.0.1</span>
+            <button id="checkUpdatesBtn">Kiểm tra cập nhật</button>
+          </div>
+        </div>
+      </div>
+
+      <details id="advancedSettingsDetails" class="card advanced-details">
+        <summary>Tùy chọn nâng cao</summary>
+        <div class="advanced-body">
+          <div>
+            <label class="muted">Mã ứng dụng Google (Desktop)</label>
+            <div class="row" style="margin-top:4px;">
+              <input id="setGoogleClientId" class="flex-input" type="text" spellcheck="false" placeholder="Dán mã ứng dụng Google nếu muốn dùng mã riêng..." />
+              <button id="saveGoogleClientBtn">Lưu</button>
+            </div>
+          </div>
+          <div>
+            <label class="muted">Mã phụ trợ Google (nếu có)</label>
+            <div class="row" style="margin-top:4px;">
+              <input id="setGoogleClientSecret" class="flex-input" type="password" placeholder="Chỉ nhập nếu dùng ứng dụng Google riêng..." />
+              <button id="saveGoogleSecretBtn">Lưu</button>
+            </div>
+          </div>
+          <div>
+            <label class="muted">Khóa Google AI Studio cá nhân (mã hóa an toàn trên máy)</label>
+            <div class="row" style="margin-top:4px;">
+              <input id="setGeminiKey" class="flex-input" type="password" placeholder="Nhập khóa Google AI Studio cá nhân..." />
+              <button id="saveGeminiKeyBtn">Lưu khóa</button>
+            </div>
+          </div>
+          <div>
+            <label class="muted">Công cụ phụ đề tiếng Việt ngoại tuyến (tải rời khi cần)</label>
+            <div class="row" style="margin-top:4px; margin-bottom:6px;">
+              <input id="setWhisperBin" class="flex-input" type="text" placeholder="Chọn file chạy tách phụ đề..." readonly />
+              <button id="pickWhisperBinBtn">Chọn</button>
+            </div>
+            <div class="row">
+              <input id="setWhisperModel" class="flex-input" type="text" placeholder="Chọn tệp ngôn ngữ tiếng Việt..." readonly />
+              <button id="pickWhisperModelBtn">Chọn</button>
+            </div>
+          </div>
+          <div class="row-between" style="padding-top: 8px; border-top: 1px solid var(--border-subtle);">
             <div>
               <strong>Chế độ đồ họa tương thích</strong>
               <div class="muted">Bật nếu màn hình bị đen hoặc nhấp nháy trên Windows (cần khởi động lại app).</div>
@@ -420,52 +471,32 @@
             </div>
           </div>
         </div>
-
-        <div class="card">
-          <div class="section-title">Thư mục lưu & Bộ nhớ đệm</div>
-          <label class="muted">Thư mục gốc (chứa TaiVe, DaXuat, Thumbnail, BanGhiManHinh)</label>
-          <div class="row" style="margin-top:4px; margin-bottom:10px;">
-            <input id="setMediaDir" type="text" readonly />
-            <button id="pickMediaDirBtn">Đổi thư mục</button>
-            <button id="openMediaDirBtn">Mở</button>
-          </div>
-          <label class="muted">Công cụ phụ đề tiếng Việt ngoại tuyến (tải rời khi cần)</label>
-          <div class="row" style="margin-top:4px; margin-bottom:6px;">
-            <input id="setWhisperBin" type="text" placeholder="Chọn file chạy tách phụ đề..." readonly />
-            <button id="pickWhisperBinBtn">Chọn</button>
-          </div>
-          <div class="row" style="margin-bottom:12px;">
-            <input id="setWhisperModel" type="text" placeholder="Chọn tệp ngôn ngữ tiếng Việt..." readonly />
-            <button id="pickWhisperModelBtn">Chọn</button>
-          </div>
-          <div class="row-between">
-            <span id="storageStatsLabel" class="muted">Đang tính dung lượng...</span>
-            <button id="clearCacheBtn">Dọn bộ nhớ đệm</button>
-          </div>
-        </div>
-      </div>
+      </details>
     </section>
   </main>
 
-  <!-- Right AI Slide-Over Drawer (320px, hidden by default) -->
+  <!-- Right AI Slide-Over Drawer (340px, hidden by default) -->
   <aside id="aiDrawer" class="ai-drawer">
     <div class="drawer-header">
       <div class="row">
-        <strong>Trợ lý</strong>
-        <select id="drawerModeSelect" style="width: 112px; padding: 3px 6px;">
+        <strong class="drawer-title">Trợ lý</strong>
+        <select id="drawerModeSelect" style="width: 96px; padding: 3px 6px;">
           <option value="fast">Nhanh</option>
           <option value="deep">Phân tích sâu</option>
         </select>
       </div>
       <div class="row">
-        <button id="openGeminiWebBtn" title="Mở Gemini Web" style="font-size:11px; padding:4px 7px;">Gemini Web</button>
+        <button id="openGeminiWebBtn" title="Mở Gemini Web" style="font-size:11px; padding:4px 8px;">Gemini Web</button>
         <button id="pinDrawerBtn" class="icon-btn" title="Ghim ngăn">📌</button>
         <button id="closeDrawerBtn" class="icon-btn" title="Đóng (Esc)">×</button>
       </div>
     </div>
     <div class="drawer-body">
       <div id="drawerMetaLabel" class="muted">Sẵn sàng bóc tách trang hoặc trả lời câu hỏi.</div>
-      <textarea id="drawerResultText" class="drawer-textarea" placeholder="Kết quả sẽ hiện ở đây..."></textarea>
+      <div id="drawerEmptyState" class="drawer-empty-state">
+        Ngăn Trợ lý đang trống. Nhấn chuột phải vào bài viết/video chọn <strong>Tóm tắt / Bóc tách</strong>, khoanh vùng bằng <strong>Ctrl+Shift+Q</strong> hoặc nhấn <strong>Ctrl+Space</strong> để ra lệnh.
+      </div>
+      <textarea id="drawerResultText" class="drawer-textarea hidden" spellcheck="false" placeholder="Kết quả sẽ hiện ở đây..."></textarea>
       <div class="drawer-actions">
         <button id="drawerSpeakBtn">🔊 Đọc to</button>
         <button id="drawerStopSpeakBtn" class="hidden">⏹ Dừng</button>
@@ -475,7 +506,7 @@
       </div>
     </div>
     <div class="drawer-footer">
-      <input id="drawerFollowupInput" type="text" placeholder="Hỏi thêm về nội dung này..." />
+      <input id="drawerFollowupInput" type="text" spellcheck="false" placeholder="Hỏi thêm về nội dung này..." />
       <button id="drawerFollowupBtn" class="primary">Gửi</button>
     </div>
   </aside>
@@ -506,7 +537,7 @@
         <strong>Lưu nhanh ý tưởng (Ctrl+Shift+N)</strong>
         <button id="quickCaptureCloseBtn" class="icon-btn">×</button>
       </div>
-      <textarea id="quickCaptureText" rows="3" placeholder="Ghi nhanh ý tưởng kèm đường dẫn và mốc thời gian hiện tại..."></textarea>
+      <textarea id="quickCaptureText" rows="3" spellcheck="false" placeholder="Ghi nhanh ý tưởng kèm đường dẫn và mốc thời gian hiện tại..."></textarea>
       <div class="row-between" style="margin-top: 10px;">
         <span class="muted">Đồng bộ tự động về tài khoản đang dùng</span>
         <button id="quickCaptureSaveBtn" class="primary">Lưu ngay</button>

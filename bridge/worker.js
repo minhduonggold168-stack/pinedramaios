@@ -248,6 +248,80 @@ export async function verifyGoogleIdToken(idToken, env, options = {}) {
   };
 }
 
+function validateLoopbackRedirectUri(rawUri) {
+  if (typeof rawUri !== "string" || !rawUri.trim()) {
+    return "";
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawUri.trim());
+  } catch {
+    return "";
+  }
+  if (parsed.protocol !== "http:") {
+    return "";
+  }
+  if (parsed.username || parsed.password) {
+    return "";
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host !== "127.0.0.1" && host !== "localhost") {
+    return "";
+  }
+  return parsed.toString();
+}
+
+async function issueSessionForGoogleUser(request, env, googleUser, deviceName, nowMs) {
+  const nowIso = new Date(nowMs).toISOString();
+  const cleanDevice =
+    typeof deviceName === "string" && deviceName.trim() ? deviceName.trim().slice(0, 80) : "PinePlay PC";
+
+  try {
+    const existing = await env.DB.prepare("SELECT id FROM users WHERE google_sub = ?1")
+      .bind(googleUser.sub)
+      .first();
+    const subHash = await sha256Hex(googleUser.sub);
+    const userId = existing && existing.id ? existing.id : `u_${subHash.slice(0, 24)}`;
+
+    await env.DB.prepare(
+      "INSERT INTO users (id, google_sub, email, name, picture, created_at, updated_at) " +
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) " +
+        "ON CONFLICT(google_sub) DO UPDATE SET " +
+        "email = excluded.email, name = excluded.name, picture = excluded.picture, updated_at = excluded.updated_at"
+    )
+      .bind(userId, googleUser.sub, googleUser.email, googleUser.name, googleUser.picture, nowIso, nowIso)
+      .run();
+
+    const rawSessionToken = generateRandomTokenHex(32);
+    const tokenHash = await sha256Hex(rawSessionToken);
+    const expiresAt = new Date(nowMs + SESSION_TTL_DAYS * 24 * 60 * 60 * 1000).toISOString();
+
+    await env.DB.prepare(
+      "INSERT INTO sessions (token_hash, user_id, device_name, created_at, expires_at, last_seen_at) " +
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+    )
+      .bind(tokenHash, userId, cleanDevice, nowIso, expiresAt, nowIso)
+      .run();
+
+    return jsonResponse(
+      request,
+      {
+        session_token: rawSessionToken,
+        expires_at: expiresAt,
+        user: {
+          id: userId,
+          email: googleUser.email,
+          name: googleUser.name,
+          picture: googleUser.picture,
+        },
+      },
+      200
+    );
+  } catch (err) {
+    return jsonResponse(request, { error: "Failed to persist Google session", detail: String(err) }, 500);
+  }
+}
+
 async function readJsonWithLimit(request, maxBytes) {
   const raw = await request.text();
   const byteLength = new TextEncoder().encode(raw).length;
@@ -451,6 +525,88 @@ export async function handleRequest(request, env = {}, options = {}) {
     );
   }
 
+  if (pathname === "/auth/google/exchange") {
+    if (method !== "POST") {
+      return jsonResponse(request, { error: "Method Not Allowed" }, 405);
+    }
+    if (!env || !env.DB) {
+      return jsonResponse(request, { error: "Database binding DB is not configured" }, 500);
+    }
+    let body;
+    try {
+      body = await readJsonWithLimit(request, 32 * 1024);
+    } catch (err) {
+      return jsonResponse(request, { error: err.message }, err.status || 400);
+    }
+
+    const code = typeof body.code === "string" ? body.code.trim() : "";
+    const codeVerifier = typeof body.code_verifier === "string" ? body.code_verifier.trim() : "";
+    const safeRedirectUri = validateLoopbackRedirectUri(body.redirect_uri);
+
+    if (!code || !codeVerifier) {
+      return jsonResponse(request, { error: "Missing code or code_verifier" }, 400);
+    }
+    if (!safeRedirectUri) {
+      return jsonResponse(
+        request,
+        { error: "redirect_uri must be a valid loopback URL (http://127.0.0.1 or http://localhost)" },
+        400
+      );
+    }
+
+    const allowedClientIds = parseAllowedClientIds(env);
+    if (allowedClientIds.length === 0) {
+      return jsonResponse(request, { error: "GOOGLE_CLIENT_IDS is not configured on Worker" }, 500);
+    }
+
+    const requestedClientId = typeof body.client_id === "string" ? body.client_id.trim() : "";
+    const effectiveClientId = requestedClientId || allowedClientIds[0];
+    if (!allowedClientIds.includes(effectiveClientId)) {
+      return jsonResponse(request, { error: "Google OAuth client_id is not allowed" }, 400);
+    }
+
+    const tokenParams = new URLSearchParams({
+      code,
+      client_id: effectiveClientId,
+      code_verifier: codeVerifier,
+      redirect_uri: safeRedirectUri,
+      grant_type: "authorization_code",
+    });
+    const clientSecret =
+      env && typeof env.GOOGLE_DESKTOP_CLIENT_SECRET === "string"
+        ? env.GOOGLE_DESKTOP_CLIENT_SECRET.trim()
+        : "";
+    if (clientSecret) {
+      tokenParams.set("client_secret", clientSecret);
+    }
+
+    let googleTokenRes;
+    try {
+      googleTokenRes = await fetchImpl("https://oauth2.googleapis.com/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: tokenParams.toString(),
+      });
+    } catch (err) {
+      return jsonResponse(request, { error: "Failed to contact Google token endpoint", detail: String(err) }, 502);
+    }
+
+    const googleTokenJson = await googleTokenRes.json().catch(() => ({}));
+    if (!googleTokenRes.ok || !googleTokenJson.id_token) {
+      const msg = googleTokenJson.error_description || googleTokenJson.error || "Google code exchange failed";
+      return jsonResponse(request, { error: msg }, 401);
+    }
+
+    let googleUser;
+    try {
+      googleUser = await verifyGoogleIdToken(googleTokenJson.id_token, env, { fetchImpl, nowMs });
+    } catch (err) {
+      return jsonResponse(request, { error: err.message || "Unauthorized" }, err.status || 401);
+    }
+
+    return issueSessionForGoogleUser(request, env, googleUser, body.device_name, nowMs);
+  }
+
   if (pathname === "/auth/google") {
     if (method !== "POST") {
       return jsonResponse(request, { error: "Method Not Allowed" }, 405);
@@ -472,54 +628,7 @@ export async function handleRequest(request, env = {}, options = {}) {
       return jsonResponse(request, { error: err.message || "Unauthorized" }, err.status || 401);
     }
 
-    const nowIso = new Date(nowMs).toISOString();
-    const deviceName =
-      typeof body.device_name === "string" ? body.device_name.trim().slice(0, 80) : "PinePlay PC";
-
-    try {
-      const existing = await env.DB.prepare("SELECT id FROM users WHERE google_sub = ?1")
-        .bind(googleUser.sub)
-        .first();
-      const subHash = await sha256Hex(googleUser.sub);
-      const userId = existing && existing.id ? existing.id : `u_${subHash.slice(0, 24)}`;
-
-      await env.DB.prepare(
-        "INSERT INTO users (id, google_sub, email, name, picture, created_at, updated_at) " +
-          "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) " +
-          "ON CONFLICT(google_sub) DO UPDATE SET " +
-          "email = excluded.email, name = excluded.name, picture = excluded.picture, updated_at = excluded.updated_at"
-      )
-        .bind(userId, googleUser.sub, googleUser.email, googleUser.name, googleUser.picture, nowIso, nowIso)
-        .run();
-
-      const rawSessionToken = generateRandomTokenHex(32);
-      const tokenHash = await sha256Hex(rawSessionToken);
-      const expiresAt = new Date(nowMs + SESSION_TTL_DAYS * 24 * 60 * 60 * 1000).toISOString();
-
-      await env.DB.prepare(
-        "INSERT INTO sessions (token_hash, user_id, device_name, created_at, expires_at, last_seen_at) " +
-          "VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
-      )
-        .bind(tokenHash, userId, deviceName, nowIso, expiresAt, nowIso)
-        .run();
-
-      return jsonResponse(
-        request,
-        {
-          session_token: rawSessionToken,
-          expires_at: expiresAt,
-          user: {
-            id: userId,
-            email: googleUser.email,
-            name: googleUser.name,
-            picture: googleUser.picture,
-          },
-        },
-        200
-      );
-    } catch (err) {
-      return jsonResponse(request, { error: "Failed to persist Google session", detail: String(err) }, 500);
-    }
+    return issueSessionForGoogleUser(request, env, googleUser, body.device_name, nowMs);
   }
 
   if (pathname === "/me") {
@@ -773,7 +882,11 @@ export async function handleRequest(request, env = {}, options = {}) {
     if (!rate.allowed) {
       return jsonResponse(
         request,
-        { error: "Rate limit exceeded. Please wait before sending another AI request." },
+        {
+          error: "Rate limit exceeded. Please wait before sending another AI request.",
+          code: "rate_limited",
+          retry_after_sec: rate.retryAfterSec,
+        },
         429,
         { "Retry-After": String(rate.retryAfterSec) }
       );
@@ -783,7 +896,10 @@ export async function handleRequest(request, env = {}, options = {}) {
     if (!geminiApiKey) {
       return jsonResponse(
         request,
-        { error: "GEMINI_API_KEY secret is not configured on Worker" },
+        {
+          error: "GEMINI_API_KEY secret is not configured on Worker",
+          code: "ai_unconfigured",
+        },
         503
       );
     }

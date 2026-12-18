@@ -56,7 +56,7 @@ jobs:
             exit 1
           }
 
-      - name: Build PinePlay PC Windows installers (NSIS + Portable)
+      - name: Build PinePlay PC Windows installers (NSIS + Portable + latest.yml)
         working-directory: desktop
         shell: pwsh
         env:
@@ -64,7 +64,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $logFile = Join-Path $env:RUNNER_TEMP "electron-builder.log"
-          npx electron-builder --win nsis portable --x64 --publish never 2>&1 | Tee-Object -FilePath $logFile
+          npx electron-builder --win nsis portable --x64 --publish onTag -c.generateUpdatesFilesForAllChannels=true 2>&1 | Tee-Object -FilePath $logFile
           $code = $LASTEXITCODE
           if ($code -ne 0) {
             $tail = Get-Content $logFile -Tail 25 -ErrorAction SilentlyContinue
@@ -85,6 +85,12 @@ jobs:
               exit 1
             }
           }
+          if (!(Test-Path "dist/latest.yml")) {
+            Write-Host "::error::Missing dist/latest.yml for auto-updater"
+            exit 1
+          }
+          Write-Host "Verified dist/latest.yml:"
+          Get-Content "dist/latest.yml"
 
       - name: Run packaged Electron smoke test (normal + GPU compat)
         shell: pwsh
@@ -103,8 +109,9 @@ jobs:
           path: |
             desktop/dist/PinePlay-PC-Setup.exe
             desktop/dist/PinePlay-PC-Portable.exe
+            desktop/dist/latest.yml
 
-      - name: Publish Windows executables to GitHub Release latest
+      - name: Publish Windows executables and latest.yml to GitHub Release latest
         if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
         shell: pwsh
         env:
@@ -113,6 +120,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           $setup = "desktop/dist/PinePlay-PC-Setup.exe"
           $portable = "desktop/dist/PinePlay-PC-Portable.exe"
+          $latestYml = "desktop/dist/latest.yml"
           $releaseExists = $false
           try {
             gh release view latest | Out-Null
@@ -121,13 +129,13 @@ jobs:
             $releaseExists = $false
           }
           if ($releaseExists) {
-            gh release upload latest $setup $portable --clobber
+            gh release upload latest $setup $portable $latestYml --clobber
             if ($LASTEXITCODE -ne 0) {
               Write-Host "::error::gh release upload failed"
               exit 1
             }
           } else {
-            gh release create latest $setup $portable --latest --title "PinePlay Releases" --notes "Auto-built Windows installers from commit $env:GITHUB_SHA"
+            gh release create latest $setup $portable $latestYml --latest --title "PinePlay Releases" --notes "Auto-built Windows installers from commit $env:GITHUB_SHA"
             if ($LASTEXITCODE -ne 0) {
               Write-Host "::error::gh release create failed"
               exit 1

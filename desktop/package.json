@@ -1,6 +1,6 @@
 {
   "name": "pineplay-pc",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "PinePlay PC — Khong gian sang tao va giai tri OLED Dark khong quang cao",
   "main": "src/main/main.js",
   "author": "PinePlay",
@@ -11,6 +11,7 @@
     "build": "electron-builder --win nsis portable --x64"
   },
   "dependencies": {
+    "electron-updater": "^6.3.9",
     "ffmpeg-static": "^5.2.0"
   },
   "devDependencies": {
@@ -33,6 +34,14 @@
       "output": "dist",
       "buildResources": "assets"
     },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "minhduonggold168-stack",
+        "repo": "pinedramaios",
+        "releaseType": "release"
+      }
+    ],
     "win": {
       "icon": "assets/icon.ico",
       "target": [
@@ -51,9 +60,10 @@
       ]
     },
     "nsis": {
-      "oneClick": false,
+      "oneClick": true,
       "perMachine": false,
-      "allowToChangeInstallationDirectory": true,
+      "allowToChangeInstallationDirectory": false,
+      "deleteAppDataOnUninstall": false,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
       "shortcutName": "PinePlay PC",

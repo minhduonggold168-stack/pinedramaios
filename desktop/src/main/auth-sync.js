@@ -46,39 +46,73 @@ class AuthSyncService {
       parentWindow,
     });
 
-    const tokenParams = new URLSearchParams({
-      code: callbackData.code,
-      client_id: clientId,
-      code_verifier: verifier,
-      redirect_uri: callbackData.redirectUri,
-      grant_type: "authorization_code",
-    });
-    if (clientSecret) {
-      tokenParams.set("client_secret", clientSecret);
+    const deviceName = os.hostname() || "PinePlay PC";
+    let bridgeJson = null;
+
+    // Prefer Worker-side /auth/google/exchange so end users never need a local Client Secret
+    if (!clientSecret) {
+      const exchRes = await this.fetchImpl(`${this.bridgeUrl}/auth/google/exchange`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          code: callbackData.code,
+          code_verifier: verifier,
+          redirect_uri: callbackData.redirectUri,
+          client_id: clientId,
+          device_name: deviceName,
+        }),
+      });
+      if (exchRes.ok) {
+        bridgeJson = await exchRes.json();
+      } else if (exchRes.status !== 404 && exchRes.status !== 405) {
+        const errJson = await exchRes.json().catch(() => ({}));
+        throw new Error(errJson.error || `Không thể đăng nhập Google (mã ${exchRes.status})`);
+      }
     }
 
-    const googleTokenRes = await this.fetchImpl("https://oauth2.googleapis.com/token", {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: tokenParams.toString(),
-    });
-    const googleTokenJson = await googleTokenRes.json();
-    if (!googleTokenRes.ok || !googleTokenJson.id_token) {
-      const msg = googleTokenJson.error_description || googleTokenJson.error || "Không thể hoàn tất đăng nhập Google";
-      throw new Error(msg);
+    // Fallback when user supplied custom local Client Secret or Worker is older
+    if (!bridgeJson) {
+      const tokenParams = new URLSearchParams({
+        code: callbackData.code,
+        client_id: clientId,
+        code_verifier: verifier,
+        redirect_uri: callbackData.redirectUri,
+        grant_type: "authorization_code",
+      });
+      if (clientSecret) {
+        tokenParams.set("client_secret", clientSecret);
+      }
+
+      const googleTokenRes = await this.fetchImpl("https://oauth2.googleapis.com/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: tokenParams.toString(),
+      });
+      const googleTokenJson = await googleTokenRes.json();
+      if (!googleTokenRes.ok || !googleTokenJson.id_token) {
+        const msg =
+          googleTokenJson.error_description ||
+          googleTokenJson.error ||
+          "Không thể hoàn tất đăng nhập Google";
+        throw new Error(msg);
+      }
+
+      const bridgeRes = await this.fetchImpl(`${this.bridgeUrl}/auth/google`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id_token: googleTokenJson.id_token,
+          device_name: deviceName,
+        }),
+      });
+      bridgeJson = await bridgeRes.json();
+      if (!bridgeRes.ok || !bridgeJson.session_token || !bridgeJson.user) {
+        throw new Error(bridgeJson.error || `Không thể kết nối máy chủ đồng bộ (mã ${bridgeRes.status})`);
+      }
     }
 
-    const bridgeRes = await this.fetchImpl(`${this.bridgeUrl}/auth/google`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        id_token: googleTokenJson.id_token,
-        device_name: os.hostname() || "PinePlay PC",
-      }),
-    });
-    const bridgeJson = await bridgeRes.json();
-    if (!bridgeRes.ok || !bridgeJson.session_token || !bridgeJson.user) {
-      throw new Error(bridgeJson.error || `Không thể kết nối máy chủ đồng bộ (mã ${bridgeRes.status})`);
+    if (!bridgeJson || !bridgeJson.session_token || !bridgeJson.user) {
+      throw new Error("Không nhận được phiên đăng nhập hợp lệ.");
     }
 
     const account = this.accountStore.upsertAccount({

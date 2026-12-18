@@ -23,6 +23,8 @@ contextBridge.exposeInMainWorld("pineplay", {
   updateSettings: (patch) => ipcRenderer.invoke("settings:update", patch),
   setGpuCompat: (enabled) => ipcRenderer.invoke("settings:set-gpu-compat", enabled),
   relaunchApp: () => ipcRenderer.invoke("app:relaunch"),
+  checkForUpdates: () => ipcRenderer.invoke("app:check-updates"),
+  installUpdate: () => ipcRenderer.invoke("app:install-update"),
   setPersonalGeminiKey: (key) => ipcRenderer.invoke("settings:set-gemini-key", key),
   pickDirectory: () => ipcRenderer.invoke("dialog:pick-dir"),
   pickFile: (filters) => ipcRenderer.invoke("dialog:pick-file", filters),
@@ -73,6 +75,10 @@ contextBridge.exposeInMainWorld("pineplay", {
       "shortcut:quick-capture",
       "shortcut:focus-mode",
       "pip:closed",
+      "update:available",
+      "update:progress",
+      "update:error",
+      "update:up-to-date",
     ]);
     if (!allowed.has(channel)) return () => {};
     const listener = (_event, data) => handler(data);

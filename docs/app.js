@@ -389,6 +389,13 @@
     const ipaLink = document.getElementById("ipaDownloadLink");
     const ipaLabel = document.getElementById("ipaDownloadLabel");
     const ipaSub = document.getElementById("ipaDownloadSub");
+    const pcMetaBadge = document.getElementById("pcMetaBadge");
+    const pcSetupLink = document.getElementById("pcSetupDownloadLink");
+    const pcSetupLabel = document.getElementById("pcSetupLabel");
+    const pcSetupSub = document.getElementById("pcSetupSub");
+    const pcPortableLink = document.getElementById("pcPortableDownloadLink");
+    const pcPortableLabel = document.getElementById("pcPortableLabel");
+    const pcPortableSub = document.getElementById("pcPortableSub");
 
     if (!metaBadge || !ipaLink || !ipaLabel || !ipaSub) return;
 
@@ -409,12 +416,41 @@
       const release = await res.json();
       const assets = Array.isArray(release.assets) ? release.assets : [];
 
+      const pcSetup = assets.find((a) => a.name === "PinePlay-PC-Setup.exe");
+      const pcPortable = assets.find((a) => a.name === "PinePlay-PC-Portable.exe");
       const signedLite = assets.find((a) => a.name === "PinePlay-Lite.ipa");
       const unsignedLite = assets.find((a) => a.name === "PinePlay-Lite-unsigned.ipa");
       const signedIpa = assets.find((a) => a.name === "PineShield.ipa");
       const unsignedIpa = assets.find((a) => a.name === "PineShield-unsigned.ipa");
       const releaseManifest = assets.find((a) => a.name === "manifest.plist");
       const dateStr = formatViDate(release.published_at || release.created_at);
+
+      if (pcSetup) {
+        applyIpaButton(
+          pcSetupLink,
+          pcSetupLabel,
+          pcSetupSub,
+          pcSetup,
+          "Tải PinePlay-PC-Setup.exe (Khuyên dùng)",
+          "Tải PinePlay-PC-Setup.exe (Khuyên dùng)",
+          formatViDate(pcSetup.updated_at || dateStr)
+        );
+        if (pcMetaBadge) {
+          const pcSize = formatMegabytes(pcSetup.size);
+          pcMetaBadge.textContent = "Bản mới nhất" + (pcSize ? " · " + pcSize : "");
+        }
+      }
+      if (pcPortable) {
+        applyIpaButton(
+          pcPortableLink,
+          pcPortableLabel,
+          pcPortableSub,
+          pcPortable,
+          "Tải PinePlay-PC-Portable.exe (Chạy ngay không cần cài)",
+          "Tải PinePlay-PC-Portable.exe (Chạy ngay không cần cài)",
+          formatViDate(pcPortable.updated_at || dateStr)
+        );
+      }
 
       const activeLite = signedLite || unsignedLite;
       const activeFull = signedIpa || unsignedIpa;

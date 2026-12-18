@@ -326,5 +326,35 @@ test("startup-guard logging, GPU compat fallback, and main.js BrowserWindow regr
   assert.match(mainJs, /openDevTools/);
   assert.match(mainJs, /disableHardwareAcceleration/);
   assert.match(mainJs, /quitCleanly/);
+  assert.match(mainJs, /drawerOpenOnBoot/);
 });
+
+test("one-click NSIS packaging, auto-updater, Worker exchange, and Settings/UI polish checks", () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(DESKTOP_ROOT, "package.json"), "utf8"));
+  assert.equal(pkg.build.nsis.oneClick, true);
+  assert.equal(pkg.build.nsis.perMachine, false);
+  assert.equal(pkg.build.nsis.allowToChangeInstallationDirectory, false);
+  assert.equal(pkg.build.nsis.deleteAppDataOnUninstall, false);
+  assert.ok(pkg.dependencies["electron-updater"]);
+  assert.ok(Array.isArray(pkg.build.publish) && pkg.build.publish[0].provider === "github");
+
+  const indexHtml = fs.readFileSync(path.join(RENDERER_ROOT, "index.html"), "utf8");
+  assert.match(indexHtml, /<details id="advancedSettingsDetails" class="card advanced-details">/);
+  assert.equal(/<details id="advancedSettingsDetails"[^>]*\bopen\b/.test(indexHtml), false);
+  assert.match(indexHtml, /<div id="drawerEmptyState"/);
+  assert.match(indexHtml, /id="drawerResultText"[^>]*spellcheck="false"/);
+  assert.match(indexHtml, /id="updateBanner"/);
+
+  const stylesCss = fs.readFileSync(path.join(RENDERER_ROOT, "styles.css"), "utf8");
+  assert.match(stylesCss, /::-webkit-scrollbar-thumb/);
+  assert.match(stylesCss, /white-space:\s*nowrap/);
+
+  const geminiJs = fs.readFileSync(path.join(SRC_ROOT, "ai", "gemini-client.js"), "utf8");
+  assert.match(geminiJs, /rateLimited:\s*true/);
+  assert.match(geminiJs, /needsSetup:\s*true/);
+
+  const authSyncJs = fs.readFileSync(path.join(SRC_ROOT, "main", "auth-sync.js"), "utf8");
+  assert.match(authSyncJs, /\/auth\/google\/exchange/);
+});
+
 

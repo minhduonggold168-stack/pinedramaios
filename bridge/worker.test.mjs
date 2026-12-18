@@ -699,4 +699,139 @@ test("POST /ai/gemini enforces auth and streams response when authenticated", as
   assert.equal(seenApiKeyHeader, "test-gemini-secret-value");
   const streamText = await aiRes.text();
   assert.match(streamText, /Tom tat xong/);
+
+  // Per-user rate limit enforcement (30 req/min)
+  let hit429 = false;
+  for (let i = 0; i < 31; i += 1) {
+    const r = await handleRequest(
+      new Request("https://bridge.example/ai/gemini", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${authJson.session_token}`,
+        },
+        body: JSON.stringify({ prompt: "Ping", mode: "fast" }),
+      }),
+      env,
+      { fetchImpl }
+    );
+    if (r.status === 429) {
+      hit429 = true;
+      const errBody = await r.json();
+      assert.equal(errBody.code, "rate_limited");
+      assert.ok(Number(errBody.retry_after_sec) >= 1);
+      break;
+    }
+  }
+  assert.equal(hit429, true);
+});
+
+test("POST /auth/google/exchange verifies loopback redirect_uri, injects Cloudflare secret safely, and hashes session token", async () => {
+  _resetTestState();
+  const rsa = await createTestRsaIdentity("kid-exch");
+  const nowSec = Math.floor(Date.now() / 1000);
+  const signedIdToken = await signJwt(
+    rsa.keyPair.privateKey,
+    { alg: "RS256", kid: "kid-exch" },
+    {
+      iss: "https://accounts.google.com",
+      aud: "desktop-client-id.apps.googleusercontent.com",
+      sub: "sub-exch-user",
+      email: "exchuser@gmail.com",
+      email_verified: true,
+      name: "One Click User",
+      exp: nowSec + 3600,
+    }
+  );
+
+  let seenSecretInGooglePost = "";
+  const db = new MockD1Database();
+  const env = {
+    DB: db,
+    GOOGLE_CLIENT_IDS: "desktop-client-id.apps.googleusercontent.com",
+    GOOGLE_DESKTOP_CLIENT_SECRET: "cloudflare-only-desktop-secret",
+  };
+  const fetchImpl = async (url, init) => {
+    const target = String(url);
+    if (target.includes("oauth2/v3/certs")) {
+      return new Response(JSON.stringify({ keys: [rsa.publicJwk] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (target === "https://oauth2.googleapis.com/token") {
+      const form = new URLSearchParams(String(init.body || ""));
+      seenSecretInGooglePost = form.get("client_secret") || "";
+      assert.equal(form.get("code"), "auth-code-123");
+      assert.equal(form.get("code_verifier"), "verifier-xyz");
+      return new Response(JSON.stringify({ id_token: signedIdToken }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    throw new Error(`Unexpected fetch: ${target}`);
+  };
+
+  // Reject non-loopback redirect_uri
+  for (const badRedirect of [
+    "https://evil.example/callback",
+    "http://192.168.1.5:8080/callback",
+    "http://user:pass@127.0.0.1:9000/callback",
+  ]) {
+    const badRes = await handleRequest(
+      new Request("https://bridge.example/auth/google/exchange", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          code: "auth-code-123",
+          code_verifier: "verifier-xyz",
+          redirect_uri: badRedirect,
+        }),
+      }),
+      env,
+      { fetchImpl }
+    );
+    assert.equal(badRes.status, 400);
+  }
+
+  // Reject missing code_verifier
+  const missingVerifierRes = await handleRequest(
+    new Request("https://bridge.example/auth/google/exchange", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        code: "auth-code-123",
+        redirect_uri: "http://127.0.0.1:43210/callback",
+      }),
+    }),
+    env,
+    { fetchImpl }
+  );
+  assert.equal(missingVerifierRes.status, 400);
+
+  // Valid loopback exchange
+  const okRes = await handleRequest(
+    new Request("https://bridge.example/auth/google/exchange", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        code: "auth-code-123",
+        code_verifier: "verifier-xyz",
+        redirect_uri: "http://127.0.0.1:43210/callback",
+        client_id: "desktop-client-id.apps.googleusercontent.com",
+        device_name: "Win11-Share",
+      }),
+    }),
+    env,
+    { fetchImpl }
+  );
+  assert.equal(okRes.status, 200);
+  assert.equal(seenSecretInGooglePost, "cloudflare-only-desktop-secret");
+
+  const rawRespText = await okRes.text();
+  assert.equal(rawRespText.includes("cloudflare-only-desktop-secret"), false);
+  const okJson = JSON.parse(rawRespText);
+  assert.equal(okJson.user.email, "exchuser@gmail.com");
+  assert.equal(db.sessions.has(okJson.session_token), false);
+  assert.equal(db.sessions.has(await sha256Hex(okJson.session_token)), true);
 });

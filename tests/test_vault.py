@@ -938,6 +938,9 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
             "user_sync_items",
         ):
             self.assertIn(sym, worker_js)
+        self.assertIn("/auth/google/exchange", worker_js)
+        self.assertIn("GOOGLE_DESKTOP_CLIENT_SECRET", worker_js)
+        self.assertIn("rate_limited", worker_js)
         self.assertNotIn("ADMIN_TOKEN", worker_js)
 
         wrangler = (REPO_ROOT / "bridge" / "wrangler.toml").read_text(encoding="utf-8")
@@ -1016,6 +1019,8 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
             "apple-mobile-web-app-status-bar-style",
             "theme-color",
             "PinePlay-Lite-unsigned.ipa",
+            "PinePlay-PC-Setup.exe",
+            "PinePlay-PC-Portable.exe",
             "./profiles/pineshield-adguard.mobileconfig",
             "./profiles/pineshield-mullvad.mobileconfig",
             "vaultStatusCard",
@@ -1042,9 +1047,16 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
             + list((desktop_root / "tests").rglob("*.mjs"))
             + [desktop_root / "scripts" / "run_smoke_test.mjs"]
         )
-        self.assertGreaterEqual(len(js_files), 14)
+        self.assertGreaterEqual(len(js_files), 15)
         for js_file in js_files:
             scan_js_delimiters(js_file)
+
+        pkg = json.loads((desktop_root / "package.json").read_text(encoding="utf-8"))
+        self.assertTrue(pkg["build"]["nsis"]["oneClick"])
+        self.assertFalse(pkg["build"]["nsis"]["perMachine"])
+        self.assertFalse(pkg["build"]["nsis"]["allowToChangeInstallationDirectory"])
+        self.assertFalse(pkg["build"]["nsis"]["deleteAppDataOnUninstall"])
+        self.assertIn("electron-updater", pkg["dependencies"])
 
         forbidden_patterns = [
             re.compile(r"\belectron\b", re.IGNORECASE),

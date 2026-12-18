@@ -11,8 +11,9 @@ Trạm điều phối Cloud Google + đồng bộ đa tài khoản trên Cloudfl
 
 1. **D1 Binding:** Variable name **`DB`**, trỏ tới `pineplay-bridge-db`.
 2. **Environment Variable (Plaintext):** **`GOOGLE_CLIENT_IDS`** = danh sách Client ID được phép đăng nhập (tách bằng dấu phẩy, ví dụ `xxxx.apps.googleusercontent.com`).
-3. **Secret (Encrypted):** **`GEMINI_API_KEY`** = khóa Google AI Studio (chỉ bắt buộc nếu muốn dùng trợ lý AI qua proxy Worker; người dùng cũng có thể tự gắn khóa cá nhân trong Cài đặt ứng dụng).
-4. *(Tùy chọn)* **`GEMINI_MODEL_FAST`** (mặc định `gemini-2.5-flash`) và **`GEMINI_MODEL_DEEP`** (mặc định `gemini-2.5-pro`).
+3. **Secret (Encrypted):** **`GOOGLE_DESKTOP_CLIENT_SECRET`** = Client Secret của Desktop OAuth *(nếu Google Cloud OAuth Desktop Client của bạn yêu cầu secret khi đổi mã PKCE — giữ bí mật trên Cloudflare để người dùng app Windows đăng nhập 1 bấm mà không phải tự nhập)*.
+4. **Secret (Encrypted):** **`GEMINI_API_KEY`** = khóa Google AI Studio (tùy chọn nếu muốn chia sẻ trợ lý AI chung qua Worker, có rate limit 30 lượt/phút theo từng `user_id`; người dùng cũng có thể tự gắn khóa cá nhân trong Tùy chọn nâng cao).
+5. *(Tùy chọn)* **`GEMINI_MODEL_FAST`** (mặc định `gemini-2.5-flash`) và **`GEMINI_MODEL_DEEP`** (mặc định `gemini-2.5-pro`).
 
 ---
 
