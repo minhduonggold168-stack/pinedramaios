@@ -24,6 +24,7 @@
     focusMode: false,
     hasActiveMedia: false,
     updateBannerOpen: false,
+    updateState: null,
     lastRawExcerpt: "",
     recorder: null,
     recordingStream: null,
@@ -263,6 +264,7 @@
     $("setAutoStart").checked = Boolean(s.autoStartWindows);
     $("setAutoSleep").checked = s.autoSleepTabs !== false;
     $("setLightMode").checked = Boolean(s.lightMode);
+    if ($("setAutoUpdate")) $("setAutoUpdate").checked = Boolean(s.autoUpdateEnabled);
     $("setGpuCompat").checked = Boolean(state.gpuCompat && state.gpuCompat.disableHardwareAcceleration);
     $("setMediaDir").value = s.mediaBaseDir || "";
     $("setWhisperBin").value = s.whisperBinaryPath || "";
@@ -274,6 +276,115 @@
     $("setGeminiKey").placeholder = s.hasPersonalGeminiKey
       ? "Đã lưu khóa cá nhân (nhập mới để thay đổi)..."
       : "Nhập khóa Google AI Studio cá nhân...";
+  }
+
+  function renderUpdateState(u) {
+    state.updateState = u || state.updateState;
+    const cur = state.updateState || {
+      status: "idle",
+      availableVersion: "",
+      percent: 0,
+      message: "",
+      isPortable: false,
+      showBanner: false,
+    };
+
+    const statusEl = $("updateStatusText");
+    const checkBtn = $("checkUpdatesBtn");
+    const setActionBtn = $("settingsUpdateActionBtn");
+    const setManualBtn = $("settingsManualDownloadBtn");
+
+    if (statusEl) {
+      statusEl.textContent = cur.message || "";
+    }
+
+    if (checkBtn && setActionBtn && setManualBtn) {
+      checkBtn.classList.remove("hidden");
+      checkBtn.disabled = false;
+      checkBtn.textContent = "Kiểm tra cập nhật";
+      setActionBtn.classList.add("hidden");
+      setActionBtn.disabled = false;
+      setManualBtn.classList.add("hidden");
+
+      if (cur.status === "checking") {
+        checkBtn.disabled = true;
+        checkBtn.textContent = "Đang kiểm tra...";
+      } else if (cur.status === "available") {
+        setActionBtn.classList.remove("hidden");
+        setActionBtn.textContent = cur.isPortable ? "Tải bản mới" : "Cập nhật ngay";
+      } else if (cur.status === "downloading") {
+        checkBtn.classList.add("hidden");
+        setActionBtn.classList.remove("hidden");
+        setActionBtn.disabled = true;
+        setActionBtn.textContent = `Đang tải ${Math.round(cur.percent || 0)}%`;
+      } else if (cur.status === "downloaded") {
+        setActionBtn.classList.remove("hidden");
+        setActionBtn.textContent = "Khởi động lại để cập nhật";
+      } else if (cur.status === "error") {
+        setActionBtn.classList.remove("hidden");
+        setActionBtn.textContent = "Thử lại";
+        setManualBtn.classList.remove("hidden");
+      }
+    }
+
+    const bannerEl = $("updateBanner");
+    const bannerText = $("updateBannerText");
+    const primaryBtn = $("updatePrimaryBtn");
+    const secondaryBtn = $("updateSecondaryBtn");
+    const shouldShowBanner = Boolean(cur.showBanner && !(state.settings && state.settings.lightMode));
+
+    if (bannerEl && bannerText && primaryBtn && secondaryBtn) {
+      if (shouldShowBanner) {
+        secondaryBtn.classList.add("hidden");
+        primaryBtn.disabled = false;
+        if (cur.status === "available") {
+          bannerText.textContent = cur.availableVersion
+            ? `Đã có PinePlay ${cur.availableVersion}`
+            : "Đã có bản cập nhật mới";
+          primaryBtn.textContent = cur.isPortable ? "Tải bản mới" : "Cập nhật ngay";
+        } else if (cur.status === "downloading") {
+          bannerText.textContent = cur.availableVersion
+            ? `Đang tải PinePlay ${cur.availableVersion} (${Math.round(cur.percent || 0)}%)`
+            : `Đang tải bản cập nhật (${Math.round(cur.percent || 0)}%)`;
+          primaryBtn.textContent = `Đang tải ${Math.round(cur.percent || 0)}%`;
+          primaryBtn.disabled = true;
+        } else if (cur.status === "downloaded") {
+          bannerText.textContent = cur.availableVersion
+            ? `PinePlay ${cur.availableVersion} sẵn sàng cài khi khởi động lại`
+            : "Sẵn sàng cài khi khởi động lại";
+          primaryBtn.textContent = "Khởi động lại để cập nhật";
+        } else if (cur.status === "error") {
+          bannerText.textContent = cur.message || "Không thể kiểm tra hoặc tải bản cập nhật lúc này.";
+          primaryBtn.textContent = "Thử lại";
+          secondaryBtn.classList.remove("hidden");
+        }
+        bannerEl.classList.remove("hidden");
+      } else {
+        bannerEl.classList.add("hidden");
+      }
+    }
+
+    if (state.updateBannerOpen !== shouldShowBanner) {
+      state.updateBannerOpen = shouldShowBanner;
+      syncOverlayToMain();
+    }
+  }
+
+  async function handleUpdatePrimaryAction() {
+    const cur = state.updateState || {};
+    if (cur.status === "available") {
+      if (cur.isPortable) {
+        await window.pineplay.openManualDownload(true);
+      } else {
+        await window.pineplay.downloadUpdate();
+      }
+      return;
+    }
+    if (cur.status === "downloaded") {
+      await window.pineplay.installUpdate();
+      return;
+    }
+    await window.pineplay.checkForUpdates();
   }
 
   function updateUnreadBadges() {
@@ -1099,25 +1210,34 @@
       await window.pineplay.clearCache();
       showToast("Đã dọn bộ nhớ đệm, vẫn giữ nguyên đăng nhập.");
     });
+    $("setAutoUpdate").addEventListener("change", async (e) => {
+      const enabled = Boolean(e.target.checked);
+      await window.pineplay.updateSettings({ autoUpdateEnabled: enabled });
+      showToast(
+        enabled
+          ? "Đã bật tự động tải và cài khi khởi động lại."
+          : "Đã chuyển sang chế độ bấm để cập nhật."
+      );
+    });
     $("checkUpdatesBtn").addEventListener("click", () => {
       window.pineplay.checkForUpdates();
-      showToast("Đang kiểm tra bản cập nhật mới...");
     });
-    $("updateNowBtn").addEventListener("click", async () => {
-      $("updateNowBtn").disabled = true;
-      $("updateNowBtn").textContent = "Đang tải...";
-      try {
-        await window.pineplay.installUpdate();
-      } catch {
-        $("updateNowBtn").disabled = false;
-        $("updateNowBtn").textContent = "Cập nhật ngay";
-        showToast("Không thể tải cập nhật lúc này.");
+    $("settingsUpdateActionBtn").addEventListener("click", () => handleUpdatePrimaryAction());
+    $("settingsManualDownloadBtn").addEventListener("click", () =>
+      window.pineplay.openManualDownload(Boolean(state.updateState && state.updateState.isPortable))
+    );
+    $("updatePrimaryBtn").addEventListener("click", () => handleUpdatePrimaryAction());
+    $("updateSecondaryBtn").addEventListener("click", () =>
+      window.pineplay.openManualDownload(Boolean(state.updateState && state.updateState.isPortable))
+    );
+    $("updateDismissBtn").addEventListener("click", async () => {
+      const next = await window.pineplay.dismissUpdateBanner();
+      if (next) renderUpdateState(next);
+      else {
+        state.updateBannerOpen = false;
+        $("updateBanner").classList.add("hidden");
+        syncOverlayToMain();
       }
-    });
-    $("updateDismissBtn").addEventListener("click", () => {
-      state.updateBannerOpen = false;
-      $("updateBanner").classList.add("hidden");
-      syncOverlayToMain();
     });
 
     // Quick Capture Modal
@@ -1149,6 +1269,7 @@
       updateSidebarNavActive();
       renderAccountHeaderAndList();
       applySettingsToInputs();
+      renderUpdateState();
       updateUnreadBadges();
     });
 
@@ -1191,22 +1312,13 @@
       }
     });
 
-    window.pineplay.onEvent("update:available", (info) => {
-      const ver = info && info.version ? ` v${info.version}` : "";
-      $("updateBannerText").textContent = `Đã có bản cập nhật mới${ver} cho PinePlay PC.`;
-      state.updateBannerOpen = true;
-      $("updateBanner").classList.remove("hidden");
-      syncOverlayToMain();
-    });
-    window.pineplay.onEvent("update:progress", (p) => {
-      $("updateNowBtn").textContent = `Đang tải ${Math.round((p && p.percent) || 0)}%`;
+    window.pineplay.onEvent("update:state", (u) => {
+      renderUpdateState(u);
     });
     window.pineplay.onEvent("update:up-to-date", () => {
-      if (state.route === "settings") showToast("Bạn đang dùng phiên bản mới nhất.");
+      if (state.route === "settings") showToast("Bạn đang dùng bản mới nhất.");
     });
     window.pineplay.onEvent("update:error", (e) => {
-      $("updateNowBtn").disabled = false;
-      $("updateNowBtn").textContent = "Cập nhật ngay";
       if (state.route === "settings" && e && e.message) showToast(e.message);
     });
 
@@ -1250,6 +1362,7 @@
       syncOverlayToMain();
       renderAccountHeaderAndList();
       applySettingsToInputs();
+      if (boot.updateState) renderUpdateState(boot.updateState);
       updateUnreadBadges();
       renderStudioMasks();
     } catch (err) {

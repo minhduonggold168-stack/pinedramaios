@@ -49,8 +49,9 @@
   <div id="updateBanner" class="update-banner hidden">
     <span id="updateBannerText">Đã có bản cập nhật mới</span>
     <div class="row">
-      <button id="updateNowBtn" class="primary" style="padding: 3px 10px; font-size: 11.5px;">Cập nhật ngay</button>
-      <button id="updateDismissBtn" class="icon-btn" title="Ẩn thông báo">×</button>
+      <button id="updatePrimaryBtn" class="primary" style="padding: 3px 10px; font-size: 11.5px;">Cập nhật ngay</button>
+      <button id="updateSecondaryBtn" class="hidden" style="padding: 3px 10px; font-size: 11.5px;">Tải thủ công</button>
+      <button id="updateDismissBtn" style="padding: 3px 9px; font-size: 11.5px;">Để sau</button>
     </div>
   </div>
 
@@ -418,9 +419,23 @@
             <span id="storageStatsLabel" class="muted">Đang tính dung lượng...</span>
             <button id="clearCacheBtn">Dọn bộ nhớ đệm</button>
           </div>
+          <div class="row-between" style="padding: 8px 0; border-top: 1px solid var(--border-subtle);">
+            <div style="min-width:0;">
+              <div id="appVersionLabel" class="muted">Phiên bản 1.0.3</div>
+              <div id="updateStatusText" class="muted" style="margin-top:2px;"></div>
+            </div>
+            <div class="row" style="flex-wrap:wrap; justify-content:flex-end;">
+              <button id="checkUpdatesBtn">Kiểm tra cập nhật</button>
+              <button id="settingsUpdateActionBtn" class="primary hidden">Cập nhật ngay</button>
+              <button id="settingsManualDownloadBtn" class="hidden">Tải thủ công</button>
+            </div>
+          </div>
           <div class="row-between" style="padding-top: 8px; border-top: 1px solid var(--border-subtle);">
-            <span id="appVersionLabel" class="muted">Phiên bản 1.0.2</span>
-            <button id="checkUpdatesBtn">Kiểm tra cập nhật</button>
+            <div>
+              <strong>Tự động cập nhật khi có bản mới</strong>
+              <div class="muted">Tự tải bản mới ở chế độ nền và cài gọn khi bạn tắt ứng dụng.</div>
+            </div>
+            <label class="switch"><input id="setAutoUpdate" type="checkbox" /><span class="slider"></span></label>
           </div>
         </div>
       </div>

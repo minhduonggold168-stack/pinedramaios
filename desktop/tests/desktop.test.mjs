@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -35,6 +36,14 @@ const {
 } = require(path.join(SRC_ROOT, "main", "startup-guard.js"));
 const { GOOGLE_DESKTOP_CLIENT_ID } = require(path.join(SRC_ROOT, "config", "app-config.js"));
 const { AuthSyncService } = require(path.join(SRC_ROOT, "main", "auth-sync.js"));
+const {
+  AppUpdaterController,
+  formatFriendlyUpdateError,
+  PORTABLE_DOWNLOAD_URL,
+  RELEASES_LATEST_URL,
+  INITIAL_CHECK_DELAY_MS,
+  PERIODIC_CHECK_INTERVAL_MS,
+} = require(path.join(SRC_ROOT, "main", "updater.js"));
 
 function walkFiles(dir, extFilter) {
   const out = [];
@@ -333,15 +342,17 @@ test("startup-guard logging, GPU compat fallback, and main.js BrowserWindow regr
 
 test("one-click NSIS packaging, auto-updater, Worker exchange, and Settings/UI polish checks", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(DESKTOP_ROOT, "package.json"), "utf8"));
-  assert.equal(pkg.version, "1.0.2");
+  assert.equal(pkg.version, "1.0.3");
   assert.equal(
     GOOGLE_DESKTOP_CLIENT_ID,
     "741435256696-0mjedr8usr00cfjrf97ee87t3le3llrs.apps.googleusercontent.com"
   );
+  assert.equal(pkg.build.win.verifyUpdateCodeSignature, false);
   assert.equal(pkg.build.nsis.oneClick, true);
   assert.equal(pkg.build.nsis.perMachine, false);
   assert.equal(pkg.build.nsis.allowToChangeInstallationDirectory, false);
   assert.equal(pkg.build.nsis.deleteAppDataOnUninstall, false);
+  assert.equal(pkg.build.nsis.differentialPackage, false);
   assert.ok(pkg.dependencies["electron-updater"]);
   assert.ok(Array.isArray(pkg.build.publish) && pkg.build.publish[0].provider === "github");
 
@@ -351,6 +362,8 @@ test("one-click NSIS packaging, auto-updater, Worker exchange, and Settings/UI p
   assert.match(indexHtml, /<div id="drawerEmptyState"/);
   assert.match(indexHtml, /id="drawerResultText"[^>]*spellcheck="false"/);
   assert.match(indexHtml, /id="updateBanner"/);
+  assert.match(indexHtml, /id="setAutoUpdate"/);
+  assert.match(indexHtml, /id="updateStatusText"/);
 
   const stylesCss = fs.readFileSync(path.join(RENDERER_ROOT, "styles.css"), "utf8");
   assert.match(stylesCss, /::-webkit-scrollbar-thumb/);
@@ -425,5 +438,219 @@ test("AuthSyncService uses Worker exchange without local secret and blocks custo
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+function createMockAutoUpdater() {
+  const emitter = new EventEmitter();
+  emitter.autoDownload = true;
+  emitter.autoInstallOnAppQuit = true;
+  emitter.allowPrerelease = false;
+  emitter.allowDowngrade = false;
+  emitter.checkCalls = 0;
+  emitter.downloadCalls = 0;
+  emitter.quitCalls = [];
+  emitter.checkForUpdates = async () => {
+    emitter.checkCalls += 1;
+    return { updateInfo: { version: "1.0.3" } };
+  };
+  emitter.downloadUpdate = async () => {
+    emitter.downloadCalls += 1;
+    return ["setup.exe"];
+  };
+  emitter.quitAndInstall = (silent, forceRun) => {
+    emitter.quitCalls.push({ silent, forceRun });
+  };
+  return emitter;
+}
+
+test("AppUpdaterController supports click-to-update, auto-update, Portable links, Light Mode, friendly errors, and CI guards", async () => {
+  const events = [];
+  const openedUrls = [];
+  let cleanupCalled = 0;
+  let settings = { autoUpdateEnabled: false, lightMode: false };
+
+  const mockUpdater = createMockAutoUpdater();
+  const mockShell = {
+    openExternal: (url) => {
+      openedUrls.push(url);
+      return Promise.resolve();
+    },
+  };
+
+  // 1. Click-to-update mode (autoUpdateEnabled = false)
+  const ctrl = new AppUpdaterController({
+    autoUpdater: mockUpdater,
+    shell: mockShell,
+    isPackaged: true,
+    appVersion: "1.0.2",
+    env: {},
+    isSmokeTest: false,
+    getSettings: () => settings,
+    onBeforeInstall: () => {
+      cleanupCalled += 1;
+    },
+    emitEvent: (ch, data) => events.push({ ch, data }),
+  });
+
+  assert.equal(mockUpdater.autoDownload, false);
+  assert.equal(mockUpdater.autoInstallOnAppQuit, false);
+
+  await ctrl.checkForUpdates(true);
+  mockUpdater.emit("update-available", { version: "1.0.3" });
+  assert.equal(ctrl.getState().status, "available");
+  assert.equal(ctrl.getState().availableVersion, "1.0.3");
+  assert.equal(ctrl.getState().message, "Đã có bản 1.0.3");
+  assert.equal(ctrl.getState().showBanner, true);
+  assert.equal(mockUpdater.downloadCalls, 0);
+
+  await ctrl.downloadUpdate({ manual: true });
+  assert.equal(mockUpdater.downloadCalls, 1);
+  mockUpdater.emit("download-progress", { percent: 44.6 });
+  assert.equal(ctrl.getState().status, "downloading");
+  assert.equal(ctrl.getState().percent, 45);
+  assert.equal(ctrl.getState().message, "Đang tải 45%");
+  assert.equal(ctrl.getState().showBanner, true);
+
+  mockUpdater.emit("update-downloaded", { version: "1.0.3" });
+  assert.equal(ctrl.getState().status, "downloaded");
+  assert.equal(ctrl.getState().message, "Sẵn sàng cài khi khởi động lại");
+  // Must NOT restart automatically without user click
+  assert.equal(mockUpdater.quitCalls.length, 0);
+
+  const installRes = ctrl.installDownloadedUpdate();
+  assert.equal(installRes.ok, true);
+  assert.equal(cleanupCalled, 1);
+  assert.deepEqual(mockUpdater.quitCalls, [{ silent: true, forceRun: true }]);
+
+  // 2. Auto-update ON mode (background download + autoInstallOnAppQuit)
+  const autoUpdater2 = createMockAutoUpdater();
+  let settings2 = { autoUpdateEnabled: true, lightMode: false };
+  const autoCtrl = new AppUpdaterController({
+    autoUpdater: autoUpdater2,
+    shell: mockShell,
+    isPackaged: true,
+    appVersion: "1.0.2",
+    env: {},
+    getSettings: () => settings2,
+    emitEvent: (ch, data) => events.push({ ch, data }),
+  });
+  assert.equal(autoUpdater2.autoDownload, true);
+  assert.equal(autoUpdater2.autoInstallOnAppQuit, true);
+  autoUpdater2.emit("update-available", { version: "1.0.3" });
+  assert.equal(autoCtrl.getState().showBanner, false);
+  autoUpdater2.emit("download-progress", { percent: 70 });
+  assert.equal(autoCtrl.getState().showBanner, false);
+  autoUpdater2.emit("update-downloaded", { version: "1.0.3" });
+  assert.equal(autoCtrl.getState().status, "downloaded");
+  assert.equal(autoCtrl.getState().showBanner, true);
+  assert.equal(autoUpdater2.autoInstallOnAppQuit, true);
+
+  // 3. Light Mode suppresses banner overlays completely even when available or downloaded
+  settings2 = { autoUpdateEnabled: false, lightMode: true };
+  autoCtrl.applySettings(settings2);
+  assert.equal(autoCtrl.getState().showBanner, false);
+  autoUpdater2.emit("update-available", { version: "1.0.3" });
+  assert.equal(autoCtrl.getState().status, "available");
+  assert.equal(autoCtrl.getState().showBanner, false);
+
+  // 4. Portable build opens external Releases link instead of quitAndInstall
+  const portableUpdater = createMockAutoUpdater();
+  const portableCtrl = new AppUpdaterController({
+    autoUpdater: portableUpdater,
+    shell: mockShell,
+    isPackaged: true,
+    appVersion: "1.0.2",
+    env: { PORTABLE_EXECUTABLE_FILE: "C:\\Downloads\\PinePlay-PC-Portable.exe" },
+    getSettings: () => ({ autoUpdateEnabled: true, lightMode: false }),
+  });
+  assert.equal(portableCtrl.isPortable, true);
+  assert.equal(portableUpdater.autoDownload, false);
+  portableUpdater.emit("update-available", { version: "1.0.3" });
+  assert.equal(portableCtrl.getState().showBanner, true);
+  const pDl = await portableCtrl.downloadUpdate();
+  assert.equal(pDl.portable, true);
+  assert.equal(pDl.url, PORTABLE_DOWNLOAD_URL);
+  assert.equal(openedUrls.includes(PORTABLE_DOWNLOAD_URL), true);
+  assert.equal(portableUpdater.quitCalls.length, 0);
+  portableCtrl.installDownloadedUpdate();
+  assert.equal(portableUpdater.quitCalls.length, 0);
+
+  // 5. Friendly Vietnamese error messages + manual fallback
+  assert.match(formatFriendlyUpdateError(new Error("net::ERR_INTERNET_DISCONNECTED")), /kết nối mạng/i);
+  assert.match(formatFriendlyUpdateError(new Error("HttpError: 403 rate limit exceeded")), /tạm thời/i);
+  assert.match(formatFriendlyUpdateError(new Error("sha512 checksum mismatch")), /không nguyên vẹn/i);
+  portableUpdater.emit("error", new Error("net::ERR_INTERNET_DISCONNECTED"));
+  assert.equal(portableCtrl.getState().status, "error");
+  assert.match(portableCtrl.getState().message, /kết nối mạng/i);
+  const manualRes = portableCtrl.openManualDownload(false);
+  assert.equal(manualRes.url, RELEASES_LATEST_URL);
+
+  // 6. CI / smoke-test / unpackaged disables periodic auto-check timers; packaged starts 10s + 4h timers
+  const fakeTimeouts = [];
+  const fakeIntervals = [];
+  const clearedTimeouts = [];
+  const clearedIntervals = [];
+
+  const ciCtrl = new AppUpdaterController({
+    autoUpdater: createMockAutoUpdater(),
+    shell: mockShell,
+    isPackaged: true,
+    appVersion: "1.0.3",
+    env: { PINEPLAY_DISABLE_AUTO_UPDATE: "1" },
+    setTimeoutFn: (fn, ms) => {
+      fakeTimeouts.push({ fn, ms });
+      return fakeTimeouts.length;
+    },
+    setIntervalFn: (fn, ms) => {
+      fakeIntervals.push({ fn, ms });
+      return fakeIntervals.length;
+    },
+  });
+  assert.equal(ciCtrl.startPeriodicChecks(), false);
+  assert.equal(fakeTimeouts.length, 0);
+  assert.equal(fakeIntervals.length, 0);
+
+  const smokeCtrl = new AppUpdaterController({
+    autoUpdater: createMockAutoUpdater(),
+    shell: mockShell,
+    isPackaged: true,
+    appVersion: "1.0.3",
+    env: {},
+    isSmokeTest: true,
+    setTimeoutFn: (fn, ms) => {
+      fakeTimeouts.push({ fn, ms });
+      return 1;
+    },
+  });
+  assert.equal(smokeCtrl.startPeriodicChecks(), false);
+  assert.equal(fakeTimeouts.length, 0);
+
+  const prodCtrl = new AppUpdaterController({
+    autoUpdater: createMockAutoUpdater(),
+    shell: mockShell,
+    isPackaged: true,
+    appVersion: "1.0.3",
+    env: {},
+    isSmokeTest: false,
+    setTimeoutFn: (fn, ms) => {
+      fakeTimeouts.push({ fn, ms });
+      return 101;
+    },
+    clearTimeoutFn: (id) => clearedTimeouts.push(id),
+    setIntervalFn: (fn, ms) => {
+      fakeIntervals.push({ fn, ms });
+      return 202;
+    },
+    clearIntervalFn: (id) => clearedIntervals.push(id),
+  });
+  assert.equal(prodCtrl.startPeriodicChecks(), true);
+  assert.equal(fakeTimeouts.length, 1);
+  assert.equal(fakeTimeouts[0].ms, INITIAL_CHECK_DELAY_MS);
+  assert.equal(fakeIntervals.length, 1);
+  assert.equal(fakeIntervals[0].ms, PERIODIC_CHECK_INTERVAL_MS);
+  prodCtrl.stopPeriodicChecks();
+  assert.deepEqual(clearedTimeouts, [101]);
+  assert.deepEqual(clearedIntervals, [202]);
+});
+
 
 

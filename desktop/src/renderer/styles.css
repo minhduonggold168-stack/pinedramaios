@@ -571,8 +571,15 @@ body.drawer-open .tool-viewport { right: 340px; }
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 10px;
   font-size: 12px;
   z-index: 34;
+}
+
+.update-banner span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 body.sidebar-expanded .update-banner { left: 196px; }

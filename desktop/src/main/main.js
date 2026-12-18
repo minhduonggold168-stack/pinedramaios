@@ -455,6 +455,9 @@ function quitCleanly(exitCode = null) {
     clearInterval(sweepTimer);
     sweepTimer = null;
   }
+  if (appUpdater) {
+    appUpdater.stopPeriodicChecks();
+  }
   try {
     globalShortcut.unregisterAll();
   } catch {
@@ -658,10 +661,13 @@ function runMemoryOptimizationSweep(forceLight = false) {
 function toggleLightMode() {
   const settings = accountStore.getPublicSettings();
   const next = !settings.lightMode;
-  accountStore.updateSettings({
+  const updated = accountStore.updateSettings({
     lightMode: next,
     wakeWordEnabled: next ? false : settings.wakeWordEnabled,
   });
+  if (appUpdater) {
+    appUpdater.applySettings(updated);
+  }
   if (next) {
     runMemoryOptimizationSweep(true);
   }
@@ -886,10 +892,14 @@ function registerIpcHandlers() {
 
   ipcMain.handle("app:get-log-path", () => STARTUP_LOG_FILE);
   ipcMain.handle("app:get-version", () => app.getVersion());
+  ipcMain.handle("app:get-update-state", () => (appUpdater ? appUpdater.getState() : null));
   ipcMain.handle("app:check-updates", () => (appUpdater ? appUpdater.checkForUpdates(true) : { ok: false }));
-  ipcMain.handle("app:install-update", () =>
-    appUpdater ? appUpdater.downloadAndInstall() : { ok: false }
+  ipcMain.handle("app:download-update", () => (appUpdater ? appUpdater.downloadUpdate({ manual: true }) : { ok: false }));
+  ipcMain.handle("app:install-update", () => (appUpdater ? appUpdater.installDownloadedUpdate() : { ok: false }));
+  ipcMain.handle("app:open-manual-download", (_ev, preferPortable) =>
+    appUpdater ? appUpdater.openManualDownload(Boolean(preferPortable)) : { ok: false }
   );
+  ipcMain.handle("app:dismiss-update-banner", () => (appUpdater ? appUpdater.dismissBanner() : null));
 
   ipcMain.handle("media:control", async (_ev, { action, payload }) => {
     await controlActiveMedia(action, payload);
@@ -926,6 +936,7 @@ function registerIpcHandlers() {
     pipOpen: pipController ? pipController.isOpen() : false,
     hasAiCredential: geminiClient.hasAnyAiCredential(),
     gpuCompat: readGpuCompatState(GPU_COMPAT_FILE),
+    updateState: appUpdater ? appUpdater.getState() : null,
     downloads: downloader.listDownloadedMedia(),
     studioClips: studioEngine.listClips(),
   }));
@@ -989,6 +1000,9 @@ function registerIpcHandlers() {
     }
     if (patch && patch.mediaBaseDir) {
       studioEngine.startWatchingRecordings();
+    }
+    if (appUpdater && patch && (typeof patch.autoUpdateEnabled === "boolean" || typeof patch.lightMode === "boolean")) {
+      appUpdater.applySettings(updated);
     }
     emitStateUpdate();
     return updated;
@@ -1143,9 +1157,13 @@ function initServices() {
   contentScanner = new ContentScanner(accountStore, geminiClient);
   appUpdater = new AppUpdaterController({
     emitEvent: emitToShell,
+    getSettings: () => accountStore.getPublicSettings(),
+    isSmokeTest,
+    appVersion: app.getVersion(),
     onBeforeInstall: () => {
       if (pollTimer) clearInterval(pollTimer);
       if (sweepTimer) clearInterval(sweepTimer);
+      if (appUpdater) appUpdater.stopPeriodicChecks();
       try {
         globalShortcut.unregisterAll();
       } catch {
@@ -1156,6 +1174,7 @@ function initServices() {
     },
     log: (lvl, msg, extra) => appendStartupLog(STARTUP_LOG_FILE, lvl, msg, extra),
   });
+  appUpdater.applySettings(accountStore.getPublicSettings());
 
   pipController = new PipWindowController({
     preloadPath: path.join(PRELOAD_DIR, "pip-preload.js"),
@@ -1476,9 +1495,9 @@ if (!isSmokeTest && !app.requestSingleInstanceLock()) {
     if (!isSmokeTest) {
       pollTimer = setInterval(() => pollYouTubePlaybackState(), 1400);
       sweepTimer = setInterval(() => runMemoryOptimizationSweep(false), 90 * 1000);
-      setTimeout(() => {
-        if (appUpdater && !isQuitting) appUpdater.checkForUpdates(false).catch(() => null);
-      }, 8000);
+      if (appUpdater) {
+        appUpdater.startPeriodicChecks();
+      }
     }
   });
 
@@ -1487,6 +1506,7 @@ if (!isSmokeTest && !app.requestSingleInstanceLock()) {
       isQuitting = true;
       if (pollTimer) clearInterval(pollTimer);
       if (sweepTimer) clearInterval(sweepTimer);
+      if (appUpdater) appUpdater.stopPeriodicChecks();
       globalShortcut.unregisterAll();
       if (studioEngine) studioEngine.stopWatchingRecordings();
       if (tray && !tray.isDestroyed()) tray.destroy();

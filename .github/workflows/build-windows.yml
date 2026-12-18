@@ -89,11 +89,52 @@ jobs:
             Write-Host "::error::Missing dist/latest.yml for auto-updater"
             exit 1
           }
+          $latestRaw = Get-Content "dist/latest.yml" -Raw
           Write-Host "Verified dist/latest.yml:"
-          Get-Content "dist/latest.yml"
+          Write-Host $latestRaw
+
+          if ($latestRaw -match "\.blockmap|blockMapSize") {
+            Write-Host "::error::dist/latest.yml unexpectedly references blockmap while differentialPackage is disabled"
+            exit 1
+          }
+
+          $pathMatch = [regex]::Match($latestRaw, '(?m)^path:\s*(.+)$')
+          $urlMatch = [regex]::Match($latestRaw, '(?m)^\s*-\s*url:\s*(.+)$')
+          $shaMatch = [regex]::Match($latestRaw, '(?m)^sha512:\s*(.+)$')
+          $verMatch = [regex]::Match($latestRaw, '(?m)^version:\s*(.+)$')
+          if (!$pathMatch.Success -or !$urlMatch.Success -or !$shaMatch.Success -or !$verMatch.Success) {
+            Write-Host "::error::dist/latest.yml is missing required fields (version/path/url/sha512)"
+            exit 1
+          }
+
+          $ymlVersion = $verMatch.Groups[1].Value.Trim().Trim("'", '"')
+          $ymlPath = $pathMatch.Groups[1].Value.Trim().Trim("'", '"')
+          $ymlUrl = $urlMatch.Groups[1].Value.Trim().Trim("'", '"')
+          $ymlSha512 = $shaMatch.Groups[1].Value.Trim().Trim("'", '"')
+
+          if ($ymlPath -ne "PinePlay-PC-Setup.exe" -or $ymlUrl -ne "PinePlay-PC-Setup.exe") {
+            Write-Host "::error::dist/latest.yml path/url mismatch: path='$ymlPath', url='$ymlUrl'"
+            exit 1
+          }
+
+          $sha = [System.Security.Cryptography.SHA512]::Create()
+          $stream = [System.IO.File]::OpenRead((Resolve-Path "dist/PinePlay-PC-Setup.exe"))
+          try {
+            $actualSha512 = [Convert]::ToBase64String($sha.ComputeHash($stream))
+          } finally {
+            $stream.Dispose()
+            $sha.Dispose()
+          }
+          if ($actualSha512 -ne $ymlSha512) {
+            Write-Host "::error::SHA512 mismatch! latest.yml='$ymlSha512' actual='$actualSha512'"
+            exit 1
+          }
+          Write-Host "SHA512 verified 100% match for $ymlPath v$ymlVersion ($actualSha512)"
 
       - name: Run packaged Electron smoke test (normal + GPU compat)
         shell: pwsh
+        env:
+          PINEPLAY_DISABLE_AUTO_UPDATE: "1"
         run: |
           $ErrorActionPreference = "Stop"
           node desktop/scripts/run_smoke_test.mjs "desktop/dist/win-unpacked/PinePlay PC.exe"

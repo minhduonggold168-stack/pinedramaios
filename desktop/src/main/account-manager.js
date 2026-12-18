@@ -51,6 +51,7 @@ function defaultAppSettings() {
     autoStartWindows: false,
     autoSleepTabs: true,
     lightMode: false,
+    autoUpdateEnabled: false,
     mediaBaseDir: getDefaultMediaBaseDir(),
     whisperBinaryPath: "",
     whisperModelPath: "",
