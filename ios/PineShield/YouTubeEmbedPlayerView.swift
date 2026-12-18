@@ -643,7 +643,7 @@ final class YouTubePlayerController: ObservableObject {
                 guard let self, self.loadGeneration == generation, !self.userRequestedPause else { return }
                 if UIApplication.shared.applicationState != .active {
                     self.activatePlaybackSession()
-                    self.webView?.evaluateJavaScript("window.pineYTKeepAlive && window.pineYTKeepAlive();")
+                    self.webView?.evaluateJavaScript("window.pineYTKeepAlive && window.pineYTKeepAlive();", completionHandler: nil)
                 }
             }
         case .resolving:
@@ -883,7 +883,7 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
                         } else if stateCode == 2 && controller.isPlaying {
                             if !controller.userRequestedPause &&
                                 Date().timeIntervalSinceReferenceDate < controller.backgroundKeepAliveUntil {
-                                controller.webView?.evaluateJavaScript("window.pineYTKeepAlive && window.pineYTKeepAlive();")
+                                controller.webView?.evaluateJavaScript("window.pineYTKeepAlive && window.pineYTKeepAlive();", completionHandler: nil)
                             } else {
                                 controller.isPlaying = false
                                 controller.isBuffering = false
@@ -903,7 +903,7 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
                         if !controller.userRequestedPause &&
                             Date().timeIntervalSinceReferenceDate < controller.backgroundKeepAliveUntil {
                             controller.activatePlaybackSession()
-                            controller.webView?.evaluateJavaScript("window.pineYTKeepAlive && window.pineYTKeepAlive();")
+                            controller.webView?.evaluateJavaScript("window.pineYTKeepAlive && window.pineYTKeepAlive();", completionHandler: nil)
                         } else {
                             controller.isPlaying = false
                             controller.isBuffering = false
