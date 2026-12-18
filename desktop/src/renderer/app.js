@@ -252,6 +252,7 @@
     $("setAutoStart").checked = Boolean(s.autoStartWindows);
     $("setAutoSleep").checked = s.autoSleepTabs !== false;
     $("setLightMode").checked = Boolean(s.lightMode);
+    $("setGpuCompat").checked = Boolean(state.gpuCompat && state.gpuCompat.disableHardwareAcceleration);
     $("setMediaDir").value = s.mediaBaseDir || "";
     $("setWhisperBin").value = s.whisperBinaryPath || "";
     $("setWhisperModel").value = s.whisperModelPath || "";
@@ -1055,6 +1056,12 @@
     $("setLightMode").addEventListener("change", (e) =>
       window.pineplay.updateSettings({ lightMode: e.target.checked })
     );
+    $("setGpuCompat").addEventListener("change", async (e) => {
+      state.gpuCompat = await window.pineplay.setGpuCompat(e.target.checked);
+      $("relaunchAppBtn").classList.remove("hidden");
+      showToast("Đã lưu chế độ đồ họa tương thích. Bấm Khởi động lại ngay để áp dụng.");
+    });
+    $("relaunchAppBtn").addEventListener("click", () => window.pineplay.relaunchApp());
     $("pickMediaDirBtn").addEventListener("click", async () => {
       const dir = await window.pineplay.pickDirectory();
       if (dir) {
@@ -1101,6 +1108,7 @@
       state.settings = payload.settings || {};
       state.unreadCounts = payload.unreadCounts || state.unreadCounts;
       state.hasAiCredential = Boolean(payload.hasAiCredential);
+      state.gpuCompat = payload.gpuCompat || state.gpuCompat;
       updateSidebarNavActive();
       renderAccountHeaderAndList();
       applySettingsToInputs();
@@ -1164,18 +1172,24 @@
 
   async function init() {
     wireEvents();
-    const boot = await window.pineplay.getBootstrapState();
-    state.route = boot.route || "youtube";
-    state.accounts = boot.accounts || [];
-    state.activeAccount = boot.activeAccount || null;
-    state.settings = boot.settings || {};
-    state.unreadCounts = boot.unreadCounts || state.unreadCounts;
-    state.hasAiCredential = Boolean(boot.hasAiCredential);
-    updateSidebarNavActive();
-    renderAccountHeaderAndList();
-    applySettingsToInputs();
-    updateUnreadBadges();
-    renderStudioMasks();
+    try {
+      const boot = await window.pineplay.getBootstrapState();
+      state.route = boot.route || "youtube";
+      state.accounts = boot.accounts || [];
+      state.activeAccount = boot.activeAccount || null;
+      state.settings = boot.settings || {};
+      state.unreadCounts = boot.unreadCounts || state.unreadCounts;
+      state.hasAiCredential = Boolean(boot.hasAiCredential);
+      state.gpuCompat = boot.gpuCompat || null;
+      updateSidebarNavActive();
+      renderAccountHeaderAndList();
+      applySettingsToInputs();
+      updateUnreadBadges();
+      renderStudioMasks();
+    } catch (err) {
+      updateSidebarNavActive();
+      showToast("Khởi tạo một phần cấu hình bị chậm: " + (err && err.message ? err.message : ""));
+    }
   }
 
   init();

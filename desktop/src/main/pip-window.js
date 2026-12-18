@@ -11,6 +11,7 @@ class PipWindowController {
     this.htmlPath = options.htmlPath;
     this.onControl = options.onControl || (() => {});
     this.onClosed = options.onClosed || (() => {});
+    this.onLog = options.onLog || (() => {});
     this.pipWin = null;
     this.controlsView = null;
     this.attachedView = null;
@@ -61,6 +62,9 @@ class PipWindowController {
       },
     });
     this.pipWin.contentView.addChildView(this.controlsView);
+    this.controlsView.webContents.on("did-fail-load", (_ev, code, desc) => {
+      if (code !== -3) this.onLog("ERROR", "PiP controls did-fail-load", { code, desc });
+    });
     this.controlsView.webContents.loadFile(this.htmlPath, {
       query: {
         title: String(title || "PinePlay"),
@@ -76,6 +80,7 @@ class PipWindowController {
     }
 
     this.layoutViews();
+    this.pipWin.on("show", () => this.layoutViews());
 
     this.pipWin.on("resize", () => this.layoutViews());
     this.pipWin.on("moved", () => {

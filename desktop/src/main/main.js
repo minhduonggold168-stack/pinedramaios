@@ -2,7 +2,6 @@ const fs = require("node:fs");
 const path = require("node:path");
 const {
   app,
-  BaseWindow,
   BrowserWindow,
   Menu,
   Notification,
@@ -30,15 +29,56 @@ const { SnipOverlayController } = require("./snip-overlay");
 const { GeminiClient, buildExtractionPrompt } = require("../ai/gemini-client");
 const { ContentScanner } = require("../ai/content-scanner");
 const { ToolsRouter } = require("../ai/tools-router");
+const {
+  appendStartupLog,
+  readGpuCompatState,
+  writeGpuCompatState,
+  shouldDisableHardwareAcceleration,
+  recordGpuCrashAndShouldRelaunch,
+} = require("./startup-guard");
 
-const ASSETS_DIR = path.resolve(__dirname, "../../assets");
-const RENDERER_DIR = path.resolve(__dirname, "../renderer");
-const PRELOAD_DIR = path.resolve(__dirname, "../preload");
+function readCliArgValue(prefix) {
+  for (const arg of process.argv) {
+    if (arg.startsWith(prefix)) {
+      return arg.slice(prefix.length);
+    }
+  }
+  return "";
+}
+
+const isSmokeTest = process.argv.includes("--smoke-test");
+const smokeReportPath = readCliArgValue("--smoke-report=");
+const customUserDataDir = readCliArgValue("--user-data-dir=");
+if (customUserDataDir) {
+  app.setPath("userData", path.resolve(customUserDataDir));
+}
+
+const USER_DATA_DIR = app.getPath("userData");
+const STARTUP_LOG_FILE = path.join(USER_DATA_DIR, "startup.log");
+const GPU_COMPAT_FILE = path.join(USER_DATA_DIR, "gpu-compat.json");
+
+const initialGpuCompat = readGpuCompatState(GPU_COMPAT_FILE);
+if (shouldDisableHardwareAcceleration(initialGpuCompat, process.argv, process.env)) {
+  app.disableHardwareAcceleration();
+  appendStartupLog(STARTUP_LOG_FILE, "INFO", "Hardware acceleration disabled on startup", {
+    fromSavedState: Boolean(initialGpuCompat.disableHardwareAcceleration),
+    reason: initialGpuCompat.reason || "cli-or-env",
+  });
+} else {
+  appendStartupLog(STARTUP_LOG_FILE, "INFO", "Starting PinePlay PC with hardware acceleration");
+}
+
+const APP_ROOT = app.isPackaged ? app.getAppPath() : path.resolve(__dirname, "../..");
+const ASSETS_DIR = path.join(APP_ROOT, "assets");
+const RENDERER_DIR = path.join(APP_ROOT, "src", "renderer");
+const PRELOAD_DIR = path.join(APP_ROOT, "src", "preload");
 
 let mainWindow = null;
-let shellView = null;
 let tray = null;
 let isQuitting = false;
+let hasShownMain = false;
+let pollTimer = null;
+let sweepTimer = null;
 
 let accountStore = null;
 let authSync = null;
@@ -55,6 +95,12 @@ const sleepingViewUrls = new Map();
 const viewLastUsedAt = new Map();
 const configuredSessions = new WeakSet();
 const unreadCounts = { facebook: 0, messenger: 0, discord: 0 };
+
+const shellDiagnostics = {
+  didFailLoadErrors: [],
+  renderProcessGone: [],
+  consoleErrors: [],
+};
 
 let currentRoute = "youtube";
 let uiOverlayState = {
@@ -78,8 +124,8 @@ let lastMediaMeta = {
 };
 
 function emitToShell(channel, data) {
-  if (shellView && shellView.webContents && !shellView.webContents.isDestroyed()) {
-    shellView.webContents.send(channel, data);
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+    mainWindow.webContents.send(channel, data);
   }
 }
 
@@ -89,6 +135,17 @@ function getPlatformIcon() {
     return nativeImage.createFromPath(pngPath);
   }
   return nativeImage.createEmpty();
+}
+
+function showStartupErrorBox(title, body) {
+  appendStartupLog(STARTUP_LOG_FILE, "ERROR", `${title}: ${body}`);
+  if (!isSmokeTest) {
+    try {
+      dialog.showErrorBox(title, `${body}\n\nNhật ký khởi động: ${STARTUP_LOG_FILE}`);
+    } catch {
+      // ignore if dialog unavailable before ready
+    }
+  }
 }
 
 function isAuthPopupUrl(rawUrl) {
@@ -240,6 +297,9 @@ function getOrCreatePlatformView(platformId) {
   view.webContents.on("did-navigate-in-page", () => {
     applyCosmeticAndAdblockToView(view, platformId);
   });
+  view.webContents.on("render-process-gone", (_ev, details) => {
+    appendStartupLog(STARTUP_LOG_FILE, "WARN", `Platform view ${platformId} renderer gone`, details);
+  });
 
   if (platformId === "messenger" && def.fallbackUrl) {
     view.webContents.on("did-fail-load", (_ev, errorCode) => {
@@ -259,6 +319,7 @@ function getOrCreatePlatformView(platformId) {
 
       const settings = accountStore.getPublicSettings();
       if (
+        !isSmokeTest &&
         !settings.lightMode &&
         nextCount > prevCount &&
         (platformId === "messenger" || platformId === "discord") &&
@@ -293,7 +354,11 @@ function getOrCreatePlatformView(platformId) {
     mainWindow.contentView.addChildView(view);
   }
   view.setVisible(false);
-  view.webContents.loadURL(def.url).catch(() => null);
+  if (!isSmokeTest) {
+    view.webContents.loadURL(def.url).catch(() => null);
+  } else {
+    view.webContents.loadURL("about:blank").catch(() => null);
+  }
 
   platformViews.set(platformId, { view, partition: expectedPartition });
   viewLastUsedAt.set(platformId, Date.now());
@@ -301,10 +366,8 @@ function getOrCreatePlatformView(platformId) {
 }
 
 function layoutViews() {
-  if (!mainWindow || mainWindow.isDestroyed() || !shellView) return;
+  if (!mainWindow || mainWindow.isDestroyed()) return;
   const [width, height] = mainWindow.getContentSize();
-  shellView.setBounds({ x: 0, y: 0, width, height });
-
   const leftWidth = uiOverlayState.sidebarExpanded ? 196 : 52;
   const topHeight = 48;
   const rightWidth = uiOverlayState.drawerOpen ? 320 : 0;
@@ -318,20 +381,23 @@ function layoutViews() {
   const hasTransientPopup = Boolean(
     uiOverlayState.spotlightOpen || uiOverlayState.accountMenuOpen || uiOverlayState.modalOpen
   );
+  const availWidth = width - leftWidth - rightWidth;
+  const availHeight = height - topHeight - bottomHeight;
+  const canShowPlatform = isPlatformRoute && !hasTransientPopup && availWidth >= 100 && availHeight >= 100;
 
   for (const [platformId, entry] of platformViews.entries()) {
     const view = entry.view;
     if (pipController && pipController.attachedView === view) {
       continue;
     }
-    if (isPlatformRoute && platformId === currentRoute && !hasTransientPopup) {
-      view.setVisible(true);
+    if (canShowPlatform && platformId === currentRoute) {
       view.setBounds({
         x: leftWidth,
         y: topHeight,
-        width: Math.max(200, width - leftWidth - rightWidth),
-        height: Math.max(160, height - topHeight - bottomHeight),
+        width: availWidth,
+        height: availHeight,
       });
+      view.setVisible(true);
     } else {
       view.setVisible(false);
     }
@@ -351,6 +417,7 @@ async function switchRoute(routeId, targetUrl = "") {
 }
 
 function emitStateUpdate() {
+  if (!accountStore) return;
   emitToShell("app:state-updated", {
     route: currentRoute,
     accounts: accountStore.listAccounts(),
@@ -359,17 +426,92 @@ function emitStateUpdate() {
     unreadCounts: { ...unreadCounts },
     pipOpen: pipController ? pipController.isOpen() : false,
     hasAiCredential: geminiClient ? geminiClient.hasAnyAiCredential() : false,
+    gpuCompat: readGpuCompatState(GPU_COMPAT_FILE),
   });
 }
 
 function updateTrayTooltip() {
-  if (!tray) return;
+  if (!tray || tray.isDestroyed()) return;
   const totalUnread = (unreadCounts.messenger || 0) + (unreadCounts.discord || 0);
   const label = totalUnread > 0 ? `PinePlay PC (${totalUnread} tin mới)` : "PinePlay PC";
   tray.setToolTip(label);
 }
 
+function quitCleanly(exitCode = null) {
+  if (isQuitting) return;
+  isQuitting = true;
+  appendStartupLog(STARTUP_LOG_FILE, "INFO", "Shutting down cleanly", { exitCode });
+
+  if (pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+  if (sweepTimer) {
+    clearInterval(sweepTimer);
+    sweepTimer = null;
+  }
+  try {
+    globalShortcut.unregisterAll();
+  } catch {
+    // ignore
+  }
+  if (studioEngine) {
+    studioEngine.stopWatchingRecordings();
+  }
+  if (pipController && pipController.isOpen()) {
+    try {
+      pipController.close();
+    } catch {
+      // ignore
+    }
+  }
+  if (snipController && snipController.isOpen()) {
+    try {
+      snipController.cancel();
+    } catch {
+      // ignore
+    }
+  }
+  for (const [, entry] of platformViews.entries()) {
+    try {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.contentView.removeChildView(entry.view);
+      }
+      if (!entry.view.webContents.isDestroyed()) {
+        entry.view.webContents.close();
+      }
+    } catch {
+      // ignore
+    }
+  }
+  platformViews.clear();
+
+  if (tray && !tray.isDestroyed()) {
+    try {
+      tray.destroy();
+    } catch {
+      // ignore
+    }
+    tray = null;
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    try {
+      mainWindow.destroy();
+    } catch {
+      // ignore
+    }
+    mainWindow = null;
+  }
+
+  if (typeof exitCode === "number") {
+    app.exit(exitCode);
+  } else {
+    app.quit();
+  }
+}
+
 function createSystemTray() {
+  if (isSmokeTest) return;
   const trayIconPath = path.join(ASSETS_DIR, "tray-icon.png");
   const icon = fs.existsSync(trayIconPath) ? nativeImage.createFromPath(trayIconPath) : getPlatformIcon();
   tray = new Tray(icon);
@@ -384,6 +526,7 @@ function createSystemTray() {
           if (mainWindow && !mainWindow.isDestroyed()) {
             mainWindow.show();
             mainWindow.focus();
+            layoutViews();
           }
         },
       },
@@ -402,10 +545,7 @@ function createSystemTray() {
       { type: "separator" },
       {
         label: "Thoát hẳn",
-        click: () => {
-          isQuitting = true;
-          app.quit();
-        },
+        click: () => quitCleanly(),
       },
     ]);
     tray.setContextMenu(menu);
@@ -416,6 +556,7 @@ function createSystemTray() {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.show();
       mainWindow.focus();
+      layoutViews();
     }
   });
   tray.on("right-click", rebuildMenu);
@@ -446,6 +587,7 @@ async function controlActiveMedia(action, value = 0) {
 }
 
 async function pollYouTubePlaybackState() {
+  if (isSmokeTest) return;
   const ytEntry = platformViews.get("youtube");
   if (!ytEntry || !ytEntry.view || ytEntry.view.webContents.isDestroyed()) return;
   if (sleepingViewUrls.has("youtube")) return;
@@ -491,7 +633,6 @@ function runMemoryOptimizationSweep(forceLight = false) {
 
   for (const [platformId, entry] of platformViews.entries()) {
     if (platformId === currentRoute) continue;
-    // NEVER sleep Discord (voice/call safety) or active playing media tabs
     if (platformId === "discord") continue;
     if (entry.view.webContents.isDestroyed()) continue;
     if (entry.view.webContents.isCurrentlyAudible()) continue;
@@ -665,6 +806,7 @@ function togglePipWindow(offlineMedia = null) {
 }
 
 function registerShortcuts() {
+  if (isSmokeTest) return;
   globalShortcut.unregisterAll();
   const safeReg = (accel, fn) => {
     try {
@@ -706,7 +848,11 @@ function registerIpcHandlers() {
       if (mainWindow.isMaximized()) mainWindow.unmaximize();
       else mainWindow.maximize();
     } else if (action === "close") {
-      mainWindow.hide();
+      if (tray && !tray.isDestroyed()) {
+        mainWindow.hide();
+      } else {
+        quitCleanly();
+      }
     }
   });
 
@@ -727,6 +873,13 @@ function registerIpcHandlers() {
     }
     return false;
   });
+
+  ipcMain.handle("app:relaunch", () => {
+    app.relaunch();
+    quitCleanly();
+  });
+
+  ipcMain.handle("app:get-log-path", () => STARTUP_LOG_FILE);
 
   ipcMain.handle("media:control", async (_ev, { action, payload }) => {
     await controlActiveMedia(action, payload);
@@ -761,6 +914,7 @@ function registerIpcHandlers() {
     unreadCounts: { ...unreadCounts },
     pipOpen: pipController ? pipController.isOpen() : false,
     hasAiCredential: geminiClient.hasAnyAiCredential(),
+    gpuCompat: readGpuCompatState(GPU_COMPAT_FILE),
     downloads: downloader.listDownloadedMedia(),
     studioClips: studioEngine.listClips(),
   }));
@@ -797,6 +951,17 @@ function registerIpcHandlers() {
     const next = await authSync.deleteActiveAccount();
     emitStateUpdate();
     return next;
+  });
+
+  ipcMain.handle("settings:get-gpu-compat", () => readGpuCompatState(GPU_COMPAT_FILE));
+
+  ipcMain.handle("settings:set-gpu-compat", (_ev, enabled) => {
+    const saved = writeGpuCompatState(GPU_COMPAT_FILE, {
+      disableHardwareAcceleration: Boolean(enabled),
+      reason: enabled ? "user-enabled" : "",
+    });
+    emitStateUpdate();
+    return saved;
   });
 
   ipcMain.handle("settings:update", (_ev, patch) => {
@@ -946,14 +1111,16 @@ function registerIpcHandlers() {
 }
 
 function initServices() {
-  const storageFile = path.join(app.getPath("userData"), "pineplay-state.json");
+  const storageFile = path.join(USER_DATA_DIR, "pineplay-state.json");
   accountStore = new AccountStore({ storageFile, secretProvider: safeStorage });
   ensureMediaFolders(accountStore.getPublicSettings().mediaBaseDir);
 
   authSync = new AuthSyncService(accountStore);
   downloader = new MediaDownloader(accountStore, emitToShell);
   studioEngine = new StudioEngine(accountStore, emitToShell);
-  studioEngine.startWatchingRecordings();
+  if (!isSmokeTest) {
+    studioEngine.startWatchingRecordings();
+  }
 
   geminiClient = new GeminiClient(accountStore);
   contentScanner = new ContentScanner(accountStore, geminiClient);
@@ -961,6 +1128,7 @@ function initServices() {
   pipController = new PipWindowController({
     preloadPath: path.join(PRELOAD_DIR, "pip-preload.js"),
     htmlPath: path.join(RENDERER_DIR, "pip.html"),
+    onLog: (lvl, msg, extra) => appendStartupLog(STARTUP_LOG_FILE, lvl, msg, extra),
     onClosed: (returnedView) => {
       if (returnedView && mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.contentView.addChildView(returnedView);
@@ -1012,51 +1180,255 @@ function initServices() {
   });
 }
 
+async function runSmokeVerification() {
+  try {
+    await new Promise((r) => setTimeout(r, 450));
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      throw new Error("mainWindow destroyed before smoke checks");
+    }
+    const contentSize = mainWindow.getContentSize();
+    const visible = mainWindow.isVisible();
+    const domCheck = await mainWindow.webContents.executeJavaScript(
+      `(() => {
+        const ids = ["sidebar", "commandInput", "micBtn", "accountSwitchBtn", "winMinBtn", "winMaxBtn", "winCloseBtn"];
+        const rects = {};
+        for (const id of ids) {
+          const el = document.getElementById(id);
+          if (!el) {
+            rects[id] = { exists: false, width: 0, height: 0 };
+          } else {
+            const r = el.getBoundingClientRect();
+            rects[id] = { exists: true, width: Math.round(r.width), height: Math.round(r.height), top: Math.round(r.top), left: Math.round(r.left) };
+          }
+        }
+        return {
+          readyState: document.readyState,
+          hasPreloadApi: typeof window.pineplay === "object" && window.pineplay !== null,
+          rects
+        };
+      })();`,
+      true
+    );
+
+    const ytEntry = platformViews.get("youtube");
+    const ytBounds = ytEntry ? ytEntry.view.getBounds() : null;
+    const ytVisible = ytEntry ? ytEntry.view.getVisible() : false;
+
+    const allDomValid = Object.values(domCheck.rects).every((r) => r.exists && r.width > 0 && r.height > 0);
+    const report = {
+      ok:
+        visible &&
+        contentSize[0] >= 780 &&
+        contentSize[1] >= 540 &&
+        domCheck.readyState === "complete" &&
+        domCheck.hasPreloadApi &&
+        allDomValid &&
+        Boolean(ytBounds && ytBounds.x >= 52 && ytBounds.y >= 48 && ytBounds.width >= 200 && ytBounds.height >= 200) &&
+        ytVisible &&
+        shellDiagnostics.didFailLoadErrors.length === 0 &&
+        shellDiagnostics.renderProcessGone.length === 0 &&
+        shellDiagnostics.consoleErrors.length === 0 &&
+        fs.existsSync(STARTUP_LOG_FILE),
+      visible,
+      contentSize,
+      domCheck,
+      ytBounds,
+      ytVisible,
+      shellDiagnostics,
+      startupLogExists: fs.existsSync(STARTUP_LOG_FILE),
+    };
+
+    if (smokeReportPath) {
+      fs.mkdirSync(path.dirname(smokeReportPath), { recursive: true });
+      fs.writeFileSync(smokeReportPath, JSON.stringify(report, null, 2), "utf8");
+    }
+    appendStartupLog(STARTUP_LOG_FILE, report.ok ? "INFO" : "ERROR", "Smoke test finished", report);
+    quitCleanly(report.ok ? 0 : 1);
+  } catch (err) {
+    const failReport = { ok: false, error: err.message, shellDiagnostics };
+    if (smokeReportPath) {
+      fs.mkdirSync(path.dirname(smokeReportPath), { recursive: true });
+      fs.writeFileSync(smokeReportPath, JSON.stringify(failReport, null, 2), "utf8");
+    }
+    appendStartupLog(STARTUP_LOG_FILE, "ERROR", "Smoke test exception", err.message);
+    quitCleanly(1);
+  }
+}
+
 function createMainWindow() {
-  mainWindow = new BaseWindow({
+  const indexHtmlPath = path.join(RENDERER_DIR, "index.html");
+  const preloadPath = path.join(PRELOAD_DIR, "main-preload.js");
+
+  appendStartupLog(STARTUP_LOG_FILE, "INFO", "Creating main BrowserWindow", {
+    appRoot: APP_ROOT,
+    isPackaged: app.isPackaged,
+    indexExists: fs.existsSync(indexHtmlPath),
+    preloadExists: fs.existsSync(preloadPath),
+  });
+
+  if (!fs.existsSync(indexHtmlPath) || !fs.existsSync(preloadPath)) {
+    showStartupErrorBox(
+      "PinePlay PC — Thiếu tệp giao diện",
+      `Không tìm thấy tệp khởi động ứng dụng:\n${indexHtmlPath}\n${preloadPath}`
+    );
+    if (isSmokeTest) {
+      quitCleanly(1);
+      return;
+    }
+  }
+
+  mainWindow = new BrowserWindow({
     width: 1360,
     height: 860,
-    minWidth: 980,
-    minHeight: 640,
+    minWidth: 800,
+    minHeight: 560,
     frame: false,
     backgroundColor: "#000000",
     icon: getPlatformIcon(),
     show: false,
-  });
-
-  shellView = new WebContentsView({
     webPreferences: {
-      preload: path.join(PRELOAD_DIR, "main-preload.js"),
+      preload: preloadPath,
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
     },
   });
-  shellView.setBackgroundColor("#000000");
-  mainWindow.contentView.addChildView(shellView);
-  shellView.webContents.loadFile(path.join(RENDERER_DIR, "index.html"));
 
-  mainWindow.on("resize", () => layoutViews());
-  mainWindow.on("close", (event) => {
-    if (!isQuitting) {
-      event.preventDefault();
-      mainWindow.hide();
+  const showMainAndBoot = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (!hasShownMain) {
+      hasShownMain = true;
+      mainWindow.show();
+      if (!isSmokeTest) mainWindow.focus();
+      switchRoute("youtube");
+      layoutViews();
+      appendStartupLog(STARTUP_LOG_FILE, "INFO", "Main window shown and initial route mounted", {
+        contentSize: mainWindow.getContentSize(),
+      });
+    }
+  };
+
+  mainWindow.once("ready-to-show", () => {
+    appendStartupLog(STARTUP_LOG_FILE, "INFO", "ready-to-show fired");
+    showMainAndBoot();
+  });
+
+  // Fallback ensures window never stays hidden forever even if Chromium skips ready-to-show
+  const showFallbackTimer = setTimeout(() => {
+    if (!hasShownMain) {
+      appendStartupLog(STARTUP_LOG_FILE, "WARN", "ready-to-show fallback triggered at 1500ms");
+      showMainAndBoot();
+    }
+  }, 1500);
+
+  mainWindow.webContents.on("did-finish-load", () => {
+    clearTimeout(showFallbackTimer);
+    appendStartupLog(STARTUP_LOG_FILE, "INFO", "Shell index.html did-finish-load");
+    showMainAndBoot();
+    if (isSmokeTest) {
+      runSmokeVerification();
     }
   });
 
-  mainWindow.once("ready-to-show", () => {
-    mainWindow.show();
-    switchRoute("youtube");
+  mainWindow.webContents.on("did-fail-load", (_ev, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    if (errorCode === -3) return;
+    const detail = { errorCode, errorDescription, validatedURL, isMainFrame };
+    shellDiagnostics.didFailLoadErrors.push(detail);
+    appendStartupLog(STARTUP_LOG_FILE, "ERROR", "Shell did-fail-load", detail);
+    if (isMainFrame) {
+      clearTimeout(showFallbackTimer);
+      showMainAndBoot();
+      showStartupErrorBox(
+        "PinePlay PC — Lỗi tải giao diện",
+        `Mã lỗi ${errorCode}: ${errorDescription || "Không thể nạp màn hình chính."}`
+      );
+    }
+  });
+
+  mainWindow.webContents.on("render-process-gone", (_ev, details) => {
+    shellDiagnostics.renderProcessGone.push(details);
+    showStartupErrorBox(
+      "PinePlay PC — Tiến trình giao diện bị dừng",
+      `Lý do: ${(details && details.reason) || "unknown"}. Hãy thử bật Chế độ đồ họa tương thích trong Cài đặt.`
+    );
+  });
+
+  mainWindow.webContents.on("console-message", (_ev, level, message, line, sourceId) => {
+    if (level >= 2) {
+      const entry = { level, message, line, sourceId };
+      appendStartupLog(STARTUP_LOG_FILE, level >= 3 ? "RENDERER_ERR" : "RENDERER_WARN", message, entry);
+      if (level >= 3) {
+        shellDiagnostics.consoleErrors.push(entry);
+      }
+    }
+  });
+
+  mainWindow.webContents.on("before-input-event", (event, input) => {
+    if (input.type !== "keyDown") return;
+    const key = String(input.key || "").toLowerCase();
+    if ((input.control && input.shift && key === "i") || input.key === "F12") {
+      event.preventDefault();
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow.webContents.isDevToolsOpened()) {
+          mainWindow.webContents.closeDevTools();
+        } else {
+          mainWindow.webContents.openDevTools({ mode: "detach" });
+        }
+      }
+    }
+  });
+
+  mainWindow.on("resize", () => layoutViews());
+  mainWindow.on("show", () => layoutViews());
+  mainWindow.on("maximize", () => layoutViews());
+  mainWindow.on("unmaximize", () => layoutViews());
+  mainWindow.on("restore", () => layoutViews());
+
+  // OS WM_CLOSE / Alt+F4 / NSIS upgrade closes the app cleanly instead of hanging.
+  // Clicking the custom titlebar '×' hides to System Tray via window:action('close').
+  mainWindow.on("close", () => {
+    clearTimeout(showFallbackTimer);
+    quitCleanly();
+  });
+
+  mainWindow.loadFile(indexHtmlPath).catch((err) => {
+    clearTimeout(showFallbackTimer);
+    showStartupErrorBox("PinePlay PC — Không thể mở giao diện", err.message || String(err));
+    if (isSmokeTest) quitCleanly(1);
   });
 }
 
-if (!app.requestSingleInstanceLock()) {
+process.on("uncaughtException", (err) => {
+  appendStartupLog(STARTUP_LOG_FILE, "FATAL", "uncaughtException", err && (err.stack || err.message));
+});
+process.on("unhandledRejection", (reason) => {
+  appendStartupLog(STARTUP_LOG_FILE, "ERROR", "unhandledRejection", String(reason));
+});
+process.on("SIGTERM", () => quitCleanly());
+process.on("SIGINT", () => quitCleanly());
+
+app.on("child-process-gone", (_event, details) => {
+  appendStartupLog(STARTUP_LOG_FILE, "ERROR", "child-process-gone", details);
+  if (details && details.type === "GPU" && details.reason !== "clean-exit") {
+    const res = recordGpuCrashAndShouldRelaunch(GPU_COMPAT_FILE, Date.now(), details.reason || "gpu-gone");
+    if (res.shouldRelaunch && !isSmokeTest) {
+      app.relaunch({ args: [...process.argv.slice(1).filter((a) => a !== "--disable-gpu"), "--disable-gpu"] });
+      quitCleanly();
+    }
+  }
+});
+
+app.on("session-end", () => quitCleanly());
+
+if (!isSmokeTest && !app.requestSingleInstanceLock()) {
+  appendStartupLog(STARTUP_LOG_FILE, "INFO", "Second instance detected; focusing existing window");
   app.quit();
 } else {
   app.on("second-instance", () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.show();
       mainWindow.focus();
+      layoutViews();
     }
   });
 
@@ -1067,13 +1439,20 @@ if (!app.requestSingleInstanceLock()) {
     createSystemTray();
     registerShortcuts();
 
-    setInterval(() => pollYouTubePlaybackState(), 1400);
-    setInterval(() => runMemoryOptimizationSweep(false), 90 * 1000);
+    if (!isSmokeTest) {
+      pollTimer = setInterval(() => pollYouTubePlaybackState(), 1400);
+      sweepTimer = setInterval(() => runMemoryOptimizationSweep(false), 90 * 1000);
+    }
   });
 
   app.on("before-quit", () => {
-    isQuitting = true;
-    globalShortcut.unregisterAll();
-    if (studioEngine) studioEngine.stopWatchingRecordings();
+    if (!isQuitting) {
+      isQuitting = true;
+      if (pollTimer) clearInterval(pollTimer);
+      if (sweepTimer) clearInterval(sweepTimer);
+      globalShortcut.unregisterAll();
+      if (studioEngine) studioEngine.stopWatchingRecordings();
+      if (tray && !tray.isDestroyed()) tray.destroy();
+    }
   });
 }

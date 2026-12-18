@@ -1037,8 +1037,12 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
         self.assertTrue((desktop_root / "tests" / "desktop.test.mjs").is_file())
         self.assertTrue((REPO_ROOT / ".github" / "workflows" / "build-windows.yml").is_file())
 
-        js_files = list((desktop_root / "src").rglob("*.js")) + list((desktop_root / "tests").rglob("*.mjs"))
-        self.assertGreaterEqual(len(js_files), 12)
+        js_files = (
+            list((desktop_root / "src").rglob("*.js"))
+            + list((desktop_root / "tests").rglob("*.mjs"))
+            + [desktop_root / "scripts" / "run_smoke_test.mjs"]
+        )
+        self.assertGreaterEqual(len(js_files), 14)
         for js_file in js_files:
             scan_js_delimiters(js_file)
 

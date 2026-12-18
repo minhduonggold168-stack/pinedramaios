@@ -21,6 +21,8 @@ contextBridge.exposeInMainWorld("pineplay", {
 
   // Settings & System
   updateSettings: (patch) => ipcRenderer.invoke("settings:update", patch),
+  setGpuCompat: (enabled) => ipcRenderer.invoke("settings:set-gpu-compat", enabled),
+  relaunchApp: () => ipcRenderer.invoke("app:relaunch"),
   setPersonalGeminiKey: (key) => ipcRenderer.invoke("settings:set-gemini-key", key),
   pickDirectory: () => ipcRenderer.invoke("dialog:pick-dir"),
   pickFile: (filters) => ipcRenderer.invoke("dialog:pick-file", filters),

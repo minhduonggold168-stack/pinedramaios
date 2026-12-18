@@ -86,6 +86,16 @@ jobs:
             }
           }
 
+      - name: Run packaged Electron smoke test (normal + GPU compat)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          node desktop/scripts/run_smoke_test.mjs "desktop/dist/win-unpacked/PinePlay PC.exe"
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::Packaged PinePlay PC smoke test failed!"
+            exit 1
+          }
+
       - name: Upload Windows installer artifacts
         uses: actions/upload-artifact@v4
         with:

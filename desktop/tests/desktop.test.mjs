@@ -26,6 +26,13 @@ const { detectPlatformFromUrl, extractYouTubeVideoId } = require(path.join(
   "main",
   "downloader.js"
 ));
+const {
+  appendStartupLog,
+  readGpuCompatState,
+  writeGpuCompatState,
+  shouldDisableHardwareAcceleration,
+  recordGpuCrashAndShouldRelaunch,
+} = require(path.join(SRC_ROOT, "main", "startup-guard.js"));
 
 function walkFiles(dir, extFilter) {
   const out = [];
@@ -277,3 +284,47 @@ test("desktop and bridge contain no hardcoded secrets or Admin tokens", () => {
     assert.equal(/ADMIN_TOKEN/.test(content), false, `Deprecated ADMIN_TOKEN found in ${filePath}`);
   }
 });
+
+test("startup-guard logging, GPU compat fallback, and main.js BrowserWindow regression checks", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pineplay-guard-"));
+  const logFile = path.join(tmpDir, "startup.log");
+  const compatFile = path.join(tmpDir, "gpu-compat.json");
+
+  try {
+    assert.equal(appendStartupLog(logFile, "INFO", "boot ok", { v: 1 }), true);
+    assert.ok(fs.readFileSync(logFile, "utf8").includes("boot ok"));
+
+    const defState = readGpuCompatState(compatFile);
+    assert.equal(defState.disableHardwareAcceleration, false);
+    assert.equal(shouldDisableHardwareAcceleration(defState, [], {}), false);
+    assert.equal(shouldDisableHardwareAcceleration(defState, ["--disable-gpu"], {}), true);
+    assert.equal(shouldDisableHardwareAcceleration(defState, [], { PINEPLAY_SOFTWARE_GPU: "1" }), true);
+
+    // First GPU crash flips disableHardwareAcceleration=true and triggers 1 relaunch
+    const firstCrash = recordGpuCrashAndShouldRelaunch(compatFile, 100000, "crashed");
+    assert.equal(firstCrash.shouldRelaunch, true);
+    assert.equal(firstCrash.state.disableHardwareAcceleration, true);
+    assert.equal(shouldDisableHardwareAcceleration(firstCrash.state, [], {}), true);
+
+    // Immediate repeated crash within cooldown must NOT relaunch infinitely
+    const secondCrash = recordGpuCrashAndShouldRelaunch(compatFile, 105000, "crashed-again");
+    assert.equal(secondCrash.shouldRelaunch, false);
+
+    // Resetting compat manually restores hardware acceleration preference
+    writeGpuCompatState(compatFile, { disableHardwareAcceleration: false });
+    assert.equal(readGpuCompatState(compatFile).disableHardwareAcceleration, false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // Ensure main.js uses BrowserWindow for the shell (not BaseWindow without ready-to-show)
+  const mainJs = fs.readFileSync(path.join(SRC_ROOT, "main", "main.js"), "utf8");
+  assert.equal(/mainWindow\s*=\s*new\s+BaseWindow\b/.test(mainJs), false);
+  assert.match(mainJs, /mainWindow\s*=\s*new\s+BrowserWindow\(/);
+  assert.match(mainJs, /did-fail-load/);
+  assert.match(mainJs, /render-process-gone/);
+  assert.match(mainJs, /openDevTools/);
+  assert.match(mainJs, /disableHardwareAcceleration/);
+  assert.match(mainJs, /quitCleanly/);
+});
+
