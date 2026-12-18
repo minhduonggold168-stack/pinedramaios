@@ -754,8 +754,9 @@ struct YouTubeNativeAVPlayerView: UIViewRepresentable {
             _ pictureInPictureController: AVPictureInPictureController,
             restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
         ) {
-            MainActor.assumeIsolated {
-                controller?.onRestoreFromPiP?()
+            let ctrl = controller
+            Task { @MainActor [weak ctrl] in
+                ctrl?.onRestoreFromPiP?()
             }
             completionHandler(true)
         }

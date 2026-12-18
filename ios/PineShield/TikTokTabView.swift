@@ -240,22 +240,25 @@ private struct TikTokWebViewRepresentable: UIViewRepresentable {
             }
 
             // Google OAuth popups need a child WKWebView sharing the exact passed configuration (WKWebsiteDataStore.default).
-            return MainActor.assumeIsolated {
-                let popup = WKWebView(frame: .zero, configuration: configuration)
-                popup.customUserAgent = TikTokWebController.mobileSafariUserAgent
-                popup.navigationDelegate = self
-                popup.uiDelegate = self
-                popup.isOpaque = false
-                popup.backgroundColor = .black
-                controller?.oauthPopupWebView = popup
-                return popup
+            let popup = WKWebView(frame: .zero, configuration: configuration)
+            popup.customUserAgent = TikTokWebController.mobileSafariUserAgent
+            popup.navigationDelegate = self
+            popup.uiDelegate = self
+            popup.isOpaque = false
+            popup.backgroundColor = .black
+
+            let popupID = ObjectIdentifier(popup)
+            Task { @MainActor [weak self, weak popup] in
+                guard let self, let popup, ObjectIdentifier(popup) == popupID else { return }
+                self.controller?.oauthPopupWebView = popup
             }
+            return popup
         }
 
         func webViewDidClose(_ webView: WKWebView) {
             let webViewID = ObjectIdentifier(webView)
-            MainActor.assumeIsolated {
-                guard let ctrl = controller else { return }
+            Task { @MainActor [weak self] in
+                guard let self, let ctrl = self.controller else { return }
                 if let existing = ctrl.oauthPopupWebView, ObjectIdentifier(existing) == webViewID {
                     ctrl.oauthPopupWebView = nil
                 }
