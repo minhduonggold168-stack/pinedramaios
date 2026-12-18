@@ -1,21 +1,27 @@
 import SwiftUI
+import UIKit
 
 struct YouTubeWatchOverlay: View {
     @Binding var activeVideo: YouTubeVideoItem?
     @Binding var isMinimized: Bool
     @ObservedObject var service: YouTubeService
     @ObservedObject var playerController: YouTubePlayerController
+    var vault: VaultService? = nil
     let bottomDockClearance: CGFloat
 
     @State private var isFullscreen = false
-    @State private var showFullscreenControls = true
+    @State private var showControls = true
     @State private var hideControlsTask: Task<Void, Never>?
     @State private var isScrubbing = false
     @State private var scrubValue: Double = 0
+    @State private var dragOffsetY: CGFloat = 0
+    @State private var detailsRevealed = false
     @State private var isDescriptionExpanded = false
+    @State private var showDetailsSheet = false
     @State private var sleepRemainingSeconds = 0
     @State private var sleepTask: Task<Void, Never>?
     @State private var videoToAddToPlaylist: YouTubeVideoItem?
+    @State private var previousVideos: [YouTubeVideoItem] = []
 
     var body: some View {
         if let item = activeVideo {
@@ -23,242 +29,523 @@ struct YouTubeWatchOverlay: View {
                 let w = max(geo.size.width, 320)
                 let h = max(geo.size.height, 480)
                 let expandedVideoH = w * 9.0 / 16.0
-                let topBarH: CGFloat = 44
                 let miniBarH: CGFloat = 68
                 let miniW: CGFloat = 104
                 let miniH: CGFloat = 58
+                let miniY = max(0, h - bottomDockClearance - miniBarH + 5)
+                let dragTravel = max(miniY, 180)
 
-                let videoW = isMinimized ? miniW : w
-                let videoH = isFullscreen ? h : (isMinimized ? miniH : expandedVideoH)
-                let videoX: CGFloat = isMinimized ? 20 : 0
-                let videoY: CGFloat = isFullscreen
-                    ? 0
-                    : (isMinimized ? max(0, h - bottomDockClearance - miniBarH + 5) : topBarH)
+                let collapseProgress: CGFloat = {
+                    if isFullscreen { return 0 }
+                    if isMinimized {
+                        if dragOffsetY < 0 {
+                            return max(0, min(1, 1 + dragOffsetY / dragTravel))
+                        }
+                        return 1
+                    } else {
+                        if dragOffsetY > 0 {
+                            return max(0, min(1, dragOffsetY / dragTravel))
+                        }
+                        return 0
+                    }
+                }()
+
+                let videoW = isFullscreen ? w : (w + (miniW - w) * collapseProgress)
+                let videoH = isFullscreen ? h : (expandedVideoH + (miniH - expandedVideoH) * collapseProgress)
+                let videoX: CGFloat = isFullscreen ? 0 : (20.0 * collapseProgress)
+                let videoY: CGFloat = isFullscreen ? 0 : (miniY * collapseProgress)
+                let cornerRadius: CGFloat = isFullscreen ? 0 : (8.0 * collapseProgress)
+                let backdropOpacity: Double = isFullscreen ? 1.0 : max(0, 1.0 - Double(collapseProgress) * 1.25)
+                let detailsOpacity: Double = isFullscreen ? 0 : max(0, 1.0 - Double(collapseProgress) * 1.55)
+                let miniBarOpacity: Double = isFullscreen ? 0 : max(0, min(1, (Double(collapseProgress) - 0.35) / 0.65))
+                let controlsOpacity: Double = isFullscreen ? 1.0 : max(0, 1.0 - Double(collapseProgress) * 2.5)
 
                 ZStack(alignment: .topLeading) {
-                    if !isMinimized && !isFullscreen {
-                        PineTheme.bg
-                            .ignoresSafeArea()
-                            .frame(width: w, height: h)
-
-                        VStack(spacing: 0) {
-                            watchTopBar
-                                .frame(height: topBarH)
-                            Color.black
-                                .frame(height: expandedVideoH)
-                            nativeTransportBar
-                            watchDetailsScroll(for: item)
-                        }
-                        .frame(width: w, height: h)
-                        .gesture(
-                            DragGesture(minimumDistance: 24)
-                                .onEnded { value in
-                                    if value.translation.height > 90 && abs(value.translation.width) < 80 {
-                                        withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
-                                            isMinimized = true
-                                        }
-                                    }
-                                }
-                        )
-                    } else if isFullscreen {
+                    if isFullscreen {
                         Color.black
                             .ignoresSafeArea()
                             .frame(width: w, height: h)
                     } else {
-                        VStack(spacing: 0) {
-                            Spacer(minLength: 0)
-                            minimizedBarBackground(for: item, height: miniBarH)
-                                .padding(.horizontal, 14)
-                                .padding(.bottom, bottomDockClearance)
+                        PineTheme.bg
+                            .ignoresSafeArea()
+                            .frame(width: w, height: h)
+                            .opacity(backdropOpacity)
+                            .allowsHitTesting(false)
+
+                        if collapseProgress < 0.98 {
+                            VStack(spacing: 0) {
+                                Color.clear
+                                    .frame(height: expandedVideoH)
+                                watchDetailsScroll(for: item)
+                                    .opacity(detailsRevealed ? detailsOpacity : 0)
+                                    .offset(y: detailsRevealed ? 0 : 12)
+                            }
+                            .frame(width: w, height: h)
+                            .allowsHitTesting(!isMinimized)
                         }
-                        .frame(width: w, height: h)
+
+                        if miniBarOpacity > 0.01 {
+                            VStack(spacing: 0) {
+                                Spacer(minLength: 0)
+                                minimizedBarBackground(for: item, height: miniBarH)
+                                    .padding(.horizontal, 14)
+                                    .padding(.bottom, bottomDockClearance)
+                            }
+                            .frame(width: w, height: h)
+                            .opacity(miniBarOpacity)
+                            .allowsHitTesting(isMinimized)
+                            .gesture(miniPlayerDragGesture(travel: dragTravel))
+                        }
                     }
 
-                    // Single persistent WKWebView kept alive across Expanded <-> Mini <-> Fullscreen.
-                    // Hit-testing disabled so users interact cleanly via native SwiftUI controls without
-                    // triggering YouTube's corner logo, share links, or suggested pause overlays.
-                    YouTubeEmbedWebView(videoID: item.id, controller: playerController)
-                        .frame(width: videoW, height: videoH)
-                        .clipShape(RoundedRectangle(cornerRadius: isMinimized ? 8 : 0))
+                    // Single persistent media surface kept alive across Inline <-> Miniplayer <-> Fullscreen & PiP.
+                    ZStack {
+                        YouTubePlayerSurface(
+                            videoID: item.id,
+                            controller: playerController,
+                            thumbnailURL: item.thumbnailURL
+                        )
                         .allowsHitTesting(false)
-                        .offset(x: videoX, y: videoY)
 
-                    if !isMinimized && !isFullscreen {
-                        expandedVideoTouchAndStatusLayer(width: videoW, height: videoH)
-                            .offset(x: videoX, y: videoY)
+                        if controlsOpacity > 0.02 {
+                            unifiedPlayerControls(for: item, fullscreen: isFullscreen)
+                                .opacity(controlsOpacity)
+                        }
                     }
-
-                    if isFullscreen {
-                        fullscreenOverlayControls(for: item, width: w, height: h)
-                    }
+                    .frame(width: videoW, height: videoH)
+                    .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
+                    .offset(x: videoX, y: videoY)
+                    .allowsHitTesting(!isMinimized)
+                    .gesture(isFullscreen ? nil : playerDismissDragGesture(travel: dragTravel))
                 }
             }
+            .statusBarHidden(isFullscreen)
+            .transition(.asymmetric(
+                insertion: .move(edge: .bottom).combined(with: .opacity),
+                removal: .move(edge: .bottom).combined(with: .opacity)
+            ))
             .sheet(item: $videoToAddToPlaylist) { video in
                 AddToPlaylistSheet(video: video, service: service)
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+            }
+            .sheet(isPresented: $showDetailsSheet) {
+                VideoDetailsSheet(item: item, service: service)
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .presentationBackgroundInteraction(.enabled(upThrough: .medium))
             }
             .onAppear {
-                wireOnEnded()
-                syncActiveController(for: item)
+                wireCallbacks(for: item)
+                startOrSyncVideo(item)
+                withAnimation(PineTheme.youtubeSpring) {
+                    detailsRevealed = true
+                }
+                scheduleAutoHideControls()
             }
             .onChange(of: item.id) { _, _ in
+                detailsRevealed = false
                 isDescriptionExpanded = false
-                syncActiveController(for: item)
+                showDetailsSheet = false
+                showControls = true
+                wireCallbacks(for: item)
+                startOrSyncVideo(item)
+                withAnimation(PineTheme.youtubeSpring) {
+                    detailsRevealed = true
+                }
+                scheduleAutoHideControls()
             }
             .onChange(of: isFullscreen) { _, fullscreen in
+                setPreferredOrientation(landscape: fullscreen)
+                showControls = true
                 if fullscreen {
-                    showFullscreenControls = true
-                    scheduleAutoHideFullscreenControls()
+                    scheduleAutoHideControls()
                 } else {
-                    hideControlsTask?.cancel()
+                    scheduleAutoHideControls()
                 }
             }
             .onDisappear {
                 setSleepTimer(minutes: 0)
                 hideControlsTask?.cancel()
+                setPreferredOrientation(landscape: false)
                 clearActiveController()
             }
         }
     }
 
-    private var watchTopBar: some View {
-        HStack {
-            Button {
-                withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
-                    isMinimized = true
+    // MARK: - Interactive Drag Gestures
+
+    private func playerDismissDragGesture(travel: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 16)
+            .onChanged { value in
+                guard !isMinimized, !isFullscreen else { return }
+                if value.translation.height > 0 && abs(value.translation.height) >= abs(value.translation.width) * 0.85 {
+                    dragOffsetY = value.translation.height
                 }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 16, weight: .bold))
-                    Text("Thu nhỏ")
-                        .font(.system(size: 14, weight: .semibold))
+            }
+            .onEnded { value in
+                guard !isMinimized, !isFullscreen else {
+                    dragOffsetY = 0
+                    return
                 }
-                .foregroundStyle(.white)
-                .padding(.vertical, 6)
+                let shouldMinimize = value.translation.height > min(96, travel * 0.24)
+                    || value.predictedEndTranslation.height > 190
+                withAnimation(PineTheme.youtubeSpring) {
+                    if shouldMinimize {
+                        PineHaptics.light()
+                        isMinimized = true
+                    }
+                    dragOffsetY = 0
+                }
             }
-            .accessibilityLabel("Thu nhỏ xuống trình phát nổi")
-
-            Spacer()
-
-            if sleepRemainingSeconds > 0 {
-                Label(
-                    VaultPlaybackManager.formatTime(Double(sleepRemainingSeconds)),
-                    systemImage: "timer"
-                )
-                .font(.caption.bold().monospacedDigit())
-                .foregroundStyle(.orange)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .background(PineTheme.pill)
-                .clipShape(Capsule())
-            }
-
-            Button {
-                closePlayer()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundStyle(PineTheme.subtleText)
-                    .frame(width: 32, height: 32)
-            }
-            .accessibilityLabel("Đóng trình phát YouTube")
-        }
-        .padding(.horizontal, 14)
-        .background(Color.black)
     }
 
-    private var nativeTransportBar: some View {
+    private func miniPlayerDragGesture(travel: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 14)
+            .onChanged { value in
+                guard isMinimized, !isFullscreen else { return }
+                if value.translation.height < 0 {
+                    dragOffsetY = value.translation.height
+                }
+            }
+            .onEnded { value in
+                guard isMinimized, !isFullscreen else {
+                    dragOffsetY = 0
+                    return
+                }
+                let shouldExpand = value.translation.height < -60
+                    || value.predictedEndTranslation.height < -130
+                withAnimation(PineTheme.youtubeSpring) {
+                    if shouldExpand {
+                        PineHaptics.light()
+                        isMinimized = false
+                    }
+                    dragOffsetY = 0
+                }
+            }
+    }
+
+    // MARK: - Single Unified Clean Control Overlay
+
+    @ViewBuilder
+    private func unifiedPlayerControls(for item: YouTubeVideoItem, fullscreen: Bool) -> some View {
         let maxDur = max(playerController.duration, 1.0)
         let displayedTime = isScrubbing ? scrubValue : min(playerController.currentTime, maxDur)
+        let progressRatio = maxDur > 0 ? min(max(displayedTime / maxDur, 0), 1) : 0
 
-        return VStack(spacing: 6) {
-            Slider(
-                value: Binding(
-                    get: { displayedTime },
-                    set: { scrubValue = $0 }
-                ),
-                in: 0...maxDur,
-                onEditingChanged: { editing in
-                    if editing {
-                        scrubValue = playerController.currentTime
-                        isScrubbing = true
+        ZStack {
+            Color.clear
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    withAnimation(PineTheme.youtubeSpring) {
+                        showControls.toggle()
+                    }
+                    if showControls {
+                        scheduleAutoHideControls()
                     } else {
-                        isScrubbing = false
-                        playerController.seekTo(scrubValue)
+                        hideControlsTask?.cancel()
                     }
                 }
-            )
-            .tint(PineTheme.crimson)
 
-            HStack(spacing: 14) {
-                Text("\(VaultPlaybackManager.formatTime(displayedTime)) / \(VaultPlaybackManager.formatTime(playerController.duration))")
-                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                    .foregroundStyle(PineTheme.subtleText)
-
-                Spacer()
-
-                Button {
-                    playerController.seekBy(-10)
-                } label: {
-                    Image(systemName: "gobackward.10")
-                        .font(.system(size: 16, weight: .semibold))
+            if let errorMessage = playerController.playerErrorMessage {
+                VStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.title2)
+                        .foregroundStyle(.orange)
+                    Text(errorMessage)
+                        .font(.caption.weight(.medium))
                         .foregroundStyle(.white)
-                }
-                .accessibilityLabel("Tua lùi 10 giây")
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 20)
+                    HStack(spacing: 12) {
+                        Button("Thử lại") {
+                            playerController.reloadCurrentVideo()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(PineTheme.lavenderButton)
+                        .foregroundStyle(.black)
 
-                Button {
-                    playerController.togglePlayPause()
-                } label: {
-                    Image(systemName: playerController.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 18, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 28, height: 28)
-                }
-                .accessibilityLabel(playerController.isPlaying ? "Tạm dừng" : "Phát")
-
-                Button {
-                    playerController.seekBy(10)
-                } label: {
-                    Image(systemName: "goforward.10")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.white)
-                }
-                .accessibilityLabel("Tua tới 10 giây")
-
-                Button {
-                    playerController.toggleMute()
-                } label: {
-                    Image(systemName: playerController.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(playerController.isMuted ? PineTheme.crimson : .white)
-                }
-                .accessibilityLabel(playerController.isMuted ? "Bật tiếng" : "Tắt tiếng")
-
-                Button {
-                    playerController.requestPictureInPicture()
-                } label: {
-                    Image(systemName: "pip.enter")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(.white)
-                }
-                .accessibilityLabel("Hình trong hình")
-
-                Button {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        isFullscreen = true
+                        if fullscreen {
+                            Button("Thoát toàn màn hình") {
+                                withAnimation(PineTheme.youtubeSpring) {
+                                    isFullscreen = false
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                        }
                     }
-                } label: {
-                    Image(systemName: "arrow.up.left.and.arrow.down.right")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(.white)
                 }
-                .accessibilityLabel("Toàn màn hình")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color.black.opacity(0.86))
+            } else if showControls {
+                VStack(spacing: 0) {
+                    // Subtle scrim top bar
+                    HStack(spacing: 12) {
+                        if fullscreen {
+                            Button {
+                                PineHaptics.light()
+                                withAnimation(PineTheme.youtubeSpring) {
+                                    isFullscreen = false
+                                }
+                            } label: {
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 16, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 32, height: 32)
+                                    .background(Color.black.opacity(0.42), in: Circle())
+                            }
+                            .accessibilityLabel("Thoát toàn màn hình")
+
+                            Text(item.title)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                        } else {
+                            Button {
+                                PineHaptics.light()
+                                withAnimation(PineTheme.youtubeSpring) {
+                                    isMinimized = true
+                                }
+                            } label: {
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 15, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 32, height: 32)
+                                    .background(Color.black.opacity(0.42), in: Circle())
+                            }
+                            .accessibilityLabel("Thu nhỏ xuống trình phát nổi")
+                        }
+
+                        if sleepRemainingSeconds > 0 {
+                            Label(
+                                VaultPlaybackManager.formatTime(Double(sleepRemainingSeconds)),
+                                systemImage: "timer"
+                            )
+                            .font(.caption2.bold().monospacedDigit())
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.black.opacity(0.55), in: Capsule())
+                        }
+
+                        Spacer()
+
+                        // PiP toggle
+                        if playerController.canStartPiP || playerController.engine == .webViewFallback {
+                            Button {
+                                PineHaptics.light()
+                                playerController.togglePictureInPicture()
+                                scheduleAutoHideControls()
+                            } label: {
+                                Image(systemName: playerController.isPiPActive ? "pip.exit" : "pip.enter")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(playerController.isPiPActive ? PineTheme.lavenderButton : .white)
+                                    .frame(width: 32, height: 32)
+                                    .background(Color.black.opacity(0.42), in: Circle())
+                            }
+                            .accessibilityLabel("Cửa sổ nổi PiP")
+                        }
+
+                        // Mute toggle
+                        Button {
+                            playerController.toggleMute()
+                            scheduleAutoHideControls()
+                        } label: {
+                            Image(systemName: playerController.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(playerController.isMuted ? PineTheme.crimson : .white)
+                                .frame(width: 32, height: 32)
+                                .background(Color.black.opacity(0.42), in: Circle())
+                        }
+                        .accessibilityLabel(playerController.isMuted ? "Bật tiếng" : "Tắt tiếng")
+
+                        // Playback rate menu
+                        Menu {
+                            ForEach(YouTubePlayerController.supportedRates, id: \.self) { rate in
+                                Button {
+                                    playerController.setPlaybackRate(rate)
+                                    scheduleAutoHideControls()
+                                } label: {
+                                    HStack {
+                                        Text(formatRate(rate))
+                                        if abs(playerController.playbackRate - rate) < 0.01 {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            Text(formatRate(playerController.playbackRate))
+                                .font(.system(size: 11.5, weight: .bold).monospacedDigit())
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 8)
+                                .frame(height: 30)
+                                .background(Color.black.opacity(0.48), in: Capsule())
+                        }
+
+                        if !fullscreen {
+                            Button {
+                                closePlayer()
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 13, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 32, height: 32)
+                                    .background(Color.black.opacity(0.42), in: Circle())
+                            }
+                            .accessibilityLabel("Đóng trình phát")
+                        }
+                    }
+                    .padding(.horizontal, fullscreen ? 20 : 12)
+                    .padding(.top, fullscreen ? 14 : 10)
+                    .padding(.bottom, 12)
+                    .background(
+                        LinearGradient(
+                            colors: [Color.black.opacity(0.72), Color.clear],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+
+                    Spacer()
+
+                    // Single center transport cluster
+                    HStack(spacing: fullscreen ? 42 : 30) {
+                        Button {
+                            playerController.seekBy(-10)
+                            scheduleAutoHideControls()
+                        } label: {
+                            Image(systemName: "gobackward.10")
+                                .font(.system(size: fullscreen ? 28 : 22, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 46, height: 46)
+                                .background(Color.black.opacity(0.45), in: Circle())
+                        }
+                        .accessibilityLabel("Tua lùi 10 giây")
+
+                        Button {
+                            PineHaptics.light()
+                            playerController.togglePlayPause()
+                            scheduleAutoHideControls()
+                        } label: {
+                            ZStack {
+                                Circle()
+                                    .fill(Color.black.opacity(0.55))
+                                    .frame(width: fullscreen ? 66 : 54, height: fullscreen ? 66 : 54)
+
+                                if playerController.isBuffering && !playerController.isPlaying {
+                                    ProgressView()
+                                        .tint(.white)
+                                } else {
+                                    Image(systemName: playerController.isPlaying ? "pause.fill" : "play.fill")
+                                        .font(.system(size: fullscreen ? 28 : 24, weight: .bold))
+                                        .foregroundStyle(.white)
+                                        .offset(x: playerController.isPlaying ? 0 : 1.5)
+                                }
+                            }
+                        }
+                        .accessibilityLabel(playerController.isPlaying ? "Tạm dừng" : "Phát")
+
+                        Button {
+                            playerController.seekBy(10)
+                            scheduleAutoHideControls()
+                        } label: {
+                            Image(systemName: "goforward.10")
+                                .font(.system(size: fullscreen ? 28 : 22, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 46, height: 46)
+                                .background(Color.black.opacity(0.45), in: Circle())
+                        }
+                        .accessibilityLabel("Tua tới 10 giây")
+                    }
+
+                    Spacer()
+
+                    // Single bottom scrubber + time + fullscreen toggle
+                    VStack(spacing: 4) {
+                        Slider(
+                            value: Binding(
+                                get: { displayedTime },
+                                set: { scrubValue = $0 }
+                            ),
+                            in: 0...maxDur,
+                            onEditingChanged: { editing in
+                                if editing {
+                                    scrubValue = playerController.currentTime
+                                    isScrubbing = true
+                                    hideControlsTask?.cancel()
+                                } else {
+                                    isScrubbing = false
+                                    playerController.seekTo(scrubValue)
+                                    scheduleAutoHideControls()
+                                }
+                            }
+                        )
+                        .tint(PineTheme.crimson)
+
+                        HStack(spacing: 12) {
+                            Text("\(VaultPlaybackManager.formatTime(displayedTime)) / \(VaultPlaybackManager.formatTime(playerController.duration))")
+                                .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(.white.opacity(0.92))
+
+                            Spacer()
+
+                            Button {
+                                PineHaptics.light()
+                                withAnimation(PineTheme.youtubeSpring) {
+                                    isFullscreen.toggle()
+                                }
+                            } label: {
+                                Image(systemName: fullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 30, height: 28)
+                            }
+                            .accessibilityLabel(fullscreen ? "Thoát toàn màn hình" : "Toàn màn hình")
+                        }
+                    }
+                    .padding(.horizontal, fullscreen ? 20 : 12)
+                    .padding(.top, 14)
+                    .padding(.bottom, fullscreen ? 18 : 8)
+                    .background(
+                        LinearGradient(
+                            colors: [Color.clear, Color.black.opacity(0.78)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                }
+                .transition(.opacity)
+            } else {
+                VStack {
+                    Spacer()
+                    ZStack(alignment: .leading) {
+                        Rectangle()
+                            .fill(Color.white.opacity(0.22))
+                            .frame(height: 2.5)
+                        GeometryReader { barGeo in
+                            Rectangle()
+                                .fill(PineTheme.crimson)
+                                .frame(width: barGeo.size.width * progressRatio, height: 2.5)
+                        }
+                        .frame(height: 2.5)
+                    }
+                }
+                .allowsHitTesting(false)
+            }
+
+            if !showControls && playerController.isBuffering && !playerController.isPlaying && playerController.playerErrorMessage == nil {
+                ProgressView()
+                    .tint(.white)
+                    .padding(12)
+                    .background(Color.black.opacity(0.55), in: Circle())
+                    .allowsHitTesting(false)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(Color(red: 0.06, green: 0.06, blue: 0.08))
     }
+
+    // MARK: - Video Details & Actions
 
     private func watchDetailsScroll(for item: YouTubeVideoItem) -> some View {
         ScrollView {
@@ -272,8 +559,8 @@ struct YouTubeWatchOverlay: View {
                 collapsibleDescriptionCard(for: item)
                 recommendedSection(for: item)
             }
-            .padding(.top, 12)
-            .padding(.bottom, 28)
+            .padding(.top, 14)
+            .padding(.bottom, 32)
         }
         .background(PineTheme.bg)
     }
@@ -318,6 +605,7 @@ struct YouTubeWatchOverlay: View {
             if let cid = item.channelId, !cid.isEmpty {
                 let subscribed = service.isSubscribed(channelId: cid)
                 Button {
+                    PineHaptics.light()
                     service.toggleSubscription(channelId: cid, name: item.channelTitle)
                 } label: {
                     Text(subscribed ? "Đã đăng ký" : "Đăng ký")
@@ -337,6 +625,7 @@ struct YouTubeWatchOverlay: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 Button {
+                    PineHaptics.light()
                     service.toggleFavorite(item)
                 } label: {
                     Label(
@@ -353,6 +642,7 @@ struct YouTubeWatchOverlay: View {
                 }
 
                 Button {
+                    PineHaptics.light()
                     videoToAddToPlaylist = item
                 } label: {
                     Label("Lưu", systemImage: "bookmark")
@@ -366,6 +656,7 @@ struct YouTubeWatchOverlay: View {
                 }
 
                 Button {
+                    PineHaptics.light()
                     service.enqueue(item)
                 } label: {
                     Label("Xem sau", systemImage: "clock")
@@ -376,6 +667,22 @@ struct YouTubeWatchOverlay: View {
                         .padding(.vertical, 8)
                         .background(PineTheme.pill)
                         .clipShape(Capsule())
+                }
+
+                if playerController.canStartPiP || playerController.engine == .webViewFallback {
+                    Button {
+                        PineHaptics.light()
+                        playerController.togglePictureInPicture()
+                    } label: {
+                        Label("Cửa sổ nổi", systemImage: "pip.enter")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 8)
+                            .background(PineTheme.pill)
+                            .clipShape(Capsule())
+                    }
                 }
 
                 Menu {
@@ -441,9 +748,8 @@ struct YouTubeWatchOverlay: View {
         let displayDesc = rawDesc.isEmpty ? "Chưa có mô tả chi tiết cho video này." : rawDesc
 
         return Button {
-            withAnimation(.easeInOut(duration: 0.2)) {
-                isDescriptionExpanded.toggle()
-            }
+            PineHaptics.light()
+            showDetailsSheet = true
         } label: {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
@@ -558,7 +864,8 @@ struct YouTubeWatchOverlay: View {
                 .frame(width: 104, height: 58)
 
             Button {
-                withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
+                PineHaptics.light()
+                withAnimation(PineTheme.youtubeSpring) {
                     isMinimized = false
                 }
             } label: {
@@ -578,6 +885,7 @@ struct YouTubeWatchOverlay: View {
             .buttonStyle(.plain)
 
             Button {
+                PineHaptics.light()
                 playerController.togglePlayPause()
             } label: {
                 Image(systemName: playerController.isPlaying ? "pause.fill" : "play.fill")
@@ -601,263 +909,44 @@ struct YouTubeWatchOverlay: View {
         }
         .padding(.horizontal, 6)
         .frame(height: height)
-        .background(Color(red: 0.11, green: 0.11, blue: 0.14).opacity(0.96), in: RoundedRectangle(cornerRadius: 14))
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+        .background(Color(red: 0.10, green: 0.10, blue: 0.12).opacity(0.86), in: RoundedRectangle(cornerRadius: 16))
         .overlay(
-            RoundedRectangle(cornerRadius: 14)
-                .stroke(Color.white.opacity(0.14), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(Color.white.opacity(0.15), lineWidth: 0.8)
         )
-        .shadow(color: Color.black.opacity(0.5), radius: 12, y: 4)
+        .shadow(color: Color.black.opacity(0.55), radius: 12, y: 4)
         .contentShape(Rectangle())
         .onTapGesture {
-            withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
+            PineHaptics.light()
+            withAnimation(PineTheme.youtubeSpring) {
                 isMinimized = false
             }
         }
     }
 
-    @ViewBuilder
-    private func expandedVideoTouchAndStatusLayer(width: CGFloat, height: CGFloat) -> some View {
-        ZStack {
-            Color.clear
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    if playerController.playerErrorMessage == nil {
-                        playerController.togglePlayPause()
-                    }
-                }
+    // MARK: - Player Lifecycle & Remote Track Routing
 
-            if let errorMessage = playerController.playerErrorMessage {
-                VStack(spacing: 10) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.title3)
-                        .foregroundStyle(.orange)
-                    Text(errorMessage)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.white)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 16)
-                    Button("Thử lại") {
-                        playerController.reloadCurrentVideo()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(PineTheme.lavenderButton)
-                    .foregroundStyle(.black)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color.black.opacity(0.84))
-            } else if playerController.isBuffering && !playerController.isPlaying {
-                ProgressView()
-                    .tint(.white)
-                    .padding(12)
-                    .background(Color.black.opacity(0.55), in: Circle())
-                    .allowsHitTesting(false)
-            }
-        }
-        .frame(width: width, height: height)
-    }
-
-    private func fullscreenOverlayControls(for item: YouTubeVideoItem, width: CGFloat, height: CGFloat) -> some View {
-        let maxDur = max(playerController.duration, 1.0)
-        let displayedTime = isScrubbing ? scrubValue : min(playerController.currentTime, maxDur)
-
-        return ZStack {
-            Color.clear
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        showFullscreenControls.toggle()
-                    }
-                    if showFullscreenControls {
-                        scheduleAutoHideFullscreenControls()
-                    } else {
-                        hideControlsTask?.cancel()
-                    }
-                }
-
-            if let errorMessage = playerController.playerErrorMessage {
-                VStack(spacing: 12) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.title2)
-                        .foregroundStyle(.orange)
-                    Text(errorMessage)
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.white)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 24)
-                    HStack(spacing: 12) {
-                        Button("Thử lại") {
-                            playerController.reloadCurrentVideo()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        Button("Thoát toàn màn hình") {
-                            isFullscreen = false
-                        }
-                        .buttonStyle(.bordered)
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color.black.opacity(0.85))
-            } else if showFullscreenControls {
-                VStack(spacing: 0) {
-                    // Top bar
-                    HStack(spacing: 12) {
-                        Text(item.title)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-
-                        Spacer()
-
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                isFullscreen = false
-                            }
-                        } label: {
-                            Image(systemName: "arrow.down.right.and.arrow.up.left")
-                                .font(.system(size: 16, weight: .bold))
-                                .foregroundStyle(.white)
-                                .padding(10)
-                                .background(Color.black.opacity(0.65))
-                                .clipShape(Circle())
-                        }
-                        .accessibilityLabel("Thoát toàn màn hình")
-                    }
-                    .padding(.horizontal, 18)
-                    .padding(.top, 16)
-                    .padding(.bottom, 10)
-                    .background(
-                        LinearGradient(
-                            colors: [Color.black.opacity(0.78), Color.clear],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-
-                    Spacer()
-
-                    // Center transport controls (never overlaps bottom YouTube watermark/shelf)
-                    HStack(spacing: 34) {
-                        Button {
-                            playerController.seekBy(-10)
-                            scheduleAutoHideFullscreenControls()
-                        } label: {
-                            Image(systemName: "gobackward.10")
-                                .font(.system(size: 28, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .padding(12)
-                                .background(Color.black.opacity(0.5))
-                                .clipShape(Circle())
-                        }
-
-                        Button {
-                            playerController.togglePlayPause()
-                            scheduleAutoHideFullscreenControls()
-                        } label: {
-                            Image(systemName: playerController.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                                .font(.system(size: 56))
-                                .foregroundStyle(.white)
-                                .shadow(color: .black.opacity(0.65), radius: 8)
-                        }
-
-                        Button {
-                            playerController.seekBy(10)
-                            scheduleAutoHideFullscreenControls()
-                        } label: {
-                            Image(systemName: "goforward.10")
-                                .font(.system(size: 28, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .padding(12)
-                                .background(Color.black.opacity(0.5))
-                                .clipShape(Circle())
-                        }
-                    }
-
-                    Spacer()
-
-                    // Dedicated opaque bottom dock for scrubber, time, mute, speed, PiP
-                    VStack(spacing: 6) {
-                        Slider(
-                            value: Binding(
-                                get: { displayedTime },
-                                set: { scrubValue = $0 }
-                            ),
-                            in: 0...maxDur,
-                            onEditingChanged: { editing in
-                                if editing {
-                                    scrubValue = playerController.currentTime
-                                    isScrubbing = true
-                                    hideControlsTask?.cancel()
-                                } else {
-                                    isScrubbing = false
-                                    playerController.seekTo(scrubValue)
-                                    scheduleAutoHideFullscreenControls()
-                                }
-                            }
-                        )
-                        .tint(PineTheme.crimson)
-
-                        HStack(spacing: 16) {
-                            Text("\(VaultPlaybackManager.formatTime(displayedTime)) / \(VaultPlaybackManager.formatTime(playerController.duration))")
-                                .font(.system(size: 12, weight: .medium).monospacedDigit())
-                                .foregroundStyle(.white.opacity(0.9))
-
-                            Spacer()
-
-                            Menu {
-                                ForEach(YouTubePlayerController.supportedRates, id: \.self) { rate in
-                                    Button {
-                                        playerController.setPlaybackRate(rate)
-                                        scheduleAutoHideFullscreenControls()
-                                    } label: {
-                                        HStack {
-                                            Text(formatRate(rate))
-                                            if abs(playerController.playbackRate - rate) < 0.01 {
-                                                Image(systemName: "checkmark")
-                                            }
-                                        }
-                                    }
-                                }
-                            } label: {
-                                Text(formatRate(playerController.playbackRate))
-                                    .font(.system(size: 12, weight: .bold))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(Color.white.opacity(0.16))
-                                    .clipShape(Capsule())
-                            }
-
-                            Button {
-                                playerController.toggleMute()
-                                scheduleAutoHideFullscreenControls()
-                            } label: {
-                                Image(systemName: playerController.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                                    .font(.system(size: 17, weight: .medium))
-                                    .foregroundStyle(playerController.isMuted ? PineTheme.crimson : .white)
-                            }
-
-                            Button {
-                                playerController.requestPictureInPicture()
-                            } label: {
-                                Image(systemName: "pip.enter")
-                                    .font(.system(size: 17, weight: .medium))
-                                    .foregroundStyle(.white)
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 18)
-                    .padding(.top, 10)
-                    .padding(.bottom, 16)
-                    .background(Color.black.opacity(0.88))
-                }
-            }
-        }
-        .frame(width: width, height: height)
-    }
-
-    private func syncActiveController(for item: YouTubeVideoItem) {
+    private func startOrSyncVideo(_ item: YouTubeVideoItem) {
         VaultPlaybackManager.shared.activeYouTubeController = playerController
-        playerController.setActiveMetadata(title: item.title, channel: item.channelTitle)
+        playerController.canGoNext = !service.watchQueue.isEmpty || !service.recommendedNext(excluding: item.id).isEmpty
+        playerController.canGoPrevious = !previousVideos.isEmpty
+
+        if playerController.currentVideoID != item.id {
+            playerController.loadVideo(
+                id: item.id,
+                title: item.title,
+                channel: item.channelTitle,
+                thumbnailURL: item.thumbnailURL,
+                vaultOrigin: vault?.normalizedOriginURL()
+            )
+        } else {
+            playerController.setActiveMetadata(
+                title: item.title,
+                channel: item.channelTitle,
+                thumbnailURL: item.thumbnailURL
+            )
+        }
     }
 
     private func clearActiveController() {
@@ -867,40 +956,100 @@ struct YouTubeWatchOverlay: View {
         playerController.clearNowPlaying()
     }
 
-    private func scheduleAutoHideFullscreenControls() {
+    private func scheduleAutoHideControls() {
         hideControlsTask?.cancel()
         hideControlsTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 3_500_000_000)
-            if !Task.isCancelled && isFullscreen && playerController.isPlaying && !isScrubbing {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    showFullscreenControls = false
+            try? await Task.sleep(nanoseconds: 3_200_000_000)
+            if !Task.isCancelled && playerController.isPlaying && !isScrubbing {
+                withAnimation(PineTheme.youtubeSpring) {
+                    showControls = false
                 }
             }
         }
     }
 
-    private func wireOnEnded() {
+    private func wireCallbacks(for item: YouTubeVideoItem) {
         playerController.onVideoEnded = {
-            guard let nextItem = service.popNextFromQueue() else { return }
-            playNextInsideWatch(nextItem)
+            if let nextQueued = service.popNextFromQueue() {
+                playNextInsideWatch(nextQueued)
+            } else if let upNext = service.recommendedNext(excluding: item.id).first {
+                playNextInsideWatch(upNext)
+            }
+        }
+
+        playerController.onNextTrack = {
+            if let nextQueued = service.popNextFromQueue() {
+                playNextInsideWatch(nextQueued)
+            } else if let upNext = service.recommendedNext(excluding: item.id).first {
+                playNextInsideWatch(upNext)
+            }
+        }
+
+        playerController.onPreviousTrack = {
+            playPreviousInsideWatch()
+        }
+
+        playerController.onRestoreFromPiP = {
+            withAnimation(PineTheme.youtubeSpring) {
+                isMinimized = false
+            }
         }
     }
 
     private func playNextInsideWatch(_ nextItem: YouTubeVideoItem) {
+        if let current = activeVideo, current.id != nextItem.id {
+            previousVideos.append(current)
+            if previousVideos.count > 20 {
+                previousVideos.removeFirst(previousVideos.count - 20)
+            }
+        }
         VaultPlaybackManager.shared.pause()
         service.recordPlay(nextItem)
         isDescriptionExpanded = false
-        activeVideo = nextItem
+        showDetailsSheet = false
+        withAnimation(PineTheme.youtubeSpring) {
+            isMinimized = false
+            activeVideo = nextItem
+        }
+    }
+
+    private func playPreviousInsideWatch() {
+        guard let prev = previousVideos.popLast() else {
+            playerController.seekTo(0)
+            return
+        }
+        VaultPlaybackManager.shared.pause()
+        service.recordPlay(prev)
+        isDescriptionExpanded = false
+        showDetailsSheet = false
+        withAnimation(PineTheme.youtubeSpring) {
+            isMinimized = false
+            activeVideo = prev
+        }
     }
 
     private func closePlayer() {
         setSleepTimer(minutes: 0)
         hideControlsTask?.cancel()
-        playerController.pause()
+        setPreferredOrientation(landscape: false)
+        playerController.stopAndReset()
         clearActiveController()
-        isFullscreen = false
-        isMinimized = false
-        activeVideo = nil
+        withAnimation(PineTheme.youtubeSpring) {
+            isFullscreen = false
+            isMinimized = false
+            activeVideo = nil
+        }
+    }
+
+    private func setPreferredOrientation(landscape: Bool) {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        guard let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first else {
+            return
+        }
+        let prefs = UIWindowScene.GeometryPreferences.iOS(
+            interfaceOrientations: landscape ? .landscape : .portrait
+        )
+        scene.requestGeometryUpdate(prefs) { _ in }
     }
 
     private func setSleepTimer(minutes: Int) {
@@ -931,5 +1080,66 @@ struct YouTubeWatchOverlay: View {
             return String(format: "%.0fx", rate)
         }
         return String(format: "%.2gx", rate)
+    }
+}
+
+private struct VideoDetailsSheet: View {
+    let item: YouTubeVideoItem
+    @ObservedObject var service: YouTubeService
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text(item.title)
+                        .font(.title3.bold())
+                        .foregroundStyle(.white)
+
+                    HStack(spacing: 10) {
+                        ChannelAvatarView(
+                            name: item.channelTitle,
+                            size: 36,
+                            imageURL: service.avatarURL(for: item.channelId) ?? item.channelAvatarURL
+                        )
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.channelTitle)
+                                .font(.subheadline.semibold())
+                                .foregroundStyle(.white)
+                            let rel = YouTubeService.formatRelativeTime(item.publishedAt)
+                            if let views = item.viewCountText, !views.isEmpty {
+                                Text(rel.isEmpty ? views : "\(views) · \(rel)")
+                                    .font(.caption)
+                                    .foregroundStyle(PineTheme.subtleText)
+                            } else if !rel.isEmpty {
+                                Text(rel)
+                                    .font(.caption)
+                                    .foregroundStyle(PineTheme.subtleText)
+                            }
+                        }
+                    }
+
+                    Divider().overlay(PineTheme.divider)
+
+                    let rawDesc = item.descriptionText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    Text(rawDesc.isEmpty ? "Video không có mô tả thêm." : rawDesc)
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.9))
+                        .textSelection(.enabled)
+                }
+                .padding()
+            }
+            .background(PineTheme.bg)
+            .navigationTitle("Chi tiết video")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Xong") {
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
     }
 }

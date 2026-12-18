@@ -322,6 +322,14 @@ final class VaultService: ObservableObject {
         AppConfig.bridgeConfigURL != nil
     }
 
+    var bridgeEndpointDisplay: String {
+        AppConfig.bridgeConfigURL?.absoluteString ?? ""
+    }
+
+    var isBridgeConfiguredWithoutActivePC: Bool {
+        !useManualServerOverride && hasBridgeConfigured && !isConfigured
+    }
+
     static func sanitizeHTTPSURL(_ raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,

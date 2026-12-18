@@ -102,6 +102,40 @@ struct AccountSetupSheet: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+            } else if vault.isServerOffline || vault.isBridgeConfiguredWithoutActivePC {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "pause.circle.fill")
+                            .foregroundStyle(.yellow)
+                        Text(VaultService.pcOfflineMessage)
+                            .font(.caption.bold())
+                            .foregroundStyle(.yellow)
+                    }
+
+                    if vault.hasBridgeConfigured {
+                        Text("Bridge đã nạp: \(vault.bridgeEndpointDisplay)")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+
+                    HStack(spacing: 10) {
+                        Button("Thử kết nối lại") {
+                            Task { await vault.refreshServerFromBridgeAndSync() }
+                        }
+                        .buttonStyle(.bordered)
+                        .font(.caption.bold())
+
+                        if let onOpenAdvancedSettings {
+                            Button("Cài đặt nâng cao") {
+                                onOpenAdvancedSettings()
+                            }
+                            .buttonStyle(.bordered)
+                            .font(.caption.bold())
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
             } else if !vault.isConfigured {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(alignment: .top, spacing: 8) {
@@ -129,23 +163,6 @@ struct AccountSetupSheet: View {
                             .font(.caption.bold())
                         }
                     }
-                }
-                .padding(.vertical, 2)
-            } else if vault.isServerOffline {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: "pause.circle.fill")
-                            .foregroundStyle(.yellow)
-                        Text(VaultService.pcOfflineMessage)
-                            .font(.caption.bold())
-                            .foregroundStyle(.yellow)
-                    }
-
-                    Button("Thử kết nối lại") {
-                        Task { await vault.refreshServerFromBridgeAndSync() }
-                    }
-                    .buttonStyle(.bordered)
-                    .font(.caption.bold())
                 }
                 .padding(.vertical, 2)
             }

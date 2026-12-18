@@ -1,7 +1,9 @@
 import AVFoundation
+import AVKit
 import Foundation
 import MediaPlayer
 import SwiftUI
+import UIKit
 import WebKit
 
 private enum YouTubeContentRules {
@@ -37,39 +39,242 @@ private enum YouTubeContentRules {
     """
 }
 
+enum YouTubePlaybackEngine: String, Equatable, Sendable {
+    case resolving
+    case nativeAVPlayer
+    case webViewFallback
+}
+
+private final class PlayerLifecycleBag: @unchecked Sendable {
+    var observers: [NSObjectProtocol] = []
+    weak var avPlayer: AVPlayer?
+    var timeObserverToken: Any?
+
+    deinit {
+        for token in observers {
+            NotificationCenter.default.removeObserver(token)
+        }
+        observers.removeAll()
+        if let timeObserverToken, let avPlayer {
+            avPlayer.removeTimeObserver(timeObserverToken)
+        }
+        timeObserverToken = nil
+    }
+}
+
 @MainActor
 final class YouTubePlayerController: ObservableObject {
     static let supportedRates: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
 
+    let avPlayer: AVPlayer
+    weak var playerLayer: AVPlayerLayer?
+    weak var pipController: AVPictureInPictureController?
     weak var webView: WKWebView?
+
+    @Published var engine: YouTubePlaybackEngine = .resolving
+    @Published var currentVideoID: String = ""
     @Published var isPlayerReady: Bool = false
     @Published var isPlaying: Bool = false
     @Published var isBuffering: Bool = false
     @Published var isMuted: Bool = false
+    @Published var isPiPActive: Bool = false
+    @Published var canStartPiP: Bool = false
     @Published var currentTime: Double = 0
     @Published var duration: Double = 0
     @Published var playbackRate: Double = 1.0
     @Published var playerErrorMessage: String?
-
-    private var audioSessionConfigured = false
-    private(set) var activeVideoTitle: String = ""
-    private(set) var activeChannelTitle: String = ""
-    private var lastNowPlayingSync: TimeInterval = 0
+    @Published var streamSourceLabel: String = ""
 
     var onVideoEnded: (() -> Void)?
+    var onNextTrack: (() -> Void)?
+    var onPreviousTrack: (() -> Void)?
+    var onRestoreFromPiP: (() -> Void)?
+    var canGoNext: Bool = false
+    var canGoPrevious: Bool = false
 
-    func setActiveMetadata(title: String, channel: String) {
+    fileprivate var userRequestedPause = false
+    fileprivate var backgroundKeepAliveUntil: TimeInterval = 0
+
+    private let lifecycleBag = PlayerLifecycleBag()
+    private var audioSessionConfigured = false
+    private var activeVideoTitle: String = ""
+    private var activeChannelTitle: String = ""
+    private var activeArtwork: MPMediaItemArtwork?
+    private var artworkTask: Task<Void, Never>?
+    private var resolveTask: Task<Void, Never>?
+    private var activeVaultOrigin: URL?
+    private var loadGeneration: Int = 0
+    private var lastNowPlayingSync: TimeInterval = 0
+    private var itemStatusObserver: NSKeyValueObservation?
+    private var timeControlObserver: NSKeyValueObservation?
+    private var itemEndObserver: NSObjectProtocol?
+    private var itemFailedObserver: NSObjectProtocol?
+    private var didDetachLayerForBackground = false
+    private var wasPlayingBeforeInterruption = false
+
+    init() {
+        let player = AVPlayer()
+        player.allowsExternalPlayback = true
+        player.preventsDisplaySleepDuringVideoPlayback = true
+        player.automaticallyWaitsToMinimizeStalling = true
+        self.avPlayer = player
+        self.lifecycleBag.avPlayer = player
+        installPeriodicTimeObserver()
+        installAppLifecycleObservers()
+    }
+
+    func setActiveMetadata(title: String, channel: String, thumbnailURL: String? = nil) {
         activeVideoTitle = title
         activeChannelTitle = channel
         updateNowPlayingInfo(force: true)
+
+        artworkTask?.cancel()
+        activeArtwork = nil
+        guard let thumbnailURL,
+              let url = URL(string: thumbnailURL),
+              url.scheme?.lowercased() == "https" else {
+            return
+        }
+        artworkTask = Task { [weak self] in
+            do {
+                let (data, _) = try await URLSession.shared.data(from: url)
+                guard !Task.isCancelled, let self, let image = UIImage(data: data) else { return }
+                let artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+                self.activeArtwork = artwork
+                self.updateNowPlayingInfo(force: true)
+            } catch {
+                // Keep text metadata cleanly without failing playback.
+            }
+        }
     }
 
     func clearNowPlaying() {
         activeVideoTitle = ""
         activeChannelTitle = ""
+        activeArtwork = nil
+        artworkTask?.cancel()
         if VaultPlaybackManager.shared.currentVideo == nil {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            let center = MPRemoteCommandCenter.shared()
+            center.nextTrackCommand.isEnabled = false
+            center.previousTrackCommand.isEnabled = false
         }
+    }
+
+    func loadVideo(
+        id: String,
+        title: String,
+        channel: String,
+        thumbnailURL: String,
+        vaultOrigin: URL?,
+        forceWebFallback: Bool = false
+    ) {
+        guard YouTubeService.isValidVideoID(id) else { return }
+
+        loadGeneration += 1
+        let generation = loadGeneration
+
+        resolveTask?.cancel()
+        tearDownCurrentAVPlayerItem()
+        if engine == .webViewFallback {
+            webView?.evaluateJavaScript("window.pineYTPause && window.pineYTPause();")
+        }
+
+        currentVideoID = id
+        activeVaultOrigin = vaultOrigin
+        userRequestedPause = false
+        backgroundKeepAliveUntil = 0
+        playerErrorMessage = nil
+        streamSourceLabel = ""
+        isPlaying = false
+        isPlayerReady = false
+        isBuffering = true
+        currentTime = 0
+        duration = 0
+
+        activatePlaybackSession()
+        setActiveMetadata(title: title, channel: channel, thumbnailURL: thumbnailURL)
+
+        if forceWebFallback {
+            switchToWebViewFallback(generation: generation)
+            return
+        }
+
+        engine = .resolving
+        resolveTask = Task { [weak self] in
+            let resolved = await YouTubeStreamExtractor.resolveStream(videoID: id, vaultOrigin: vaultOrigin)
+            guard let self, !Task.isCancelled, self.loadGeneration == generation else { return }
+            if let resolved {
+                self.startNativeAVPlayer(stream: resolved, generation: generation)
+            } else {
+                self.switchToWebViewFallback(generation: generation)
+            }
+        }
+    }
+
+    private func startNativeAVPlayer(stream: ResolvedYouTubeStream, generation: Int) {
+        guard loadGeneration == generation else { return }
+
+        engine = .nativeAVPlayer
+        streamSourceLabel = stream.sourceLabel
+        if let hint = stream.durationHint, hint > 0 {
+            duration = hint
+        }
+
+        let item = AVPlayerItem(url: stream.url)
+        item.preferredForwardBufferDuration = 12
+        avPlayer.replaceCurrentItem(with: item)
+        avPlayer.isMuted = isMuted
+
+        if let playerLayer, UIApplication.shared.applicationState != .background {
+            playerLayer.player = avPlayer
+        }
+
+        observeAVPlayerItem(item, generation: generation)
+        activatePlaybackSession()
+        avPlayer.playImmediately(atRate: Float(playbackRate))
+        isPlaying = true
+        isPlayerReady = true
+        updateNowPlayingInfo(force: true)
+    }
+
+    fileprivate func switchToWebViewFallback(generation: Int? = nil) {
+        if let generation, loadGeneration != generation {
+            return
+        }
+        tearDownCurrentAVPlayerItem()
+        if isPiPActive {
+            pipController?.stopPictureInPicture()
+        }
+        isPiPActive = false
+        canStartPiP = false
+        streamSourceLabel = "WebView Nền"
+        playerErrorMessage = nil
+        isBuffering = true
+        engine = .webViewFallback
+        updateNowPlayingInfo(force: true)
+    }
+
+    func stopAndReset() {
+        loadGeneration += 1
+        resolveTask?.cancel()
+        artworkTask?.cancel()
+        userRequestedPause = true
+        tearDownCurrentAVPlayerItem()
+        if isPiPActive {
+            pipController?.stopPictureInPicture()
+        }
+        webView?.evaluateJavaScript("window.pineYTPause && window.pineYTPause();")
+        isPlaying = false
+        isBuffering = false
+        isPiPActive = false
+        canStartPiP = false
+        playerErrorMessage = nil
+        currentTime = 0
+        duration = 0
+        currentVideoID = ""
+        engine = .resolving
+        clearNowPlaying()
     }
 
     func updateNowPlayingInfo(force: Bool = false) {
@@ -83,6 +288,10 @@ final class YouTubePlayerController: ObservableObject {
         }
         lastNowPlayingSync = now
 
+        let remoteCenter = MPRemoteCommandCenter.shared()
+        remoteCenter.nextTrackCommand.isEnabled = canGoNext
+        remoteCenter.previousTrackCommand.isEnabled = canGoPrevious
+
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: activeVideoTitle,
             MPMediaItemPropertyArtist: activeChannelTitle.isEmpty ? "PinePlay YouTube" : activeChannelTitle,
@@ -94,16 +303,42 @@ final class YouTubePlayerController: ObservableObject {
         if duration.isFinite, duration > 0 {
             info[MPMediaItemPropertyPlaybackDuration] = duration
         }
+        if let activeArtwork {
+            info[MPMediaItemPropertyArtwork] = activeArtwork
+        }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 
     func play() {
+        userRequestedPause = false
         activatePlaybackSession()
-        webView?.evaluateJavaScript("window.pineYTPlay && window.pineYTPlay();")
+        switch engine {
+        case .nativeAVPlayer:
+            avPlayer.playImmediately(atRate: Float(playbackRate))
+            isPlaying = true
+            isBuffering = false
+        case .webViewFallback:
+            webView?.evaluateJavaScript("window.pineYTPlay && window.pineYTPlay();")
+        case .resolving:
+            break
+        }
+        updateNowPlayingInfo(force: true)
     }
 
     func pause() {
-        webView?.evaluateJavaScript("window.pineYTPause && window.pineYTPause();")
+        userRequestedPause = true
+        switch engine {
+        case .nativeAVPlayer:
+            avPlayer.pause()
+            isPlaying = false
+            isBuffering = false
+        case .webViewFallback:
+            webView?.evaluateJavaScript("window.pineYTPause && window.pineYTPause();")
+            isPlaying = false
+        case .resolving:
+            isPlaying = false
+        }
+        updateNowPlayingInfo(force: true)
     }
 
     func togglePlayPause() {
@@ -117,40 +352,102 @@ final class YouTubePlayerController: ObservableObject {
     func seekTo(_ seconds: Double) {
         let clamped = max(0.0, seconds)
         currentTime = clamped
-        webView?.evaluateJavaScript("window.pineYTSeekTo && window.pineYTSeekTo(\(clamped));")
+        switch engine {
+        case .nativeAVPlayer:
+            let target = CMTime(seconds: clamped, preferredTimescale: 600)
+            avPlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+        case .webViewFallback:
+            webView?.evaluateJavaScript("window.pineYTSeekTo && window.pineYTSeekTo(\(clamped));")
+        case .resolving:
+            break
+        }
         updateNowPlayingInfo(force: true)
     }
 
     func seekBy(_ seconds: Double) {
-        let clamped = max(-300.0, min(300.0, seconds))
-        let target = max(0.0, currentTime + clamped)
+        let clampedDelta = max(-300.0, min(300.0, seconds))
+        let target = max(0.0, currentTime + clampedDelta)
         currentTime = target
-        webView?.evaluateJavaScript("window.pineYTSeekBy && window.pineYTSeekBy(\(clamped));")
+        switch engine {
+        case .nativeAVPlayer:
+            let cmTarget = CMTime(seconds: target, preferredTimescale: 600)
+            avPlayer.seek(to: cmTarget, toleranceBefore: .zero, toleranceAfter: .zero)
+        case .webViewFallback:
+            webView?.evaluateJavaScript("window.pineYTSeekBy && window.pineYTSeekBy(\(clampedDelta));")
+        case .resolving:
+            break
+        }
         updateNowPlayingInfo(force: true)
     }
 
     func setPlaybackRate(_ rate: Double) {
         let clamped = max(0.25, min(2.0, rate))
         playbackRate = clamped
-        webView?.evaluateJavaScript("window.pineYTSetRate && window.pineYTSetRate(\(clamped));")
+        switch engine {
+        case .nativeAVPlayer:
+            if isPlaying || avPlayer.timeControlStatus == .playing {
+                avPlayer.rate = Float(clamped)
+            }
+        case .webViewFallback:
+            webView?.evaluateJavaScript("window.pineYTSetRate && window.pineYTSetRate(\(clamped));")
+        case .resolving:
+            break
+        }
         updateNowPlayingInfo(force: true)
     }
 
     func toggleMute() {
         let nextMuted = !isMuted
         isMuted = nextMuted
-        webView?.evaluateJavaScript("window.pineYTSetMuted && window.pineYTSetMuted(\(nextMuted ? "true" : "false"));")
+        avPlayer.isMuted = nextMuted
+        if engine == .webViewFallback {
+            webView?.evaluateJavaScript("window.pineYTSetMuted && window.pineYTSetMuted(\(nextMuted ? "true" : "false"));")
+        }
+    }
+
+    func togglePictureInPicture() {
+        switch engine {
+        case .nativeAVPlayer:
+            guard let pip = pipController else {
+                switchToWebViewFallback()
+                return
+            }
+            if pip.isPictureInPictureActive {
+                pip.stopPictureInPicture()
+            } else if pip.isPictureInPicturePossible {
+                activatePlaybackSession()
+                pip.startPictureInPicture()
+            }
+        case .webViewFallback:
+            webView?.evaluateJavaScript("window.pineYTRequestPiP && window.pineYTRequestPiP();")
+        case .resolving:
+            break
+        }
     }
 
     func requestPictureInPicture() {
-        webView?.evaluateJavaScript("window.pineYTRequestPiP && window.pineYTRequestPiP();")
+        togglePictureInPicture()
     }
 
     func reloadCurrentVideo() {
+        guard !currentVideoID.isEmpty else { return }
+        let vid = currentVideoID
+        let title = activeVideoTitle
+        let channel = activeChannelTitle
         playerErrorMessage = nil
         isBuffering = true
-        activatePlaybackSession()
-        webView?.evaluateJavaScript("window.pineYTReload && window.pineYTReload();")
+        Task { [weak self] in
+            await YouTubeStreamExtractor.invalidateCache(for: vid)
+            guard let self else { return }
+            self.loadVideo(
+                id: vid,
+                title: title,
+                channel: channel,
+                thumbnailURL: "https://i.ytimg.com/vi/\(vid)/hqdefault.jpg",
+                vaultOrigin: self.activeVaultOrigin,
+                forceWebFallback: false
+            )
+        }
     }
 
     func activatePlaybackSession() {
@@ -163,6 +460,354 @@ final class YouTubePlayerController: ObservableObject {
             } catch {
                 audioSessionConfigured = false
             }
+        }
+    }
+
+    private func installPeriodicTimeObserver() {
+        let interval = CMTime(seconds: 0.5, preferredTimescale: 4)
+        let token = avPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+            let elapsed = time.seconds
+            Task { @MainActor [weak self] in
+                guard let self, self.engine == .nativeAVPlayer else { return }
+                if elapsed.isFinite, !elapsed.isNaN, elapsed >= 0 {
+                    self.currentTime = elapsed
+                }
+                if let itemDur = self.avPlayer.currentItem?.duration.seconds,
+                   itemDur.isFinite, !itemDur.isNaN, itemDur > 0 {
+                    self.duration = itemDur
+                }
+                self.updateNowPlayingInfo(force: false)
+            }
+        }
+        lifecycleBag.timeObserverToken = token
+
+        timeControlObserver = avPlayer.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] playerObj, _ in
+            let status = playerObj.timeControlStatus
+            let rate = playerObj.rate
+            Task { @MainActor [weak self] in
+                guard let self, self.engine == .nativeAVPlayer else { return }
+                switch status {
+                case .playing:
+                    self.isPlaying = true
+                    self.isBuffering = false
+                    self.playerErrorMessage = nil
+                case .waitingToPlayAtSpecifiedRate:
+                    self.isBuffering = true
+                    self.isPlaying = rate > 0
+                case .paused:
+                    self.isPlaying = false
+                    self.isBuffering = false
+                @unknown default:
+                    break
+                }
+                self.updateNowPlayingInfo(force: true)
+            }
+        }
+    }
+
+    private func observeAVPlayerItem(_ item: AVPlayerItem, generation: Int) {
+        itemStatusObserver?.invalidate()
+        itemStatusObserver = item.observe(\.status, options: [.initial, .new]) { [weak self] observedItem, _ in
+            let itemStatus = observedItem.status
+            Task { @MainActor [weak self] in
+                guard let self, self.loadGeneration == generation, self.engine == .nativeAVPlayer else { return }
+                switch itemStatus {
+                case .readyToPlay:
+                    self.isPlayerReady = true
+                    self.isBuffering = false
+                    let dur = self.avPlayer.currentItem?.duration.seconds ?? 0
+                    if dur.isFinite, dur > 0 {
+                        self.duration = dur
+                    }
+                    self.updateNowPlayingInfo(force: true)
+                case .failed:
+                    await YouTubeStreamExtractor.invalidateCache(for: self.currentVideoID)
+                    self.switchToWebViewFallback(generation: generation)
+                case .unknown:
+                    break
+                @unknown default:
+                    break
+                }
+            }
+        }
+
+        if let itemEndObserver {
+            NotificationCenter.default.removeObserver(itemEndObserver)
+            self.itemEndObserver = nil
+        }
+        itemEndObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.loadGeneration == generation, self.engine == .nativeAVPlayer else { return }
+                self.isPlaying = false
+                self.isBuffering = false
+                self.updateNowPlayingInfo(force: true)
+                self.onVideoEnded?()
+            }
+        }
+
+        if let itemFailedObserver {
+            NotificationCenter.default.removeObserver(itemFailedObserver)
+            self.itemFailedObserver = nil
+        }
+        itemFailedObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.loadGeneration == generation, self.engine == .nativeAVPlayer else { return }
+                self.switchToWebViewFallback(generation: generation)
+            }
+        }
+    }
+
+    private func tearDownCurrentAVPlayerItem() {
+        itemStatusObserver?.invalidate()
+        itemStatusObserver = nil
+        if let itemEndObserver {
+            NotificationCenter.default.removeObserver(itemEndObserver)
+            self.itemEndObserver = nil
+        }
+        if let itemFailedObserver {
+            NotificationCenter.default.removeObserver(itemFailedObserver)
+            self.itemFailedObserver = nil
+        }
+        avPlayer.pause()
+        avPlayer.replaceCurrentItem(with: nil)
+    }
+
+    private func installAppLifecycleObservers() {
+        let nc = NotificationCenter.default
+
+        let bgToken = nc.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleDidEnterBackground()
+            }
+        }
+
+        let fgToken = nc.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleWillEnterForeground()
+            }
+        }
+
+        let intToken = nc.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let typeRaw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            let optionsRaw = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            Task { @MainActor [weak self] in
+                self?.handleAudioInterruption(typeRaw: typeRaw, optionsRaw: optionsRaw)
+            }
+        }
+
+        lifecycleBag.observers = [bgToken, fgToken, intToken]
+    }
+
+    private func handleDidEnterBackground() {
+        switch engine {
+        case .nativeAVPlayer:
+            let wasPlaying = isPlaying || avPlayer.timeControlStatus == .playing || avPlayer.rate > 0
+            if !isPiPActive, let layer = playerLayer {
+                // Apple QA1668: detach AVPlayerLayer in background (when PiP isn't active) so locked screen audio continues.
+                layer.player = nil
+                didDetachLayerForBackground = true
+            }
+            if wasPlaying && !userRequestedPause {
+                activatePlaybackSession()
+                avPlayer.playImmediately(atRate: Float(playbackRate))
+                updateNowPlayingInfo(force: true)
+            }
+        case .webViewFallback:
+            guard isPlaying && !userRequestedPause else { return }
+            backgroundKeepAliveUntil = Date().timeIntervalSinceReferenceDate + 2.5
+            activatePlaybackSession()
+            webView?.evaluateJavaScript("window.pineYTKeepAlive && window.pineYTKeepAlive();")
+            let generation = loadGeneration
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                guard let self, self.loadGeneration == generation, !self.userRequestedPause else { return }
+                if UIApplication.shared.applicationState != .active {
+                    self.activatePlaybackSession()
+                    self.webView?.evaluateJavaScript("window.pineYTKeepAlive && window.pineYTKeepAlive();")
+                }
+            }
+        case .resolving:
+            break
+        }
+    }
+
+    private func handleWillEnterForeground() {
+        backgroundKeepAliveUntil = 0
+        if didDetachLayerForBackground && engine == .nativeAVPlayer {
+            if let layer = playerLayer, layer.player !== avPlayer {
+                layer.player = avPlayer
+            }
+            didDetachLayerForBackground = false
+        }
+    }
+
+    private func handleAudioInterruption(typeRaw: UInt?, optionsRaw: UInt) {
+        guard let typeRaw, let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
+        switch type {
+        case .began:
+            wasPlayingBeforeInterruption = isPlaying
+            if isPlaying {
+                if engine == .nativeAVPlayer {
+                    avPlayer.pause()
+                } else {
+                    webView?.evaluateJavaScript("window.pineYTPause && window.pineYTPause();")
+                }
+                isPlaying = false
+                updateNowPlayingInfo(force: true)
+            }
+        case .ended:
+            let options = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
+            if options.contains(.shouldResume) && wasPlayingBeforeInterruption && !userRequestedPause {
+                play()
+            }
+            wasPlayingBeforeInterruption = false
+        @unknown default:
+            break
+        }
+    }
+}
+
+final class PlayerLayerHostView: UIView {
+    override class var layerClass: AnyClass { AVPlayerLayer.self }
+
+    var playerLayer: AVPlayerLayer {
+        layer as! AVPlayerLayer
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .black
+        playerLayer.videoGravity = .resizeAspect
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+}
+
+struct YouTubeNativeAVPlayerView: UIViewRepresentable {
+    // Intentionally NOT @ObservedObject so 2Hz currentTime updates do not rebuild UIViewRepresentable.
+    let controller: YouTubePlayerController
+
+    final class Coordinator: NSObject, AVPictureInPictureControllerDelegate {
+        weak var controller: YouTubePlayerController?
+        var pipController: AVPictureInPictureController?
+        private var pipPossibleObserver: NSKeyValueObservation?
+
+        func observePiPPossibility(_ pip: AVPictureInPictureController) {
+            pipPossibleObserver?.invalidate()
+            pipPossibleObserver = pip.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] pipObj, _ in
+                let possible = pipObj.isPictureInPicturePossible
+                Task { @MainActor [weak self] in
+                    self?.controller?.canStartPiP = possible
+                }
+            }
+        }
+
+        deinit {
+            pipPossibleObserver?.invalidate()
+            pipPossibleObserver = nil
+        }
+
+        func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+            Task { @MainActor [weak self] in
+                self?.controller?.isPiPActive = true
+            }
+        }
+
+        func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+            Task { @MainActor [weak self] in
+                self?.controller?.isPiPActive = false
+            }
+        }
+
+        func pictureInPictureController(
+            _ pictureInPictureController: AVPictureInPictureController,
+            failedToStartPictureInPictureWithError error: Error
+        ) {
+            Task { @MainActor [weak self] in
+                self?.controller?.isPiPActive = false
+            }
+        }
+
+        func pictureInPictureController(
+            _ pictureInPictureController: AVPictureInPictureController,
+            restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
+        ) {
+            MainActor.assumeIsolated {
+                controller?.onRestoreFromPiP?()
+            }
+            completionHandler(true)
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        let coordinator = Coordinator()
+        coordinator.controller = controller
+        return coordinator
+    }
+
+    func makeUIView(context: Context) -> PlayerLayerHostView {
+        let hostView = PlayerLayerHostView()
+        hostView.playerLayer.player = controller.avPlayer
+        controller.playerLayer = hostView.playerLayer
+
+        if AVPictureInPictureController.isPictureInPictureSupported(),
+           let pip = AVPictureInPictureController(playerLayer: hostView.playerLayer) {
+            pip.canStartPictureInPictureAutomaticallyFromInline = true
+            pip.delegate = context.coordinator
+            context.coordinator.pipController = pip
+            controller.pipController = pip
+            context.coordinator.observePiPPossibility(pip)
+        }
+        return hostView
+    }
+
+    func updateUIView(_ uiView: PlayerLayerHostView, context: Context) {
+        context.coordinator.controller = controller
+        if controller.playerLayer !== uiView.playerLayer {
+            controller.playerLayer = uiView.playerLayer
+        }
+        if UIApplication.shared.applicationState != .background && uiView.playerLayer.player !== controller.avPlayer {
+            uiView.playerLayer.player = controller.avPlayer
+        }
+        if let pip = context.coordinator.pipController, controller.pipController !== pip {
+            controller.pipController = pip
+        }
+    }
+
+    static func dismantleUIView(_ uiView: PlayerLayerHostView, coordinator: Coordinator) {
+        let ctrl = coordinator.controller
+        let oldLayerID = ObjectIdentifier(uiView.playerLayer)
+        uiView.playerLayer.player = nil
+        Task { @MainActor [weak ctrl] in
+            guard let ctrl else { return }
+            if let current = ctrl.playerLayer, ObjectIdentifier(current) == oldLayerID {
+                ctrl.playerLayer = nil
+                ctrl.pipController = nil
+            }
+            ctrl.isPiPActive = false
+            ctrl.canStartPiP = false
         }
     }
 }
@@ -205,7 +850,11 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
             let muted = (payload["muted"] as? NSNumber)?.boolValue
 
             Task { @MainActor [weak self] in
-                guard let self, let controller = self.controller else { return }
+                guard let self,
+                      let controller = self.controller,
+                      controller.engine == .webViewFallback else {
+                    return
+                }
                 switch eventName {
                 case "ready":
                     self.playerReady = true
@@ -231,8 +880,13 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
                             controller.isPlaying = true
                             controller.isBuffering = false
                         } else if stateCode == 2 && controller.isPlaying {
-                            controller.isPlaying = false
-                            controller.isBuffering = false
+                            if !controller.userRequestedPause &&
+                                Date().timeIntervalSinceReferenceDate < controller.backgroundKeepAliveUntil {
+                                controller.webView?.evaluateJavaScript("window.pineYTKeepAlive && window.pineYTKeepAlive();")
+                            } else {
+                                controller.isPlaying = false
+                                controller.isBuffering = false
+                            }
                         }
                     }
                     controller.updateNowPlayingInfo(force: false)
@@ -245,9 +899,15 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
                         controller.playerErrorMessage = nil
                         controller.updateNowPlayingInfo(force: true)
                     case 2:
-                        controller.isPlaying = false
-                        controller.isBuffering = false
-                        controller.updateNowPlayingInfo(force: true)
+                        if !controller.userRequestedPause &&
+                            Date().timeIntervalSinceReferenceDate < controller.backgroundKeepAliveUntil {
+                            controller.activatePlaybackSession()
+                            controller.webView?.evaluateJavaScript("window.pineYTKeepAlive && window.pineYTKeepAlive();")
+                        } else {
+                            controller.isPlaying = false
+                            controller.isBuffering = false
+                            controller.updateNowPlayingInfo(force: true)
+                        }
                     case 3:
                         controller.isBuffering = true
                     case -1:
@@ -277,15 +937,59 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
         case 2:
             return "Mã video YouTube không hợp lệ (mã 2)."
         case 5:
-            return "Trình phát HTML5 gặp sự cố với video này (mã 5). Bấm Thử lại để tải lại."
+            return "Trình phát gặp sự cố với video này (mã 5). Bấm Thử lại để tải lại."
         case 100:
             return "Video không tồn tại hoặc đang đặt ở chế độ Riêng tư (mã 100)."
         case 101, 150:
             return "Chủ sở hữu video không cho phép phát nhúng ngoài ứng dụng YouTube (mã \(code))."
         default:
-            return "Không thể phát video nhúng (mã lỗi YouTube: \(code))."
+            return "Không thể phát video (mã lỗi: \(code))."
         }
     }
+
+    private static let backgroundAudioUnblockScript = """
+    (function () {
+      try {
+        var defineFalse = function (obj, prop) {
+          try { Object.defineProperty(obj, prop, { get: function () { return false; }, configurable: true }); } catch (e) {}
+        };
+        var defineVisible = function (obj, prop) {
+          try { Object.defineProperty(obj, prop, { get: function () { return 'visible'; }, configurable: true }); } catch (e) {}
+        };
+        defineFalse(document, 'hidden');
+        defineFalse(document, 'webkitHidden');
+        defineVisible(document, 'visibilityState');
+        defineVisible(document, 'webkitVisibilityState');
+        if (typeof Document !== 'undefined' && Document.prototype) {
+          defineFalse(Document.prototype, 'hidden');
+          defineFalse(Document.prototype, 'webkitHidden');
+          defineVisible(Document.prototype, 'visibilityState');
+          defineVisible(Document.prototype, 'webkitVisibilityState');
+        }
+        var blocked = { visibilitychange: true, webkitvisibilitychange: true, pagehide: true, blur: true };
+        var origWinAdd = window.addEventListener;
+        var origDocAdd = document.addEventListener;
+        window.addEventListener = function (type, listener, options) {
+          if (blocked[String(type || '').toLowerCase()]) return;
+          return origWinAdd.apply(this, arguments);
+        };
+        document.addEventListener = function (type, listener, options) {
+          if (blocked[String(type || '').toLowerCase()]) return;
+          return origDocAdd.apply(this, arguments);
+        };
+        ['visibilitychange', 'webkitvisibilitychange', 'pagehide', 'blur'].forEach(function (name) {
+          try {
+            origWinAdd.call(window, name, function (evt) {
+              if (evt && evt.stopImmediatePropagation) evt.stopImmediatePropagation();
+            }, true);
+            origDocAdd.call(document, name, function (evt) {
+              if (evt && evt.stopImmediatePropagation) evt.stopImmediatePropagation();
+            }, true);
+          } catch (err) {}
+        });
+      } catch (e) {}
+    })();
+    """
 
     func makeCoordinator() -> Coordinator {
         let coordinator = Coordinator()
@@ -298,6 +1002,13 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
         config.allowsInlineMediaPlayback = true
         config.allowsPictureInPictureMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
+
+        let bgScript = WKUserScript(
+            source: Self.backgroundAudioUnblockScript,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false
+        )
+        config.userContentController.addUserScript(bgScript)
         config.userContentController.add(WeakScriptMessageHandler(delegate: context.coordinator), name: "pineYT")
 
         let webView = WKWebView(frame: .zero, configuration: config)
@@ -386,12 +1097,6 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
             if let currentWV = ctrl.webView, ObjectIdentifier(currentWV) == oldID {
                 ctrl.webView = nil
             }
-            ctrl.isPlayerReady = false
-            ctrl.isPlaying = false
-            ctrl.isBuffering = false
-            ctrl.playerErrorMessage = nil
-            ctrl.currentTime = 0
-            ctrl.duration = 0
         }
         uiView.configuration.userContentController.removeScriptMessageHandler(forName: "pineYT")
         uiView.stopLoading()
@@ -535,6 +1240,19 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
                 }
               } catch (err) {}
             };
+            window.pineYTKeepAlive = function () {
+              try {
+                if (pinePlayer && pinePlayer.getPlayerState && pinePlayer.getPlayerState() === 2 && pinePlayer.playVideo) {
+                  pinePlayer.playVideo();
+                }
+                var iframe = document.querySelector('#player iframe') || document.querySelector('iframe');
+                var doc = iframe && iframe.contentDocument ? iframe.contentDocument : document;
+                var video = doc.querySelector('video');
+                if (video && video.paused) {
+                  video.play().catch(function () {});
+                }
+              } catch (err) {}
+            };
             window.pineYTLoadVideo = function (vid, rate) {
               pinePendingVideoId = vid;
               if (rate) pinePendingRate = Number(rate);
@@ -562,5 +1280,35 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
         </html>
         """
         webView.loadHTMLString(html, baseURL: URL(string: "https://minhduonggold168-stack.github.io"))
+    }
+}
+
+struct YouTubePlayerSurface: View {
+    let videoID: String
+    @ObservedObject var controller: YouTubePlayerController
+    var thumbnailURL: String = ""
+
+    var body: some View {
+        ZStack {
+            Color.black
+
+            switch controller.engine {
+            case .resolving:
+                AsyncImage(url: URL(string: thumbnailURL)) { phase in
+                    switch phase {
+                    case .success(let image):
+                        image.resizable().scaledToFill()
+                    default:
+                        Color.black
+                    }
+                }
+                .overlay(Color.black.opacity(0.35))
+            case .nativeAVPlayer:
+                YouTubeNativeAVPlayerView(controller: controller)
+            case .webViewFallback:
+                YouTubeEmbedWebView(videoID: videoID, controller: controller)
+            }
+        }
+        .clipped()
     }
 }

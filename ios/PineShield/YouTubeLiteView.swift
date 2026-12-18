@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 enum PineTheme {
     static let bg = Color(red: 0.04, green: 0.04, blue: 0.05)
@@ -9,6 +10,16 @@ enum PineTheme {
     static let emerald = Color(red: 0.18, green: 0.84, blue: 0.45)
     static let subtleText = Color(white: 0.65)
     static let divider = Color.white.opacity(0.08)
+    static let youtubeSpring = Animation.spring(response: 0.35, dampingFraction: 0.86)
+}
+
+enum PineHaptics {
+    @MainActor
+    static func light() {
+        let generator = UIImpactFeedbackGenerator(style: .light)
+        generator.prepare()
+        generator.impactOccurred()
+    }
 }
 
 struct ChannelAvatarView: View {

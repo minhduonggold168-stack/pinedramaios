@@ -660,9 +660,11 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
             "ios/PineShield/OfflineVideoStore.swift",
             "ios/PineShield/VaultPlaybackManager.swift",
             "ios/PineShield/YouTubeService.swift",
+            "ios/PineShield/YouTubeStreamExtractor.swift",
             "ios/PineShield/YouTubeEmbedPlayerView.swift",
             "ios/PineShield/YouTubeWatchView.swift",
             "ios/PineShield/YouTubeLiteView.swift",
+            "ios/PineShield/TikTokTabView.swift",
             "ios/PineShield/UnifiedAppView.swift",
             "ios/PineShield/UnifiedSettingsView.swift",
             "ios/PinePlayLite/PinePlayLiteApp.swift",
@@ -673,7 +675,7 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
 
         # Every Swift file across ios/ must avoid invalid `\$` string escapes.
         swift_files = list((REPO_ROOT / "ios").rglob("*.swift"))
-        self.assertGreaterEqual(len(swift_files), 19)
+        self.assertGreaterEqual(len(swift_files), 21)
         for swift_path in swift_files:
             self.assertNotIn(r"\$", swift_path.read_text(encoding="utf-8"), msg=f"Invalid Swift escape in {swift_path}")
 
@@ -686,9 +688,10 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
         self.assertIn("ASWebAuthenticationSession", vault_svc)
         self.assertIn("KeychainTokenStore", vault_svc)
         self.assertIn("isValidGmailAddress", vault_svc)
+        self.assertIn("bridgeEndpointDisplay", vault_svc)
 
         vault_view = (REPO_ROOT / "ios" / "PineShield" / "VaultView.swift").read_text(encoding="utf-8")
-        for sym in ("oneTimeCode", "Mở Gmail để lấy mã OTP", "Gửi mã xác thực 6 số", "Text(verbatim:", "@FocusState"):
+        for sym in ("oneTimeCode", "Mở Gmail để lấy mã OTP", "Gửi mã xác thực 6 số", "Text(verbatim:", "@FocusState", "isBridgeConfiguredWithoutActivePC"):
             self.assertIn(sym, vault_view)
 
         playback_mgr = (REPO_ROOT / "ios" / "PineShield" / "VaultPlaybackManager.swift").read_text(encoding="utf-8")
@@ -717,8 +720,16 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
         ):
             self.assertIn(sym, yt_svc)
 
+        yt_extractor = (REPO_ROOT / "ios" / "PineShield" / "YouTubeStreamExtractor.swift").read_text(encoding="utf-8")
+        for sym in ("youtubei/v1/player", "hlsManifestUrl", "YouTubeStreamExtractor", "pipedapi"):
+            self.assertIn(sym, yt_extractor)
+
         yt_embed = (REPO_ROOT / "ios" / "PineShield" / "YouTubeEmbedPlayerView.swift").read_text(encoding="utf-8")
         for sym in (
+            "AVPictureInPictureController",
+            "canStartPictureInPictureAutomaticallyFromInline",
+            "YouTubeNativeAVPlayerView",
+            "YouTubePlayerSurface",
             "iframe_api",
             "WeakScriptMessageHandler",
             "controls: 0",
@@ -729,17 +740,22 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
             "isCompilingRules",
             "onError",
             "MPNowPlayingInfoCenter",
+            "visibilityState",
+            "visibilitychange",
+            "webkitvisibilitychange",
+            "pagehide",
             "let controller: YouTubePlayerController",
         ):
             self.assertIn(sym, yt_embed)
-        self.assertNotIn("visibilityState", yt_embed)
-        self.assertNotIn("visibilitychange", yt_embed)
 
         yt_watch = (REPO_ROOT / "ios" / "PineShield" / "YouTubeWatchView.swift").read_text(encoding="utf-8")
         for sym in (
             "YouTubeWatchOverlay",
+            "YouTubePlayerSurface",
+            "unifiedPlayerControls",
             "isDescriptionExpanded",
-            "showFullscreenControls",
+            "VideoDetailsSheet",
+            "showControls",
             "reloadCurrentVideo",
             '"Thích"',
             '"Lưu"',
@@ -751,21 +767,53 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
         self.assertNotIn("Tắt màn hình YouTube sẽ tự tạm dừng", yt_watch)
         self.assertNotIn("youtube-nocookie.com", yt_watch)
 
+        tiktok_view = (REPO_ROOT / "ios" / "PineShield" / "TikTokTabView.swift").read_text(encoding="utf-8")
+        for sym in (
+            "TikTokTabView",
+            "WKWebsiteDataStore.default()",
+            "Đăng nhập TikTok bằng Google (1 lần duy nhất)",
+            "createWebViewWith",
+            "pineTikTokPauseAll",
+        ):
+            self.assertIn(sym, tiktok_view)
+
         unified_view = (REPO_ROOT / "ios" / "PineShield" / "UnifiedAppView.swift").read_text(encoding="utf-8")
         for sym in (
             "UnifiedAppRootView",
             "UnifiedHomeView",
             "UnifiedLibraryView",
+            "TikTokTabView",
             "YouTubeWatchOverlay",
             "preferredColorScheme(.dark)",
             "FloatingGlassDock",
+            "PineTheme.youtubeSpring",
+            "PineHaptics.light()",
         ):
             self.assertIn(sym, unified_view)
+        self.assertNotIn("Lướt dọc 0% Quảng Cáo", unified_view)
+        self.assertNotIn("giải mã phần cứng AVPlayer", unified_view)
 
         settings_view = (REPO_ROOT / "ios" / "PineShield" / "UnifiedSettingsView.swift").read_text(encoding="utf-8")
-        for sym in ("UnifiedSettingsView", "Bộ nhớ Offline", "Cấu hình nâng cao", "DisclosureGroup", "PINESHIELD_TUNNEL", "adguardDNSProfileURL"):
+        for sym in (
+            "UnifiedSettingsView",
+            "Chặn quảng cáo",
+            "Bật chặn quảng cáo",
+            "Dùng bộ lọc dự phòng (Mullvad)",
+            "Bộ nhớ Offline",
+            "Cấu hình nâng cao",
+            "DisclosureGroup",
+            "bridgeEndpointDisplay",
+            "adguardDNSProfileURL",
+        ):
             self.assertIn(sym, settings_view)
-        self.assertNotIn("Phạm vi chính thống", settings_view)
+        for forbidden in (
+            "Phạm vi chính thống",
+            "Bật lọc DNS tích hợp",
+            "permission denied",
+            "Bộ rule v",
+            "Nhật ký truy vấn DNS",
+        ):
+            self.assertNotIn(forbidden, settings_view)
 
         for plist_rel in ("ios/PineShield/Info.plist", "ios/PinePlayLite/Info.plist"):
             info_plist = plistlib.loads((REPO_ROOT / plist_rel).read_bytes())

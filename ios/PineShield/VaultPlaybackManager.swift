@@ -576,7 +576,12 @@ final class VaultPlaybackManager: ObservableObject {
         center.nextTrackCommand.isEnabled = false
         center.nextTrackCommand.addTarget { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.nextTrack()
+                guard let self else { return }
+                if self.currentEntry != nil {
+                    self.nextTrack()
+                } else {
+                    self.activeYouTubeController?.onNextTrack?()
+                }
             }
             return .success
         }
@@ -584,7 +589,12 @@ final class VaultPlaybackManager: ObservableObject {
         center.previousTrackCommand.isEnabled = false
         center.previousTrackCommand.addTarget { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.previousTrack()
+                guard let self else { return }
+                if self.currentEntry != nil {
+                    self.previousTrack()
+                } else {
+                    self.activeYouTubeController?.onPreviousTrack?()
+                }
             }
             return .success
         }
@@ -639,8 +649,13 @@ final class VaultPlaybackManager: ObservableObject {
 
     private func updateNowPlayingInfo() {
         let remoteCenter = MPRemoteCommandCenter.shared()
-        remoteCenter.nextTrackCommand.isEnabled = hasNext
-        remoteCenter.previousTrackCommand.isEnabled = currentEntry != nil
+        if currentEntry != nil {
+            remoteCenter.nextTrackCommand.isEnabled = hasNext
+            remoteCenter.previousTrackCommand.isEnabled = true
+        } else {
+            remoteCenter.nextTrackCommand.isEnabled = activeYouTubeController?.canGoNext ?? false
+            remoteCenter.previousTrackCommand.isEnabled = activeYouTubeController?.canGoPrevious ?? false
+        }
 
         guard let video = currentVideo else {
             if let yt = activeYouTubeController {

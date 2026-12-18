@@ -3,6 +3,7 @@ import UIKit
 
 enum UnifiedTab: Hashable {
     case home
+    case tiktok
     case library
     case settings
 }
@@ -31,10 +32,12 @@ struct UnifiedAppRootView: View {
     @StateObject private var vault = VaultService()
     @StateObject private var youtube = YouTubeService()
     @StateObject private var ytPlayer = YouTubePlayerController()
+    @StateObject private var tiktokController = TikTokWebController()
     @ObservedObject private var playback = VaultPlaybackManager.shared
     @ObservedObject private var offlineStore = OfflineVideoStore.shared
 
     @State private var selectedTab: UnifiedTab = .home
+    @State private var hasLoadedTikTok = false
     @State private var selectedCategory: YouTubeFeedCategory = .all
     @State private var activeYouTubeVideo: YouTubeVideoItem?
     @State private var isYouTubeMinimized = false
@@ -43,10 +46,8 @@ struct UnifiedAppRootView: View {
     @State private var showSearchOverlay = false
     @State private var showSettingsSheet = false
     @State private var openSettingsWithAdvancedExpanded = false
-    @State private var showCreateMenuSheet = false
     @State private var showUploadSheet = false
     @State private var showAccountSheet = false
-    @State private var showVerticalFeed = false
     @State private var showQuickLinkAlert = false
     @State private var quickLinkInput = ""
     @State private var quickLinkError: String?
@@ -54,21 +55,12 @@ struct UnifiedAppRootView: View {
     @State private var newPlaylistName = ""
     @State private var videoToAddToPlaylist: YouTubeVideoItem?
 
-    private var combinedVaultVideos: [VaultVideoItem] {
-        var seen: Set<String> = []
-        var result: [VaultVideoItem] = []
-        for item in offlineStore.offlineVideos + vault.videos where seen.insert(item.id).inserted {
-            result.append(item)
-        }
-        return result
-    }
-
     private var ytMiniBottomClearance: CGFloat {
-        playback.currentVideo != nil ? 142 : 76
+        playback.currentVideo != nil ? 146 : 82
     }
 
     private var scrollBottomInset: CGFloat {
-        105
+        112
             + (playback.currentVideo != nil ? 70 : 0)
             + ((activeYouTubeVideo != nil && isYouTubeMinimized) ? 76 : 0)
     }
@@ -77,9 +69,8 @@ struct UnifiedAppRootView: View {
         ZStack(alignment: .bottom) {
             PineTheme.bg.ignoresSafeArea()
 
-            Group {
-                switch selectedTab {
-                case .home:
+            ZStack {
+                if selectedTab == .home {
                     UnifiedHomeView(
                         vault: vault,
                         youtube: youtube,
@@ -92,7 +83,8 @@ struct UnifiedAppRootView: View {
                         bottomInset: scrollBottomInset,
                         onOpenYouTube: openYouTube
                     )
-                case .library:
+                    .transition(.opacity)
+                } else if selectedTab == .library {
                     UnifiedLibraryView(
                         vault: vault,
                         youtube: youtube,
@@ -101,33 +93,42 @@ struct UnifiedAppRootView: View {
                         showSettingsSheet: $showSettingsSheet,
                         showUploadSheet: $showUploadSheet,
                         showAccountSheet: $showAccountSheet,
+                        showQuickLinkAlert: $showQuickLinkAlert,
                         showNewPlaylistAlert: $showNewPlaylistAlert,
                         videoToAddToPlaylist: $videoToAddToPlaylist,
                         bottomInset: scrollBottomInset,
                         onOpenYouTube: openYouTube
                     )
-                case .settings:
+                    .transition(.opacity)
+                } else if selectedTab == .settings {
                     UnifiedSettingsView(
                         vault: vault,
                         youtube: youtube,
                         showAccountSheet: $showAccountSheet,
                         showUploadSheet: $showUploadSheet
                     )
+                    .transition(.opacity)
+                }
+
+                if hasLoadedTikTok {
+                    TikTokTabView(
+                        controller: tiktokController,
+                        isActive: selectedTab == .tiktok,
+                        bottomDockClearance: ytMiniBottomClearance + 14
+                    )
+                    .opacity(selectedTab == .tiktok ? 1 : 0)
+                    .allowsHitTesting(selectedTab == .tiktok)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .animation(PineTheme.youtubeSpring, value: selectedTab)
 
             VStack(spacing: 8) {
                 VaultMiniPlayerBar()
                 FloatingGlassDock(
                     selectedTab: $selectedTab,
                     userDisplayName: vault.currentUser?.displayName ?? "PinePlay",
-                    isSignedIn: vault.isSignedIn,
-                    onTapShorts: {
-                        ytPlayer.pause()
-                        showVerticalFeed = true
-                    },
-                    onTapAdd: { showCreateMenuSheet = true }
+                    isSignedIn: vault.isSignedIn
                 )
             }
 
@@ -136,17 +137,29 @@ struct UnifiedAppRootView: View {
                 isMinimized: $isYouTubeMinimized,
                 service: youtube,
                 playerController: ytPlayer,
+                vault: vault,
                 bottomDockClearance: ytMiniBottomClearance
             )
         }
         .preferredColorScheme(.dark)
+        .onChange(of: selectedTab) { _, nextTab in
+            if nextTab == .tiktok {
+                hasLoadedTikTok = true
+                ytPlayer.pause()
+                VaultPlaybackManager.shared.pause()
+            } else {
+                tiktokController.pauseMedia()
+            }
+        }
         .onChange(of: playback.isPlaying) { _, isPlaying in
             if isPlaying {
                 ytPlayer.pause()
+                tiktokController.pauseMedia()
             }
         }
         .sheet(isPresented: $playback.isSheetPresented) {
             VaultPlayerSheet()
+                .presentationDetents([.large])
         }
         .fullScreenCover(isPresented: $showSearchOverlay) {
             UnifiedSearchOverlay(
@@ -156,32 +169,11 @@ struct UnifiedAppRootView: View {
                 onOpenYouTube: { item in
                     showSearchOverlay = false
                     Task {
-                        try? await Task.sleep(nanoseconds: 320_000_000)
+                        try? await Task.sleep(nanoseconds: 280_000_000)
                         openYouTube(item)
                     }
                 }
             )
-        }
-        .fullScreenCover(isPresented: $showVerticalFeed) {
-            if combinedVaultVideos.isEmpty {
-                VerticalEmptySheet(
-                    onUpload: {
-                        showVerticalFeed = false
-                        Task {
-                            try? await Task.sleep(nanoseconds: 320_000_000)
-                            showUploadSheet = true
-                        }
-                    },
-                    onOpenLink: {
-                        showVerticalFeed = false
-                        showQuickLinkAlert = true
-                    }
-                )
-            } else {
-                VerticalVaultFeedView(videos: combinedVaultVideos) { video in
-                    offlineStore.localURL(for: video.key) ?? vault.streamURL(for: video)
-                }
-            }
         }
         .sheet(isPresented: $showSettingsSheet) {
             UnifiedSettingsView(
@@ -192,6 +184,8 @@ struct UnifiedAppRootView: View {
                 showsCloseButton: true,
                 initialExpandAdvanced: openSettingsWithAdvancedExpanded
             )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
             .onDisappear {
                 openSettingsWithAdvancedExpanded = false
             }
@@ -204,6 +198,8 @@ struct UnifiedAppRootView: View {
                     showAccountSheet = true
                 }
             }
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showAccountSheet) {
             AccountSetupSheet(vault: vault) {
@@ -214,6 +210,8 @@ struct UnifiedAppRootView: View {
                     showSettingsSheet = true
                 }
             }
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
         .sheet(item: $libraryDetail) { destination in
             LibraryDetailSheet(
@@ -224,41 +222,33 @@ struct UnifiedAppRootView: View {
                 onOpenYouTube: { item in
                     libraryDetail = nil
                     Task {
-                        try? await Task.sleep(nanoseconds: 320_000_000)
+                        try? await Task.sleep(nanoseconds: 280_000_000)
                         openYouTube(item)
                     }
                 },
                 onOpenUpload: {
                     libraryDetail = nil
                     Task {
-                        try? await Task.sleep(nanoseconds: 320_000_000)
+                        try? await Task.sleep(nanoseconds: 280_000_000)
                         showUploadSheet = true
                     }
                 },
                 onOpenAccount: {
                     libraryDetail = nil
                     Task {
-                        try? await Task.sleep(nanoseconds: 320_000_000)
+                        try? await Task.sleep(nanoseconds: 280_000_000)
                         showAccountSheet = true
                     }
                 }
             )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
         .sheet(item: $videoToAddToPlaylist) { item in
             AddToPlaylistSheet(video: item, service: youtube)
-        }
-        .confirmationDialog("Thao tác nhanh", isPresented: $showCreateMenuSheet, titleVisibility: .visible) {
-            Button("Tải video lên Kho 10 GB") {
-                showUploadSheet = true
-            }
-            Button("Mở nhanh link YouTube") {
-                quickLinkError = nil
-                showQuickLinkAlert = true
-            }
-            Button("Tạo Playlist YouTube mới") {
-                showNewPlaylistAlert = true
-            }
-            Button("Hủy", role: .cancel) {}
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .presentationBackgroundInteraction(.enabled(upThrough: .medium))
         }
         .alert("Mở link YouTube", isPresented: $showQuickLinkAlert) {
             TextField("Dán link youtube.com / youtu.be...", text: $quickLinkInput)
@@ -305,9 +295,13 @@ struct UnifiedAppRootView: View {
 
     private func openYouTube(_ item: YouTubeVideoItem) {
         VaultPlaybackManager.shared.pause()
-        isYouTubeMinimized = false
-        youtube.recordPlay(item)
-        activeYouTubeVideo = item
+        tiktokController.pauseMedia()
+        PineHaptics.light()
+        withAnimation(PineTheme.youtubeSpring) {
+            isYouTubeMinimized = false
+            youtube.recordPlay(item)
+            activeYouTubeVideo = item
+        }
     }
 }
 
@@ -315,35 +309,27 @@ private struct FloatingGlassDock: View {
     @Binding var selectedTab: UnifiedTab
     let userDisplayName: String
     let isSignedIn: Bool
-    let onTapShorts: () -> Void
-    let onTapAdd: () -> Void
+    @Namespace private var tabPillNamespace
 
     var body: some View {
         HStack(spacing: 4) {
             dockButton(
+                tab: .home,
                 title: "Trang chủ",
-                icon: selectedTab == .home ? "house.fill" : "house",
-                isActive: selectedTab == .home
-            ) {
-                selectedTab = .home
-            }
-
-            dockButton(
-                title: "Lướt dọc",
-                icon: "play.square.stack.fill",
-                isActive: false,
-                action: onTapShorts
+                icon: selectedTab == .home ? "house.fill" : "house"
             )
 
             dockButton(
-                title: "Thêm",
-                icon: "plus.circle",
-                isActive: false,
-                action: onTapAdd
+                tab: .tiktok,
+                title: "TikTok",
+                icon: selectedTab == .tiktok ? "music.note.tv.fill" : "music.note.tv"
             )
 
             Button {
-                selectedTab = .library
+                PineHaptics.light()
+                withAnimation(PineTheme.youtubeSpring) {
+                    selectedTab = .library
+                }
             } label: {
                 VStack(spacing: 3) {
                     if isSignedIn {
@@ -362,31 +348,47 @@ private struct FloatingGlassDock: View {
                 .foregroundStyle(selectedTab == .library ? .white : PineTheme.subtleText)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 7)
-                .background(selectedTab == .library ? Color.white.opacity(0.14) : Color.clear)
-                .clipShape(Capsule())
+                .background {
+                    if selectedTab == .library {
+                        Capsule()
+                            .fill(Color.white.opacity(0.16))
+                            .matchedGeometryEffect(id: "ACTIVE_TAB_PILL", in: tabPillNamespace)
+                    }
+                }
             }
             .buttonStyle(.plain)
+
+            dockButton(
+                tab: .settings,
+                title: "Cài đặt",
+                icon: selectedTab == .settings ? "gearshape.fill" : "gearshape"
+            )
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
         .background(.ultraThinMaterial, in: Capsule())
-        .background(PineTheme.surface.opacity(0.72), in: Capsule())
+        .background(PineTheme.surface.opacity(0.68), in: Capsule())
         .overlay(
             Capsule()
-                .stroke(Color.white.opacity(0.15), lineWidth: 0.8)
+                .stroke(Color.white.opacity(0.18), lineWidth: 0.8)
         )
-        .shadow(color: Color.black.opacity(0.55), radius: 14, y: 6)
-        .padding(.horizontal, 18)
-        .padding(.bottom, 4)
+        .shadow(color: Color.black.opacity(0.58), radius: 16, y: 8)
+        .padding(.horizontal, 16)
+        .padding(.bottom, 6)
     }
 
     private func dockButton(
+        tab: UnifiedTab,
         title: String,
-        icon: String,
-        isActive: Bool,
-        action: @escaping () -> Void
+        icon: String
     ) -> some View {
-        Button(action: action) {
+        let isActive = selectedTab == tab
+        return Button {
+            PineHaptics.light()
+            withAnimation(PineTheme.youtubeSpring) {
+                selectedTab = tab
+            }
+        } label: {
             VStack(spacing: 3) {
                 Image(systemName: icon)
                     .font(.system(size: 19, weight: .medium))
@@ -396,8 +398,13 @@ private struct FloatingGlassDock: View {
             .foregroundStyle(isActive ? .white : PineTheme.subtleText)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 7)
-            .background(isActive ? Color.white.opacity(0.14) : Color.clear)
-            .clipShape(Capsule())
+            .background {
+                if isActive {
+                    Capsule()
+                        .fill(Color.white.opacity(0.16))
+                        .matchedGeometryEffect(id: "ACTIVE_TAB_PILL", in: tabPillNamespace)
+                }
+            }
         }
         .buttonStyle(.plain)
     }
@@ -427,27 +434,33 @@ struct UnifiedHomeView: View {
         return list
     }
 
-    var body: some View {
-        VStack(spacing: 0) {
-            topNavigationBar
-            categoryPillsBar
+    @Namespace private var chipNamespace
 
-            ScrollView {
-                LazyVStack(spacing: 20) {
-                    if selectedCategory == .vault {
-                        vaultCategoryContent
-                    } else {
-                        youtubeFeedContent
-                    }
+    var body: some View {
+        ScrollView {
+            LazyVStack(spacing: 20) {
+                if selectedCategory == .vault {
+                    vaultCategoryContent
+                } else {
+                    youtubeFeedContent
                 }
-                .padding(.top, 8)
-                .padding(.bottom, bottomInset)
             }
-            .refreshable {
-                await youtube.loadHomeFeed(forceRefresh: true)
-                if vault.isSignedIn {
-                    await vault.refreshLibrary()
-                }
+            .padding(.top, 8)
+            .padding(.bottom, bottomInset)
+        }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            VStack(spacing: 0) {
+                topNavigationBar
+                categoryPillsBar
+                Divider().overlay(PineTheme.divider)
+            }
+            .background(.ultraThinMaterial)
+            .background(PineTheme.bg.opacity(0.68))
+        }
+        .refreshable {
+            await youtube.loadHomeFeed(forceRefresh: true)
+            if vault.isSignedIn {
+                await vault.refreshLibrary()
             }
         }
         .background(PineTheme.bg)
@@ -473,16 +486,18 @@ struct UnifiedHomeView: View {
             Spacer()
 
             Button {
+                PineHaptics.light()
                 showSettingsSheet = true
             } label: {
-                Image(systemName: "shield.checkered")
+                Image(systemName: "checkmark.shield")
                     .font(.system(size: 18, weight: .medium))
                     .foregroundStyle(.white)
                     .frame(width: 36, height: 36)
             }
-            .accessibilityLabel("Chặn quảng cáo DNS & Cài đặt")
+            .accessibilityLabel("Chặn quảng cáo & Cài đặt")
 
             Button {
+                PineHaptics.light()
                 showSearchOverlay = true
             } label: {
                 Image(systemName: "magnifyingglass")
@@ -494,7 +509,6 @@ struct UnifiedHomeView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .background(PineTheme.bg)
     }
 
     private var categoryPillsBar: some View {
@@ -503,15 +517,26 @@ struct UnifiedHomeView: View {
                 ForEach(YouTubeFeedCategory.allCases) { category in
                     let isSelected = selectedCategory == category
                     Button {
-                        selectedCategory = category
+                        PineHaptics.light()
+                        withAnimation(PineTheme.youtubeSpring) {
+                            selectedCategory = category
+                        }
                     } label: {
                         Text(category.rawValue)
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(isSelected ? Color.black : Color.white)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 7)
-                            .background(isSelected ? Color(white: 0.96) : PineTheme.pill)
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                            .background {
+                                if isSelected {
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .fill(Color(white: 0.96))
+                                        .matchedGeometryEffect(id: "CATEGORY_CHIP", in: chipNamespace)
+                                } else {
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .fill(PineTheme.pill.opacity(0.92))
+                                }
+                            }
                     }
                     .buttonStyle(.plain)
                 }
@@ -519,7 +544,6 @@ struct UnifiedHomeView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
         }
-        .background(PineTheme.bg)
     }
 
     @ViewBuilder
@@ -644,28 +668,59 @@ struct UnifiedHomeView: View {
 }
 
 private struct SkeletonFeedCard: View {
+    @State private var shimmerPhase: CGFloat = -0.7
+
+    private var shimmerOverlay: some View {
+        GeometryReader { geo in
+            LinearGradient(
+                stops: [
+                    .init(color: .clear, location: 0.0),
+                    .init(color: Color.white.opacity(0.08), location: 0.48),
+                    .init(color: .clear, location: 1.0),
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .frame(width: geo.size.width * 1.4)
+            .offset(x: shimmerPhase * geo.size.width * 1.6)
+        }
+        .clipped()
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Rectangle()
                 .fill(PineTheme.surface)
                 .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                .overlay(shimmerOverlay)
 
             HStack(alignment: .top, spacing: 12) {
                 Circle()
                     .fill(PineTheme.surface)
                     .frame(width: 38, height: 38)
+                    .overlay(shimmerOverlay)
+                    .clipShape(Circle())
 
                 VStack(alignment: .leading, spacing: 6) {
                     RoundedRectangle(cornerRadius: 4)
                         .fill(PineTheme.surface)
                         .frame(height: 14)
+                        .overlay(shimmerOverlay)
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
                     RoundedRectangle(cornerRadius: 4)
                         .fill(PineTheme.surface)
                         .frame(width: 210, height: 12)
+                        .overlay(shimmerOverlay)
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
                 }
                 Spacer()
             }
             .padding(.horizontal, 12)
+        }
+        .onAppear {
+            withAnimation(.linear(duration: 1.35).repeatForever(autoreverses: false)) {
+                shimmerPhase = 1.2
+            }
         }
     }
 }
@@ -803,6 +858,7 @@ struct UnifiedLibraryView: View {
     @Binding var showSettingsSheet: Bool
     @Binding var showUploadSheet: Bool
     @Binding var showAccountSheet: Bool
+    @Binding var showQuickLinkAlert: Bool
     @Binding var showNewPlaylistAlert: Bool
     @Binding var videoToAddToPlaylist: YouTubeVideoItem?
     var bottomInset: CGFloat = 105
@@ -913,8 +969,9 @@ struct UnifiedLibraryView: View {
     }
 
     private var profileQuickPillsRow: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Button {
+                PineHaptics.light()
                 if vault.isSignedIn {
                     showUploadSheet = true
                 } else {
@@ -922,7 +979,7 @@ struct UnifiedLibraryView: View {
                 }
             } label: {
                 Text(vault.isSignedIn ? "Tải video lên" : "Đăng nhập Gmail")
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(.black)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 10)
@@ -931,12 +988,26 @@ struct UnifiedLibraryView: View {
             }
 
             Button {
+                PineHaptics.light()
+                showQuickLinkAlert = true
+            } label: {
+                Label("Mở link", systemImage: "link")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(PineTheme.pill)
+                    .clipShape(Capsule())
+            }
+
+            Button {
+                PineHaptics.light()
                 showSettingsSheet = true
             } label: {
-                Text("Lá chắn DNS")
-                    .font(.system(size: 14, weight: .semibold))
+                Text("Chặn quảng cáo")
+                    .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 14)
                     .padding(.vertical, 10)
                     .background(PineTheme.pill)
                     .clipShape(Capsule())
@@ -1833,54 +1904,5 @@ private struct UnifiedSearchOverlay: View {
             return
         }
         Task { await youtube.search(query: trimmed) }
-    }
-}
-
-private struct VerticalEmptySheet: View {
-    let onUpload: () -> Void
-    let onOpenLink: () -> Void
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        ZStack(alignment: .topTrailing) {
-            PineTheme.bg.ignoresSafeArea()
-
-            VStack(spacing: 16) {
-                Image(systemName: "play.square.stack.fill")
-                    .font(.system(size: 52))
-                    .foregroundStyle(PineTheme.crimson)
-
-                Text("Lướt dọc 0% Quảng Cáo")
-                    .font(.title3.bold())
-                    .foregroundStyle(.white)
-
-                Text("Tải video lên Kho 10 GB để lướt dọc siêu mượt bằng giải mã phần cứng AVPlayer, hoặc mở nhanh link YouTube Shorts.")
-                    .font(.subheadline)
-                    .foregroundStyle(PineTheme.subtleText)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 28)
-
-                HStack(spacing: 12) {
-                    Button("Tải video lên", action: onUpload)
-                        .buttonStyle(.borderedProminent)
-                        .tint(PineTheme.lavenderButton)
-                        .foregroundStyle(.black)
-
-                    Button("Mở link Shorts", action: onOpenLink)
-                        .buttonStyle(.bordered)
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            Button {
-                dismiss()
-            } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.title)
-                    .foregroundStyle(.white.opacity(0.85))
-                    .padding()
-            }
-        }
-        .preferredColorScheme(.dark)
     }
 }

@@ -19,7 +19,7 @@ struct UnifiedSettingsView: View {
         NavigationStack {
             Form {
                 accountAndStorageSection
-                dnsProtectionSection
+                adBlockSection
                 offlineStorageSection
                 advancedConfigurationSection
             }
@@ -34,6 +34,9 @@ struct UnifiedSettingsView: View {
                 if shouldExpand {
                     showAdvancedConfig = true
                 }
+            }
+            .task {
+                await vault.resolveBridgeServerURLIfNeeded()
             }
             .toolbar {
                 if showsCloseButton {
@@ -54,7 +57,7 @@ struct UnifiedSettingsView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(user.email)
                         .font(.headline)
-                    Text("Gói Free · 10 GB miễn phí · Phát nền như Spotify")
+                    Text("Gói Free · 10 GB miễn phí · Phát nền tắt màn hình")
                         .font(.caption)
                         .foregroundStyle(PineTheme.emerald)
                 }
@@ -129,27 +132,57 @@ struct UnifiedSettingsView: View {
         }
     }
 
-    private var dnsProtectionSection: some View {
+    private var adBlockSection: some View {
         Section {
-            #if PINESHIELD_TUNNEL
-            BuiltInDNSSettingsBlock()
-            #endif
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 10) {
+                    Image(systemName: "checkmark.shield.fill")
+                        .font(.title2)
+                        .foregroundStyle(PineTheme.emerald)
+                    Text("Chặn quảng cáo")
+                        .font(.headline)
+                        .foregroundStyle(.white)
+                }
 
-            Button {
-                openURL(AppConfig.adguardDNSProfileURL)
-            } label: {
-                Label("Cài hồ sơ DNS 1 chạm qua Safari (Miễn phí)", systemImage: "safari.fill")
-            }
+                Text("Trong PinePlay: tự động không quảng cáo. Bật thêm lá chắn bên dưới để chặn quảng cáo trên Safari và app khác.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
 
-            Button {
-                openURL(AppConfig.mullvadDNSProfileURL)
-            } label: {
-                Label("Hồ sơ dự phòng Mullvad AdBlock DNS", systemImage: "shield.lefthalf.filled")
+                Button {
+                    PineHaptics.light()
+                    openURL(AppConfig.adguardDNSProfileURL)
+                } label: {
+                    Label("Bật chặn quảng cáo", systemImage: "shield.checkered")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(PineTheme.emerald)
+                .foregroundStyle(.black)
+
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Hướng dẫn nhanh 3 bước:")
+                        .font(.caption.bold())
+                        .foregroundStyle(.white)
+                    Text("1. Bấm \"Bật chặn quảng cáo\" rồi chọn Cho phép trên Safari.")
+                    Text("2. Mở Cài đặt iPhone → Đã tải về hồ sơ → Cài đặt.")
+                    Text("3. Vào Cài đặt chung → VPN & Quản lý thiết bị → DNS → chọn PineShield.")
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+                Button {
+                    PineHaptics.light()
+                    openURL(AppConfig.mullvadDNSProfileURL)
+                } label: {
+                    Label("Dùng bộ lọc dự phòng (Mullvad)", systemImage: "shield.lefthalf.filled")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
             }
-        } header: {
-            Text("Chặn Quảng Cáo DNS (iOS 18–27)")
-        } footer: {
-            Text("Hồ sơ .mobileconfig hoạt động ngay trên iOS 18–27 sau khi chọn Cho phép và Cài đặt trong Cài đặt iPhone.")
+            .padding(.vertical, 6)
         }
     }
 
@@ -181,14 +214,37 @@ struct UnifiedSettingsView: View {
         Section {
             DisclosureGroup("Cấu hình nâng cao", isExpanded: $showAdvancedConfig) {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("URL máy chủ PineVault & Bridge")
+                    if vault.hasBridgeConfigured {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Trạm điều phối (Bridge đã nạp sẵn)")
+                                .font(.caption.bold())
+                                .foregroundStyle(.secondary)
+                            Text(vault.bridgeEndpointDisplay)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(PineTheme.emerald)
+                                .textSelection(.enabled)
+                        }
+                    }
+
+                    Text("Máy chủ Kho Video (PineVault)")
                         .font(.caption.bold())
                         .foregroundStyle(.secondary)
 
-                    Text(vault.isConfigured ? vault.vaultBaseURL : VaultService.unconfiguredMessage)
-                        .font(.caption)
-                        .foregroundStyle(vault.isConfigured ? Color.primary : Color.orange)
-                        .textSelection(.enabled)
+                    if vault.isConfigured && !vault.isServerOffline {
+                        Text(vault.vaultBaseURL)
+                            .font(.caption)
+                            .foregroundStyle(Color.primary)
+                            .textSelection(.enabled)
+                    } else if vault.hasBridgeConfigured && !vault.useManualServerOverride {
+                        Text(VaultService.pcOfflineMessage)
+                            .font(.caption)
+                            .foregroundStyle(.yellow)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text(VaultService.unconfiguredMessage)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
 
                     HStack(spacing: 10) {
                         Button {
@@ -206,7 +262,7 @@ struct UnifiedSettingsView: View {
                     }
 
                     if !vault.hasBridgeConfigured && !vault.useManualServerOverride {
-                        Text("BRIDGE_CONFIG_URL trong AppConfig.swift đang trống. Hãy điền URL bridge/ hoặc bật Ghi đè URL thủ công để kiểm thử.")
+                        Text("BRIDGE_CONFIG_URL trong AppConfig.swift đang trống. Hãy bật Ghi đè URL thủ công để kiểm thử.")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -228,7 +284,7 @@ struct UnifiedSettingsView: View {
                         TextField(
                             "",
                             text: $vault.vaultBaseURL,
-                            prompt: Text("https://...trycloudflare.com").foregroundStyle(Color.secondary)
+                            prompt: Text(verbatim: "https://...trycloudflare.com").foregroundStyle(Color.secondary)
                         )
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
@@ -267,7 +323,7 @@ struct UnifiedSettingsView: View {
                     TextField(
                         "",
                         text: $customWorkerDNS,
-                        prompt: Text("https://pineshield-doh.ten-ban.workers.dev").foregroundStyle(Color.secondary)
+                        prompt: Text(verbatim: "https://pineshield-doh.ten-ban.workers.dev").foregroundStyle(Color.secondary)
                     )
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)
@@ -293,13 +349,13 @@ struct UnifiedSettingsView: View {
                     SecureField(
                         "",
                         text: $youtube.apiKey,
-                        prompt: Text("AIzaSy...").foregroundStyle(Color.secondary)
+                        prompt: Text(verbatim: "AIzaSy...").foregroundStyle(Color.secondary)
                     )
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .foregroundStyle(.white)
 
-                    Text("Tùy chọn: Trang chủ đã tự đề xuất video từ RSS chính thức; thêm API Key để tìm toàn YouTube & lấy ảnh kênh HD.")
+                    Text("Tùy chọn: Trang chủ đã tự đề xuất video; thêm API Key nếu muốn dùng hạn mức Google Data API riêng.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -324,40 +380,3 @@ struct UnifiedSettingsView: View {
         return clean.url
     }
 }
-
-#if PINESHIELD_TUNNEL
-private struct BuiltInDNSSettingsBlock: View {
-    @StateObject private var controller = TunnelController()
-
-    var body: some View {
-        Toggle(
-            isOn: Binding(
-                get: { controller.isConnectedOrConnecting },
-                set: { wantOn in
-                    if wantOn != controller.isConnectedOrConnecting {
-                        controller.toggleTunnel()
-                    }
-                }
-            )
-        ) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Bật lọc DNS tích hợp (NetworkExtension)")
-                Text(controller.statusLabel)
-                    .font(.caption)
-                    .foregroundStyle(controller.isConnectedOrConnecting ? PineTheme.emerald : .secondary)
-            }
-        }
-        .disabled(controller.isBusy)
-
-        if let err = controller.errorMessage {
-            Text(err)
-                .font(.caption2)
-                .foregroundStyle(.red)
-        }
-
-        NavigationLink("Chi tiết bộ lọc & Nhật ký DNS") {
-            DNSView(embeddedInNavigation: true)
-        }
-    }
-}
-#endif
