@@ -82,6 +82,7 @@ final class YouTubePlayerController: ObservableObject {
     @Published var currentTime: Double = 0
     @Published var duration: Double = 0
     @Published var playbackRate: Double = 1.0
+    @Published var isSeeking: Bool = false
     @Published var playerErrorMessage: String?
     @Published var streamSourceLabel: String = ""
 
@@ -94,6 +95,8 @@ final class YouTubePlayerController: ObservableObject {
 
     fileprivate var userRequestedPause = false
     fileprivate var backgroundKeepAliveUntil: TimeInterval = 0
+    fileprivate var seekGuardUntil: TimeInterval = 0
+    fileprivate var resumeSecondsForWebFallback: Double = 0
 
     private let lifecycleBag = PlayerLifecycleBag()
     private var audioSessionConfigured = false
@@ -119,6 +122,7 @@ final class YouTubePlayerController: ObservableObject {
         player.automaticallyWaitsToMinimizeStalling = true
         self.avPlayer = player
         self.lifecycleBag.avPlayer = player
+        _ = VaultPlaybackManager.shared
         installPeriodicTimeObserver()
         installAppLifecycleObservers()
     }
@@ -182,8 +186,12 @@ final class YouTubePlayerController: ObservableObject {
 
         currentVideoID = id
         activeVaultOrigin = vaultOrigin
+        VaultPlaybackManager.shared.activeYouTubeController = self
         userRequestedPause = false
         backgroundKeepAliveUntil = 0
+        seekGuardUntil = 0
+        resumeSecondsForWebFallback = 0
+        isSeeking = false
         playerErrorMessage = nil
         streamSourceLabel = ""
         isPlaying = false
@@ -238,10 +246,12 @@ final class YouTubePlayerController: ObservableObject {
         updateNowPlayingInfo(force: true)
     }
 
-    fileprivate func switchToWebViewFallback(generation: Int? = nil) {
+    fileprivate func switchToWebViewFallback(generation: Int? = nil, startSeconds: Double? = nil) {
         if let generation, loadGeneration != generation {
             return
         }
+        let preservedTime = startSeconds ?? (currentTime > 1.5 ? currentTime : 0)
+        resumeSecondsForWebFallback = max(0, preservedTime)
         tearDownCurrentAVPlayerItem()
         if isPiPActive {
             pipController?.stopPictureInPicture()
@@ -349,8 +359,19 @@ final class YouTubePlayerController: ObservableObject {
         }
     }
 
+    func beginSeeking() {
+        isSeeking = true
+    }
+
+    func endSeeking(at seconds: Double) {
+        seekGuardUntil = Date().timeIntervalSinceReferenceDate + 0.9
+        isSeeking = false
+        seekTo(seconds)
+    }
+
     func seekTo(_ seconds: Double) {
         let clamped = max(0.0, seconds)
+        seekGuardUntil = Date().timeIntervalSinceReferenceDate + 0.9
         currentTime = clamped
         switch engine {
         case .nativeAVPlayer:
@@ -367,6 +388,7 @@ final class YouTubePlayerController: ObservableObject {
     func seekBy(_ seconds: Double) {
         let clampedDelta = max(-300.0, min(300.0, seconds))
         let target = max(0.0, currentTime + clampedDelta)
+        seekGuardUntil = Date().timeIntervalSinceReferenceDate + 0.9
         currentTime = target
         switch engine {
         case .nativeAVPlayer:
@@ -454,7 +476,11 @@ final class YouTubePlayerController: ObservableObject {
         let session = AVAudioSession.sharedInstance()
         if !audioSessionConfigured || session.category != .playback {
             do {
-                try session.setCategory(.playback, mode: .moviePlayback)
+                try session.setCategory(
+                    .playback,
+                    mode: .moviePlayback,
+                    options: [.allowAirPlay, .allowBluetoothA2DP]
+                )
                 try session.setActive(true)
                 audioSessionConfigured = true
             } catch {
@@ -469,8 +495,11 @@ final class YouTubePlayerController: ObservableObject {
             let elapsed = time.seconds
             Task { @MainActor [weak self] in
                 guard let self, self.engine == .nativeAVPlayer else { return }
-                if elapsed.isFinite, !elapsed.isNaN, elapsed >= 0 {
-                    self.currentTime = elapsed
+                let now = Date().timeIntervalSinceReferenceDate
+                if !self.isSeeking && now >= self.seekGuardUntil {
+                    if elapsed.isFinite, !elapsed.isNaN, elapsed >= 0 {
+                        self.currentTime = elapsed
+                    }
                 }
                 if let itemDur = self.avPlayer.currentItem?.duration.seconds,
                    itemDur.isFinite, !itemDur.isNaN, itemDur > 0 {
@@ -867,7 +896,9 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
                     }
                     controller.updateNowPlayingInfo(force: true)
                 case "timeUpdate":
-                    if let cur, cur.isFinite, cur >= 0 {
+                    let now = Date().timeIntervalSinceReferenceDate
+                    let allowTimeSync = !controller.isSeeking && now >= controller.seekGuardUntil
+                    if allowTimeSync, let cur, cur.isFinite, cur >= 0 {
                         controller.currentTime = cur
                     }
                     if let dur, dur.isFinite, dur > 0 {
@@ -880,9 +911,9 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
                         if stateCode == 1 && !controller.isPlaying {
                             controller.isPlaying = true
                             controller.isBuffering = false
-                        } else if stateCode == 2 && controller.isPlaying {
+                        } else if stateCode == 2 && controller.isPlaying && allowTimeSync {
                             if !controller.userRequestedPause &&
-                                Date().timeIntervalSinceReferenceDate < controller.backgroundKeepAliveUntil {
+                                now < controller.backgroundKeepAliveUntil {
                                 controller.webView?.evaluateJavaScript("window.pineYTKeepAlive && window.pineYTKeepAlive();", completionHandler: nil)
                             } else {
                                 controller.isPlaying = false
@@ -992,6 +1023,28 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
     })();
     """
 
+    private static let hideEmbedChromeScript = """
+    (function () {
+      try {
+        var styleId = 'pineplay-hide-yt-chrome';
+        if (document.getElementById(styleId)) return;
+        var style = document.createElement('style');
+        style.id = styleId;
+        style.textContent = [
+          '.ytp-chrome-top, .ytp-chrome-bottom, .ytp-watermark,',
+          '.ytp-pause-overlay, .ytp-ce-element, .ytp-large-play-button,',
+          '.ytp-youtube-button, .ytp-ad-overlay-container, .ytp-ad-module,',
+          '.ytp-paid-content-overlay, .ytp-endscreen-content {',
+          '  display: none !important;',
+          '  opacity: 0 !important;',
+          '  pointer-events: none !important;',
+          '}'
+        ].join(' ');
+        (document.head || document.documentElement).appendChild(style);
+      } catch (e) {}
+    })();
+    """
+
     func makeCoordinator() -> Coordinator {
         let coordinator = Coordinator()
         coordinator.controller = controller
@@ -1009,7 +1062,13 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
             injectionTime: .atDocumentStart,
             forMainFrameOnly: false
         )
+        let hideChromeScript = WKUserScript(
+            source: Self.hideEmbedChromeScript,
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: false
+        )
         config.userContentController.addUserScript(bgScript)
+        config.userContentController.addUserScript(hideChromeScript)
         config.userContentController.add(WeakScriptMessageHandler(delegate: context.coordinator), name: "pineYT")
 
         let webView = WKWebView(frame: .zero, configuration: config)
@@ -1047,9 +1106,15 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
             }
             if context.coordinator.playerReady {
                 context.coordinator.loadedVideoID = videoID
-                uiView.evaluateJavaScript("window.pineYTLoadVideo && window.pineYTLoadVideo('\(videoID)', \(initialRate));")
+                uiView.evaluateJavaScript("window.pineYTLoadVideo && window.pineYTLoadVideo('\(videoID)', \(initialRate), \(Int(floor(controller.resumeSecondsForWebFallback))));")
             } else {
-                Self.loadEmbedHTML(in: uiView, videoID: videoID, initialRate: initialRate, coordinator: context.coordinator)
+                Self.loadEmbedHTML(
+                    in: uiView,
+                    videoID: videoID,
+                    initialRate: initialRate,
+                    startSeconds: Int(floor(controller.resumeSecondsForWebFallback)),
+                    coordinator: context.coordinator
+                )
             }
             return
         }
@@ -1080,6 +1145,7 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
                         in: uiView,
                         videoID: targetID,
                         initialRate: initialRate,
+                        startSeconds: Int(floor(controller.resumeSecondsForWebFallback)),
                         coordinator: context.coordinator
                     )
                 }
@@ -1108,6 +1174,7 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
         in webView: WKWebView,
         videoID: String,
         initialRate: Double,
+        startSeconds: Int = 0,
         coordinator: Coordinator
     ) {
         guard YouTubeService.isValidVideoID(videoID) else { return }
@@ -1115,6 +1182,7 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
         coordinator.playerReady = false
 
         let safeRate = max(0.25, min(2.0, initialRate))
+        let safeStart = max(0, startSeconds)
         let html = """
         <!DOCTYPE html>
         <html>
@@ -1139,7 +1207,9 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
             var pinePlayer = null;
             var pinePendingVideoId = "\(videoID)";
             var pinePendingRate = \(safeRate);
+            var pinePendingStart = \(safeStart);
             var pineTickTimer = null;
+            var pineSeekGuardUntil = 0;
 
             function pineNotify(payload) {
               try {
@@ -1153,6 +1223,7 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
               if (pineTickTimer) return;
               pineTickTimer = setInterval(function () {
                 if (!pinePlayer || !pinePlayer.getCurrentTime) return;
+                if (Date.now() < pineSeekGuardUntil) return;
                 try {
                   var cur = Number(pinePlayer.getCurrentTime() || 0);
                   var dur = Number(pinePlayer.getDuration ? (pinePlayer.getDuration() || 0) : 0);
@@ -1178,6 +1249,7 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
                   disablekb: 1,
                   modestbranding: 1,
                   autoplay: 1,
+                  start: pinePendingStart,
                   enablejsapi: 1,
                   origin: 'https://minhduonggold168-stack.github.io'
                 },
@@ -1186,7 +1258,12 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
                     if (pinePendingRate && pinePendingRate !== 1) {
                       try { e.target.setPlaybackRate(pinePendingRate); } catch (err) {}
                     }
-                    try { e.target.playVideo(); } catch (err) {}
+                    try {
+                      var st = e.target.getPlayerState ? e.target.getPlayerState() : -1;
+                      if (st === -1 || st === 5) {
+                        e.target.playVideo();
+                      }
+                    } catch (err) {}
                     var dur = 0;
                     try { dur = Number(e.target.getDuration() || 0); } catch (err) {}
                     pineNotify({ event: 'ready', duration: dur });
@@ -1209,9 +1286,11 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
               if (pinePlayer && pinePlayer.pauseVideo) pinePlayer.pauseVideo();
             };
             window.pineYTSeekTo = function (sec) {
+              pineSeekGuardUntil = Date.now() + 900;
               if (pinePlayer && pinePlayer.seekTo) pinePlayer.seekTo(Math.max(0, Number(sec || 0)), true);
             };
             window.pineYTSeekBy = function (delta) {
+              pineSeekGuardUntil = Date.now() + 900;
               if (pinePlayer && pinePlayer.getCurrentTime && pinePlayer.seekTo) {
                 var cur = Number(pinePlayer.getCurrentTime() || 0);
                 var next = Math.max(0, cur + Number(delta || 0));
@@ -1254,11 +1333,12 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
                 }
               } catch (err) {}
             };
-            window.pineYTLoadVideo = function (vid, rate) {
+            window.pineYTLoadVideo = function (vid, rate, startSec) {
               pinePendingVideoId = vid;
+              pineSeekGuardUntil = Date.now() + 900;
               if (rate) pinePendingRate = Number(rate);
               if (pinePlayer && pinePlayer.loadVideoById) {
-                pinePlayer.loadVideoById(vid);
+                pinePlayer.loadVideoById({ videoId: vid, startSeconds: Math.max(0, Number(startSec || 0)) });
                 if (pinePlayer.setPlaybackRate && pinePendingRate) {
                   pinePlayer.setPlaybackRate(pinePendingRate);
                 }

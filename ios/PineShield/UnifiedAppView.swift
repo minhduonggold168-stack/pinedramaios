@@ -3,13 +3,11 @@ import UIKit
 
 enum UnifiedTab: Hashable {
     case home
-    case tiktok
     case library
     case settings
 }
 
 enum LibraryDetailDestination: Identifiable, Hashable {
-    case vault
     case offline
     case favorites
     case queue
@@ -18,7 +16,6 @@ enum LibraryDetailDestination: Identifiable, Hashable {
 
     var id: String {
         switch self {
-        case .vault: return "vault"
         case .offline: return "offline"
         case .favorites: return "favorites"
         case .queue: return "queue"
@@ -32,12 +29,10 @@ struct UnifiedAppRootView: View {
     @StateObject private var vault = VaultService()
     @StateObject private var youtube = YouTubeService()
     @StateObject private var ytPlayer = YouTubePlayerController()
-    @StateObject private var tiktokController = TikTokWebController()
     @ObservedObject private var playback = VaultPlaybackManager.shared
     @ObservedObject private var offlineStore = OfflineVideoStore.shared
 
     @State private var selectedTab: UnifiedTab = .home
-    @State private var hasLoadedTikTok = false
     @State private var selectedCategory: YouTubeFeedCategory = .all
     @State private var activeYouTubeVideo: YouTubeVideoItem?
     @State private var isYouTubeMinimized = false
@@ -46,8 +41,8 @@ struct UnifiedAppRootView: View {
     @State private var showSearchOverlay = false
     @State private var showSettingsSheet = false
     @State private var openSettingsWithAdvancedExpanded = false
-    @State private var showUploadSheet = false
     @State private var showAccountSheet = false
+    @State private var showAssistantSheet = false
     @State private var showQuickLinkAlert = false
     @State private var quickLinkInput = ""
     @State private var quickLinkError: String?
@@ -77,7 +72,7 @@ struct UnifiedAppRootView: View {
                         selectedCategory: $selectedCategory,
                         showSearchOverlay: $showSearchOverlay,
                         showSettingsSheet: $showSettingsSheet,
-                        showUploadSheet: $showUploadSheet,
+                        showAssistantSheet: $showAssistantSheet,
                         showAccountSheet: $showAccountSheet,
                         videoToAddToPlaylist: $videoToAddToPlaylist,
                         bottomInset: scrollBottomInset,
@@ -91,7 +86,6 @@ struct UnifiedAppRootView: View {
                         libraryDetail: $libraryDetail,
                         showSearchOverlay: $showSearchOverlay,
                         showSettingsSheet: $showSettingsSheet,
-                        showUploadSheet: $showUploadSheet,
                         showAccountSheet: $showAccountSheet,
                         showQuickLinkAlert: $showQuickLinkAlert,
                         showNewPlaylistAlert: $showNewPlaylistAlert,
@@ -105,19 +99,9 @@ struct UnifiedAppRootView: View {
                         vault: vault,
                         youtube: youtube,
                         showAccountSheet: $showAccountSheet,
-                        showUploadSheet: $showUploadSheet
+                        showAssistantSheet: $showAssistantSheet
                     )
                     .transition(.opacity)
-                }
-
-                if hasLoadedTikTok {
-                    TikTokTabView(
-                        controller: tiktokController,
-                        isActive: selectedTab == .tiktok,
-                        bottomDockClearance: ytMiniBottomClearance + 14
-                    )
-                    .opacity(selectedTab == .tiktok ? 1 : 0)
-                    .allowsHitTesting(selectedTab == .tiktok)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -128,6 +112,7 @@ struct UnifiedAppRootView: View {
                 FloatingGlassDock(
                     selectedTab: $selectedTab,
                     userDisplayName: vault.currentUser?.displayName ?? "PinePlay",
+                    userPictureURL: vault.currentUser?.pictureURL,
                     isSignedIn: vault.isSignedIn
                 )
             }
@@ -142,19 +127,9 @@ struct UnifiedAppRootView: View {
             )
         }
         .preferredColorScheme(.dark)
-        .onChange(of: selectedTab) { _, nextTab in
-            if nextTab == .tiktok {
-                hasLoadedTikTok = true
-                ytPlayer.pause()
-                VaultPlaybackManager.shared.pause()
-            } else {
-                tiktokController.pauseMedia()
-            }
-        }
         .onChange(of: playback.isPlaying) { _, isPlaying in
             if isPlaying {
                 ytPlayer.pause()
-                tiktokController.pauseMedia()
             }
         }
         .sheet(isPresented: $playback.isSheetPresented) {
@@ -180,7 +155,7 @@ struct UnifiedAppRootView: View {
                 vault: vault,
                 youtube: youtube,
                 showAccountSheet: $showAccountSheet,
-                showUploadSheet: $showUploadSheet,
+                showAssistantSheet: $showAssistantSheet,
                 showsCloseButton: true,
                 initialExpandAdvanced: openSettingsWithAdvancedExpanded
             )
@@ -190,19 +165,16 @@ struct UnifiedAppRootView: View {
                 openSettingsWithAdvancedExpanded = false
             }
         }
-        .sheet(isPresented: $showUploadSheet) {
-            QuickUploadSheet(vault: vault) {
-                showUploadSheet = false
-                Task {
-                    try? await Task.sleep(nanoseconds: 320_000_000)
-                    showAccountSheet = true
-                }
-            }
+        .sheet(isPresented: $showAssistantSheet) {
+            PineAssistantSheet(
+                vault: vault,
+                initialContext: activeYouTubeVideo.map { "\($0.title) - \($0.channelTitle)" } ?? ""
+            )
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showAccountSheet) {
-            AccountSetupSheet(vault: vault) {
+            AccountSetupSheet(vault: vault, youtube: youtube) {
                 showAccountSheet = false
                 openSettingsWithAdvancedExpanded = true
                 Task {
@@ -224,20 +196,6 @@ struct UnifiedAppRootView: View {
                     Task {
                         try? await Task.sleep(nanoseconds: 280_000_000)
                         openYouTube(item)
-                    }
-                },
-                onOpenUpload: {
-                    libraryDetail = nil
-                    Task {
-                        try? await Task.sleep(nanoseconds: 280_000_000)
-                        showUploadSheet = true
-                    }
-                },
-                onOpenAccount: {
-                    libraryDetail = nil
-                    Task {
-                        try? await Task.sleep(nanoseconds: 280_000_000)
-                        showAccountSheet = true
                     }
                 }
             )
@@ -285,17 +243,19 @@ struct UnifiedAppRootView: View {
             }
         }
         .task {
+            youtube.onSyncItemQueued = { collection, itemId, payload, deleted in
+                vault.queueSyncItem(collection: collection, itemId: itemId, payload: payload, deleted: deleted)
+            }
             await youtube.loadHomeFeed()
-            await vault.resolveBridgeServerURLIfNeeded()
-            if vault.isConfigured {
-                await vault.connectAndSync()
+            await vault.refreshBridgeConfig(force: false)
+            if vault.isSignedIn {
+                await vault.syncWithCloud(youtube: youtube)
             }
         }
     }
 
     private func openYouTube(_ item: YouTubeVideoItem) {
         VaultPlaybackManager.shared.pause()
-        tiktokController.pauseMedia()
         PineHaptics.light()
         withAnimation(PineTheme.youtubeSpring) {
             isYouTubeMinimized = false
@@ -308,21 +268,16 @@ struct UnifiedAppRootView: View {
 private struct FloatingGlassDock: View {
     @Binding var selectedTab: UnifiedTab
     let userDisplayName: String
+    var userPictureURL: String? = nil
     let isSignedIn: Bool
     @Namespace private var tabPillNamespace
 
     var body: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 6) {
             dockButton(
                 tab: .home,
                 title: "Trang chủ",
                 icon: selectedTab == .home ? "house.fill" : "house"
-            )
-
-            dockButton(
-                tab: .tiktok,
-                title: "TikTok",
-                icon: selectedTab == .tiktok ? "music.note.tv.fill" : "music.note.tv"
             )
 
             Button {
@@ -333,16 +288,16 @@ private struct FloatingGlassDock: View {
             } label: {
                 VStack(spacing: 3) {
                     if isSignedIn {
-                        ChannelAvatarView(name: userDisplayName, size: 22)
+                        ChannelAvatarView(name: userDisplayName, size: 22, imageURL: userPictureURL)
                             .overlay(
                                 Circle()
                                     .stroke(selectedTab == .library ? Color.white : Color.clear, lineWidth: 1.5)
                             )
                     } else {
-                        Image(systemName: selectedTab == .library ? "person.crop.circle.fill" : "person.crop.circle")
+                        Image(systemName: selectedTab == .library ? "rectangle.stack.fill" : "rectangle.stack")
                             .font(.system(size: 19, weight: .medium))
                     }
-                    Text("Bạn")
+                    Text("Thư viện")
                         .font(.system(size: 10, weight: selectedTab == .library ? .bold : .medium))
                 }
                 .foregroundStyle(selectedTab == .library ? .white : PineTheme.subtleText)
@@ -419,31 +374,18 @@ struct UnifiedHomeView: View {
     @Binding var selectedCategory: YouTubeFeedCategory
     @Binding var showSearchOverlay: Bool
     @Binding var showSettingsSheet: Bool
-    @Binding var showUploadSheet: Bool
+    @Binding var showAssistantSheet: Bool
     @Binding var showAccountSheet: Bool
     @Binding var videoToAddToPlaylist: YouTubeVideoItem?
     var bottomInset: CGFloat = 105
     let onOpenYouTube: (YouTubeVideoItem) -> Void
-
-    private var combinedVaultVideos: [VaultVideoItem] {
-        var seen: Set<String> = []
-        var list: [VaultVideoItem] = []
-        for item in offlineStore.offlineVideos + vault.videos where seen.insert(item.id).inserted {
-            list.append(item)
-        }
-        return list
-    }
 
     @Namespace private var chipNamespace
 
     var body: some View {
         ScrollView {
             LazyVStack(spacing: 20) {
-                if selectedCategory == .vault {
-                    vaultCategoryContent
-                } else {
-                    youtubeFeedContent
-                }
+                youtubeFeedContent
             }
             .padding(.top, 8)
             .padding(.bottom, bottomInset)
@@ -460,14 +402,14 @@ struct UnifiedHomeView: View {
         .refreshable {
             await youtube.loadHomeFeed(forceRefresh: true)
             if vault.isSignedIn {
-                await vault.refreshLibrary()
+                await vault.syncWithCloud(youtube: youtube)
             }
         }
         .background(PineTheme.bg)
     }
 
     private var topNavigationBar: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             HStack(spacing: 7) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 6)
@@ -487,12 +429,23 @@ struct UnifiedHomeView: View {
 
             Button {
                 PineHaptics.light()
+                showAssistantSheet = true
+            } label: {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(.white)
+                    .frame(width: 34, height: 34)
+            }
+            .accessibilityLabel("Trợ lý")
+
+            Button {
+                PineHaptics.light()
                 showSettingsSheet = true
             } label: {
                 Image(systemName: "checkmark.shield")
                     .font(.system(size: 18, weight: .medium))
                     .foregroundStyle(.white)
-                    .frame(width: 36, height: 36)
+                    .frame(width: 34, height: 34)
             }
             .accessibilityLabel("Chặn quảng cáo & Cài đặt")
 
@@ -503,7 +456,7 @@ struct UnifiedHomeView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 18, weight: .medium))
                     .foregroundStyle(.white)
-                    .frame(width: 36, height: 36)
+                    .frame(width: 34, height: 34)
             }
             .accessibilityLabel("Tìm kiếm")
         }
@@ -514,7 +467,7 @@ struct UnifiedHomeView: View {
     private var categoryPillsBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                ForEach(YouTubeFeedCategory.allCases) { category in
+                ForEach(YouTubeFeedCategory.allCases.filter { $0 != .vault }) { category in
                     let isSelected = selectedCategory == category
                     Button {
                         PineHaptics.light()
@@ -572,12 +525,6 @@ struct UnifiedHomeView: View {
             ) {
                 Task { await youtube.loadHomeFeed(forceRefresh: true) }
             }
-
-            if !combinedVaultVideos.isEmpty {
-                ForEach(combinedVaultVideos) { video in
-                    VaultFeedCard(video: video, queueSource: combinedVaultVideos, vault: vault)
-                }
-            }
         } else {
             ForEach(items) { item in
                 YouTubeFeedCard(
@@ -587,42 +534,6 @@ struct UnifiedHomeView: View {
                     onSaveToPlaylist: { videoToAddToPlaylist = $0 }
                 )
             }
-        }
-    }
-
-    @ViewBuilder
-    private var vaultCategoryContent: some View {
-        if vault.isServerOffline {
-            emptyInfoCard(
-                icon: "pause.circle.fill",
-                title: "Kho Video tạm nghỉ (PC đang tắt)",
-                subtitle: VaultService.pcOfflineMessage,
-                buttonTitle: "Thử kết nối lại"
-            ) {
-                Task { await vault.refreshServerFromBridgeAndSync() }
-            }
-        } else if !vault.isSignedIn {
-            emptyInfoCard(
-                icon: "externaldrive.fill.badge.icloud",
-                title: "Kho Video Free 10 GB · Nghe nền Spotify",
-                subtitle: "Đăng nhập Gmail để tải video riêng tư lên, lưu xem Offline không mạng và khóa màn hình vẫn phát âm thanh.",
-                buttonTitle: "Kết nối & Đăng nhập Gmail"
-            ) {
-                showAccountSheet = true
-            }
-        } else if combinedVaultVideos.isEmpty {
-            emptyInfoCard(
-                icon: "icloud.and.arrow.up.fill",
-                title: "Kho của bạn đang trống",
-                subtitle: "Tải video từ iPhone lên gói 10 GB miễn phí để phát nền 0% quảng cáo.",
-                buttonTitle: "Tải video đầu tiên"
-            ) {
-                showUploadSheet = true
-            }
-        }
-
-        ForEach(combinedVaultVideos) { video in
-            VaultFeedCard(video: video, queueSource: combinedVaultVideos, vault: vault)
         }
     }
 
@@ -856,7 +767,6 @@ struct UnifiedLibraryView: View {
     @Binding var libraryDetail: LibraryDetailDestination?
     @Binding var showSearchOverlay: Bool
     @Binding var showSettingsSheet: Bool
-    @Binding var showUploadSheet: Bool
     @Binding var showAccountSheet: Bool
     @Binding var showQuickLinkAlert: Bool
     @Binding var showNewPlaylistAlert: Bool
@@ -943,7 +853,11 @@ struct UnifiedLibraryView: View {
 
     private var profileIdentityBlock: some View {
         HStack(spacing: 14) {
-            ChannelAvatarView(name: profileTitle, size: 64)
+            ChannelAvatarView(
+                name: profileTitle,
+                size: 64,
+                imageURL: vault.currentUser?.pictureURL
+            )
 
             VStack(alignment: .leading, spacing: 4) {
                 Text(profileTitle)
@@ -956,8 +870,8 @@ struct UnifiedLibraryView: View {
                     .foregroundStyle(PineTheme.subtleText)
                     .lineLimit(1)
 
-                if let quota = vault.quota {
-                    Text("Kho Free: \(VaultService.formatBytes(quota.usedBytes)) / \(VaultService.formatBytes(quota.limitBytes))")
+                if vault.isSignedIn {
+                    Text("Đã bật đồng bộ đám mây PC ↔ iPhone")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(PineTheme.emerald)
                 }
@@ -972,13 +886,9 @@ struct UnifiedLibraryView: View {
         HStack(spacing: 8) {
             Button {
                 PineHaptics.light()
-                if vault.isSignedIn {
-                    showUploadSheet = true
-                } else {
-                    showAccountSheet = true
-                }
+                showAccountSheet = true
             } label: {
-                Text(vault.isSignedIn ? "Tải video lên" : "Đăng nhập Gmail")
+                Text(vault.isSignedIn ? "Đổi tài khoản" : "Đăng nhập Google")
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(.black)
                     .frame(maxWidth: .infinity)
@@ -1162,17 +1072,6 @@ struct UnifiedLibraryView: View {
             }
 
             StackedLibraryCardRow(
-                title: "Video của bạn (Kho 10 GB)",
-                subtitle: vault.isSignedIn ? "Spotify nền · \(vault.videos.count) video" : "Chạm để kết nối Gmail 10 GB Free",
-                thumbnailURL: nil,
-                fallbackIcon: "play.rectangle.on.rectangle.fill",
-                lightCardStyle: false,
-                tint: Color(red: 0.14, green: 0.25, blue: 0.42)
-            ) {
-                libraryDetail = .vault
-            }
-
-            StackedLibraryCardRow(
                 title: "Video đã tải Offline",
                 subtitle: "\(offlineStore.offlineVideos.count) video · \(VaultService.formatBytes(offlineStore.totalOfflineBytes))",
                 thumbnailURL: nil,
@@ -1290,8 +1189,6 @@ private struct LibraryDetailSheet: View {
 
     @Binding var videoToAddToPlaylist: YouTubeVideoItem?
     let onOpenYouTube: (YouTubeVideoItem) -> Void
-    let onOpenUpload: () -> Void
-    let onOpenAccount: () -> Void
 
     @State private var copiedVideoID: String?
 
@@ -1299,8 +1196,6 @@ private struct LibraryDetailSheet: View {
         NavigationStack {
             List {
                 switch destination {
-                case .vault:
-                    vaultListContent
                 case .offline:
                     offlineListContent
                 case .favorites:
@@ -1337,7 +1232,6 @@ private struct LibraryDetailSheet: View {
 
     private var sheetTitle: String {
         switch destination {
-        case .vault: return "Video của bạn (10 GB)"
         case .offline: return "Video đã tải Offline"
         case .favorites: return "Video đã thích"
         case .queue: return "Xem sau & Hàng đợi"
@@ -1348,51 +1242,11 @@ private struct LibraryDetailSheet: View {
     }
 
     @ViewBuilder
-    private var vaultListContent: some View {
-        if !vault.isSignedIn {
-            Section {
-                Text("Đăng nhập Gmail để tải video lên kho 10 GB miễn phí và phát nền tắt màn hình.")
-                    .font(.subheadline)
-                    .foregroundStyle(PineTheme.subtleText)
-                Button("Đăng nhập Gmail ngay", action: onOpenAccount)
-                    .buttonStyle(.borderedProminent)
-            }
-        } else if vault.videos.isEmpty {
-            Section {
-                Text("Chưa có video nào trong Kho 10 GB.")
-                    .foregroundStyle(PineTheme.subtleText)
-                Button("Tải video lên", action: onOpenUpload)
-                    .buttonStyle(.borderedProminent)
-            }
-        } else {
-            Section {
-                Button("Tải thêm video lên", action: onOpenUpload)
-            }
-            Section("Thư viện (\(vault.videos.count))") {
-                ForEach(vault.videos) { video in
-                    VaultDetailRow(video: video, queueSource: vault.videos, vault: vault, copiedVideoID: $copiedVideoID) {
-                        dismiss()
-                    }
-                }
-                .onDelete { offsets in
-                    let targets = offsets.map { vault.videos[$0] }
-                    Task {
-                        for item in targets {
-                            offlineStore.removeOffline(videoKey: item.key)
-                            await vault.deleteVideo(item)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
     private var offlineListContent: some View {
         let items = offlineStore.offlineVideos
         if items.isEmpty {
             Section {
-                Text("Chưa có video Offline nào. Nhấn mũi tên tải xuống trên video Kho 10 GB để lưu về máy.")
+                Text("Chưa có video Offline nào.")
                     .foregroundStyle(PineTheme.subtleText)
             }
         } else {

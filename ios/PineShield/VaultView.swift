@@ -1,66 +1,131 @@
-import PhotosUI
 import SwiftUI
-import UIKit
 
 struct AccountSetupSheet: View {
-    private enum AccountField: Hashable {
-        case email
-        case displayName
-        case otp
-    }
-
     @ObservedObject var vault: VaultService
+    var youtube: YouTubeService? = nil
     var onOpenAdvancedSettings: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.openURL) private var openURL
 
-    @State private var emailInput = ""
-    @State private var displayNameInput = ""
-    @State private var otpCodeInput = ""
-    @State private var otpSent = false
-    @State private var resendSecondsRemaining = 0
-    @State private var resendTask: Task<Void, Never>?
-    @State private var localValidationError: String?
-    @FocusState private var focusedField: AccountField?
-
-    private var canSendOTP: Bool {
-        vault.isConfigured
-            && VaultService.isValidGmailAddress(emailInput)
-            && !vault.isAuthenticating
-            && !vault.isRefreshingBridge
-            && resendSecondsRemaining == 0
-    }
-
-    private var canVerifyOTP: Bool {
-        vault.isConfigured
-            && otpSent
-            && VaultService.isValidGmailAddress(emailInput)
-            && otpCodeInput.count == 6
-            && !vault.isAuthenticating
-    }
+    @State private var showDeleteConfirm = false
 
     var body: some View {
         NavigationStack {
             Form {
-                if let user = vault.currentUser {
-                    Section("Đã đăng nhập") {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(user.email)
-                                .font(.headline)
-                            Text("Gói Free · 10 GB miễn phí · Phát nền như Spotify")
-                                .font(.caption)
-                                .foregroundStyle(.green)
-                        }
-                        Button("Đăng xuất", role: .destructive) {
-                            Task { await vault.logout() }
+                if !vault.accounts.isEmpty {
+                    Section("Tài khoản Google đã kết nối") {
+                        ForEach(vault.accounts) { account in
+                            let isActive = account.id == vault.activeAccountId
+                            Button {
+                                PineHaptics.light()
+                                Task { await vault.switchAccount(to: account.id, youtube: youtube) }
+                            } label: {
+                                HStack(spacing: 12) {
+                                    ChannelAvatarView(
+                                        name: account.name.isEmpty ? account.email : account.name,
+                                        size: 38,
+                                        imageURL: account.picture.isEmpty ? nil : account.picture
+                                    )
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("\(vault.shortTag(for: account)) · \(account.name.isEmpty ? account.email : account.name)")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.white)
+                                            .lineLimit(1)
+
+                                        Text(account.email)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+
+                                    Spacer()
+
+                                    if isActive {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundStyle(PineTheme.emerald)
+                                    }
+                                }
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
-                } else {
-                    gmailAndOTPSection
-                    googleOAuthSection
+                }
+
+                Section {
+                    Button {
+                        PineHaptics.light()
+                        Task { await vault.addGoogleAccount(youtube: youtube) }
+                    } label: {
+                        HStack {
+                            if vault.isAuthenticating {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("Đang kết nối Google...")
+                            } else {
+                                Label("+ Thêm tài khoản Google", systemImage: "person.badge.plus")
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(vault.isAuthenticating)
+
+                    if vault.isSignedIn {
+                        Button {
+                            PineHaptics.light()
+                            Task { await vault.syncWithCloud(youtube: youtube) }
+                        } label: {
+                            HStack {
+                                if vault.isSyncing {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                    Text("Đang đồng bộ...")
+                                } else {
+                                    Label("Đồng bộ ngay", systemImage: "arrow.triangle.2.circlepath")
+                                }
+                            }
+                        }
+                        .disabled(vault.isSyncing)
+
+                        Button("Đăng xuất") {
+                            Task { await vault.logoutActiveAccount() }
+                        }
+
+                        Button("Xóa tài khoản & dữ liệu", role: .destructive) {
+                            showDeleteConfirm = true
+                        }
+                    }
+                } header: {
+                    Text("Đồng bộ PC ↔ iPhone")
+                } footer: {
+                    Text("Chưa đăng nhập vẫn xem video, tìm kiếm và nghe tắt màn hình bình thường. Đăng nhập để đồng bộ video đã thích, lịch sử xem, kênh đăng ký và từ khóa giữa PC và iPhone.")
+                }
+
+                if let msg = vault.syncStatusMessage, !msg.isEmpty {
+                    Section {
+                        Text(msg)
+                            .font(.footnote)
+                            .foregroundStyle(PineTheme.emerald)
+                    }
+                }
+
+                if let err = vault.errorMessage, !err.isEmpty {
+                    Section {
+                        Text(err)
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+
+                        if !vault.hasGoogleSignInConfigured, let onOpenAdvancedSettings {
+                            Button("Mở Tùy chọn nâng cao") {
+                                onOpenAdvancedSettings()
+                            }
+                            .font(.footnote.bold())
+                        }
+                    }
                 }
             }
-            .navigationTitle("Đăng nhập Gmail")
+            .navigationTitle("Tài khoản Google")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -70,314 +135,125 @@ struct AccountSetupSheet: View {
                 }
             }
             .task {
-                await vault.resolveBridgeServerURLIfNeeded()
-                if vault.isConfigured {
-                    await vault.fetchAuthConfig()
-                }
+                await vault.refreshBridgeConfig(force: false)
             }
-            .onChange(of: vault.isSignedIn) { _, isSignedIn in
-                if isSignedIn {
-                    resendTask?.cancel()
-                    dismiss()
+            .alert("Xóa vĩnh viễn tài khoản?", isPresented: $showDeleteConfirm) {
+                Button("Hủy", role: .cancel) {}
+                Button("Xóa vĩnh viễn", role: .destructive) {
+                    Task { await vault.deleteActiveAccount() }
                 }
+            } message: {
+                Text("Thao tác này sẽ xóa phiên đăng nhập và toàn bộ dữ liệu đồng bộ đám mây của tài khoản này.")
             }
-            .onDisappear {
-                resendTask?.cancel()
+        }
+        .preferredColorScheme(.dark)
+    }
+}
+
+struct PineAssistantSheet: View {
+    @ObservedObject var vault: VaultService
+    var initialContext: String = ""
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var promptInput = ""
+    @State private var mode = "fast"
+    @State private var replyText = ""
+    @State private var isThinking = false
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                Picker("Chế độ phản hồi", selection: $mode) {
+                    Text("Nhanh").tag("fast")
+                    Text("Phân tích sâu").tag("deep")
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal)
+                .padding(.top, 8)
+
+                ScrollView {
+                    if replyText.isEmpty && !isThinking {
+                        VStack(spacing: 10) {
+                            Image(systemName: "sparkles")
+                                .font(.title)
+                                .foregroundStyle(PineTheme.lavenderButton)
+                            Text("Trợ lý thông minh luôn sẵn sàng khi bạn cần")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                            Text("Nhập câu hỏi, yêu cầu tóm tắt video hoặc gợi ý ý tưởng nội dung bên dưới.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(24)
+                    } else if isThinking {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("Đang xử lý...")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(24)
+                    } else {
+                        Text(replyText)
+                            .font(.subheadline)
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                            .padding()
+                    }
+                }
+                .background(PineTheme.surface)
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .padding(.horizontal)
+
+                HStack(spacing: 8) {
+                    TextField(
+                        "",
+                        text: $promptInput,
+                        prompt: Text("Hỏi hoặc yêu cầu tóm tắt...").foregroundStyle(Color.secondary)
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .foregroundStyle(.white)
+                    .submitLabel(.send)
+                    .onSubmit { sendPrompt() }
+
+                    Button {
+                        sendPrompt()
+                    } label: {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.title2)
+                            .foregroundStyle(promptInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .secondary : PineTheme.lavenderButton)
+                    }
+                    .disabled(promptInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isThinking)
+                }
+                .padding(.horizontal)
+                .padding(.bottom, 12)
+            }
+            .background(PineTheme.bg)
+            .navigationTitle("Trợ lý")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Xong") {
+                        dismiss()
+                    }
+                }
             }
         }
         .preferredColorScheme(.dark)
     }
 
-    private var gmailAndOTPSection: some View {
-        Section {
-            Text("Đăng nhập bằng mã OTP 6 số gửi qua máy chủ PineVault (không phải chọn tài khoản Google OAuth).")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-            if vault.isRefreshingBridge {
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text("Đang tự động lấy URL máy chủ PineVault...")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            } else if vault.isServerOffline || vault.isBridgeConfiguredWithoutActivePC {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: "pause.circle.fill")
-                            .foregroundStyle(.yellow)
-                        Text(VaultService.pcOfflineMessage)
-                            .font(.caption.bold())
-                            .foregroundStyle(.yellow)
-                    }
-
-                    if vault.hasBridgeConfigured {
-                        Text("Bridge đã nạp: \(vault.bridgeEndpointDisplay)")
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                    }
-
-                    HStack(spacing: 10) {
-                        Button("Thử kết nối lại") {
-                            Task { await vault.refreshServerFromBridgeAndSync() }
-                        }
-                        .buttonStyle(.bordered)
-                        .font(.caption.bold())
-
-                        if let onOpenAdvancedSettings {
-                            Button("Cài đặt nâng cao") {
-                                onOpenAdvancedSettings()
-                            }
-                            .buttonStyle(.bordered)
-                            .font(.caption.bold())
-                        }
-                    }
-                }
-                .padding(.vertical, 2)
-            } else if !vault.isConfigured {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                        Text(VaultService.unconfiguredMessage)
-                            .font(.caption.bold())
-                            .foregroundStyle(.orange)
-                    }
-
-                    HStack(spacing: 10) {
-                        if let onOpenAdvancedSettings {
-                            Button("Cài đặt → Cấu hình nâng cao") {
-                                onOpenAdvancedSettings()
-                            }
-                            .buttonStyle(.bordered)
-                            .font(.caption.bold())
-                        }
-
-                        if vault.hasBridgeConfigured && !vault.useManualServerOverride {
-                            Button("Đồng bộ lại") {
-                                Task { await vault.refreshServerFromBridgeAndSync() }
-                            }
-                            .buttonStyle(.bordered)
-                            .font(.caption.bold())
-                        }
-                    }
-                }
-                .padding(.vertical, 2)
-            }
-
-            TextField(
-                "",
-                text: $emailInput,
-                prompt: Text(verbatim: "Nhập Gmail (ten-ban@gmail.com)").foregroundStyle(Color.secondary)
-            )
-            .keyboardType(.emailAddress)
-            .textContentType(.emailAddress)
-            .textInputAutocapitalization(.never)
-            .autocorrectionDisabled()
-            .submitLabel(.next)
-            .focused($focusedField, equals: .email)
-            .onSubmit {
-                focusedField = .displayName
-            }
-            .foregroundStyle(.white)
-            .onChange(of: emailInput) { _, _ in
-                otpSent = false
-                localValidationError = nil
-            }
-
-            TextField(
-                "",
-                text: $displayNameInput,
-                prompt: Text(verbatim: "Tên hiển thị (tùy chọn)").foregroundStyle(Color.secondary)
-            )
-            .textContentType(.name)
-            .submitLabel(.done)
-            .focused($focusedField, equals: .displayName)
-            .onSubmit {
-                focusedField = nil
-            }
-            .foregroundStyle(.white)
-
-            Button {
-                focusedField = nil
-                handleSendOTP()
-            } label: {
-                HStack {
-                    if vault.isAuthenticating && resendSecondsRemaining == 0 {
-                        ProgressView()
-                            .controlSize(.small)
-                        Text("Đang gửi mã xác thực...")
-                    } else if resendSecondsRemaining > 0 {
-                        Label("Gửi lại mã sau \(resendSecondsRemaining)s", systemImage: "clock")
-                    } else {
-                        Label("Gửi mã xác thực 6 số", systemImage: "envelope.badge.fill")
-                    }
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 4)
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(!canSendOTP)
-
-            TextField(
-                "",
-                text: $otpCodeInput,
-                prompt: Text(verbatim: "Mã OTP 6 số").foregroundStyle(Color.secondary)
-            )
-            .keyboardType(.numberPad)
-            .textContentType(.oneTimeCode)
-            .focused($focusedField, equals: .otp)
-            .foregroundStyle(.white)
-            .onChange(of: otpCodeInput) { _, newValue in
-                let digitsOnly = String(newValue.filter(\.isNumber).prefix(6))
-                if digitsOnly != newValue {
-                    otpCodeInput = digitsOnly
-                }
-                localValidationError = nil
-            }
-
-            Button {
-                focusedField = nil
-                handleVerifyOTP()
-            } label: {
-                Text("Xác nhận")
-                    .fontWeight(.semibold)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 4)
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(.green)
-            .disabled(!canVerifyOTP)
-
-            if otpSent {
-                Button {
-                    openGmailInbox()
-                } label: {
-                    Label("Mở Gmail để lấy mã OTP", systemImage: "envelope.open.fill")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-            }
-
-            if let localValidationError {
-                Text(localValidationError)
-                    .font(.footnote)
-                    .foregroundStyle(.red)
-            }
-
-            if let errorMessage = vault.errorMessage, !vault.isServerOffline {
-                Text(errorMessage)
-                    .font(.footnote)
-                    .foregroundStyle(.red)
-            }
-
-            if let authMessage = vault.authMessage {
-                Text(authMessage)
-                    .font(.footnote)
-                    .foregroundStyle(.blue)
-            }
-        } header: {
-            Text("Nhận ngay 10 GB miễn phí qua Gmail")
-        }
-    }
-
-    @ViewBuilder
-    private var googleOAuthSection: some View {
-        if vault.authConfig?.googleEnabled == true && !vault.isServerOffline {
-            Section("Hoặc đăng nhập 1 chạm") {
-                Button {
-                    Task { await vault.signInWithGoogle() }
-                } label: {
-                    Label("Đăng nhập trực tiếp bằng Google", systemImage: "g.circle.fill")
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 4)
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(vault.isAuthenticating)
-            }
-        }
-    }
-
-    private func handleSendOTP() {
-        localValidationError = nil
-        vault.errorMessage = nil
-
-        guard vault.isConfigured else {
-            localValidationError = VaultService.unconfiguredMessage
-            return
-        }
-        guard VaultService.isValidGmailAddress(emailInput) else {
-            localValidationError = "Vui lòng nhập Gmail hợp lệ (kết thúc bằng @gmail.com)."
-            return
-        }
-
+    private func sendPrompt() {
+        let trimmed = promptInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isThinking else { return }
+        promptInput = ""
+        isThinking = true
         Task {
-            if await vault.requestOTP(email: emailInput, displayName: displayNameInput) != nil {
-                otpSent = true
-                focusedField = .otp
-                startResendCooldown(seconds: 60)
-            }
-        }
-    }
-
-    private func handleVerifyOTP() {
-        localValidationError = nil
-        vault.errorMessage = nil
-
-        guard vault.isConfigured else {
-            localValidationError = VaultService.unconfiguredMessage
-            return
-        }
-        guard otpSent else {
-            localValidationError = "Vui lòng gửi mã xác thực 6 số trước khi xác nhận."
-            return
-        }
-        guard VaultService.isValidGmailAddress(emailInput) else {
-            localValidationError = "Vui lòng nhập đúng địa chỉ Gmail đã nhận mã."
-            return
-        }
-        let cleanCode = otpCodeInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard cleanCode.count == 6 else {
-            localValidationError = "Vui lòng nhập đủ 6 chữ số của mã OTP."
-            return
-        }
-
-        Task {
-            let ok = await vault.verifyOTP(
-                email: emailInput,
-                code: cleanCode,
-                displayName: displayNameInput
-            )
-            if ok {
-                otpCodeInput = ""
-                otpSent = false
-                resendTask?.cancel()
-                resendSecondsRemaining = 0
-            }
-        }
-    }
-
-    private func openGmailInbox() {
-        if UIApplication.shared.canOpenURL(AppConfig.gmailAppURL) {
-            openURL(AppConfig.gmailAppURL)
-        } else {
-            openURL(AppConfig.gmailWebFallbackURL)
-        }
-    }
-
-    private func startResendCooldown(seconds: Int) {
-        resendTask?.cancel()
-        resendSecondsRemaining = seconds
-        resendTask = Task { @MainActor in
-            while !Task.isCancelled && resendSecondsRemaining > 0 {
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-                if Task.isCancelled { break }
-                if resendSecondsRemaining > 0 {
-                    resendSecondsRemaining -= 1
-                }
-            }
+            let answer = await vault.askAssistant(prompt: trimmed, contextText: initialContext, mode: mode)
+            replyText = answer
+            isThinking = false
         }
     }
 }
@@ -387,170 +263,34 @@ struct QuickUploadSheet: View {
     let onRequestAuth: () -> Void
     @Environment(\.dismiss) private var dismiss
 
-    @State private var selectedPhotoItem: PhotosPickerItem?
-    @State private var customUploadTitle = ""
-
     var body: some View {
-        NavigationStack {
-            Group {
-                if !vault.isConfigured || !vault.isSignedIn {
-                    VStack(spacing: 16) {
-                        ContentUnavailableView(
-                            "Chưa đăng nhập Kho Video",
-                            systemImage: "person.crop.circle.badge.exclamationmark",
-                            description: Text("Đăng nhập bằng Gmail để nhận 10 GB miễn phí và tải video lên lưu trữ.")
-                        )
-                        Button("Đăng nhập Gmail ngay") {
-                            dismiss()
-                            onRequestAuth()
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
-                    .padding()
-                } else {
-                    Form {
-                        if let quota = vault.quota {
-                            Section("Dung lượng gói Free (10 GB)") {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    ProgressView(value: min(1.0, quota.percentUsed / 100.0))
-                                        .tint(quota.percentUsed > 90 ? .red : .blue)
-                                    HStack {
-                                        Text("Đã dùng \(VaultService.formatBytes(quota.usedBytes)) / \(VaultService.formatBytes(quota.limitBytes))")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                        Spacer()
-                                        Text("\(quota.videoCount) video")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    if let reserved = quota.reservedBytes, reserved > 0 {
-                                        Text("Đang giữ chỗ upload: \(VaultService.formatBytes(reserved))")
-                                            .font(.caption2)
-                                            .foregroundStyle(.orange)
-                                    }
-                                }
-                            }
-                        }
-
-                        Section("Tải video mới lên") {
-                            TextField(
-                                "",
-                                text: $customUploadTitle,
-                                prompt: Text("Tiêu đề video (tùy chọn)").foregroundStyle(Color.secondary)
-                            )
-                            .foregroundStyle(.white)
-
-                            PhotosPicker(selection: $selectedPhotoItem, matching: .videos) {
-                                Label("Chọn video từ iPhone để tải lên", systemImage: "icloud.and.arrow.up.fill")
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 6)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(vault.isUploading)
-
-                            if let progress = vault.uploadProgress {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    ProgressView(value: progress.fractionCompleted)
-                                    Text("\(progress.statusText) (\(Int(progress.fractionCompleted * 100))%)")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-
-                            if let errorMessage = vault.errorMessage {
-                                Text(errorMessage)
-                                    .font(.footnote)
-                                    .foregroundStyle(.red)
-                            }
-                        }
-                    }
-                }
-            }
-            .navigationTitle("Tải video lên")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Đóng") {
-                        dismiss()
-                    }
-                }
-            }
-            .onChange(of: selectedPhotoItem) { _, newItem in
-                guard let newItem else { return }
-                Task {
-                    defer { selectedPhotoItem = nil }
-                    do {
-                        if let picked = try await newItem.loadTransferable(type: PickedMovie.self) {
-                            defer { try? FileManager.default.removeItem(at: picked.url) }
-                            let title = customUploadTitle
-                            customUploadTitle = ""
-                            await vault.uploadVideo(fileURL: picked.url, title: title)
-                        }
-                    } catch {
-                        vault.errorMessage = "Không thể đọc video từ Ảnh: \(error.localizedDescription)"
-                    }
-                }
-            }
+        AccountSetupSheet(vault: vault) {
+            dismiss()
+            onRequestAuth()
         }
-        .preferredColorScheme(.dark)
     }
 }
 
 struct VaultView: View {
     @StateObject private var vault = VaultService()
     @State private var showAccountSheet = false
-    @State private var showUploadSheet = false
 
     var body: some View {
         NavigationStack {
             List {
-                if !vault.isSignedIn {
-                    Section {
-                        Button("Đăng nhập Gmail (10 GB Free)") {
+                Section("Tài khoản Google") {
+                    if let user = vault.currentUser {
+                        Text(user.email)
+                    } else {
+                        Button("Đăng nhập Google") {
                             showAccountSheet = true
                         }
-                        .buttonStyle(.borderedProminent)
-                    }
-                } else {
-                    Section("Thư viện Kho 10 GB (\(vault.videos.count))") {
-                        ForEach(vault.videos) { video in
-                            Button(video.title) {
-                                let entries = vault.videos.map {
-                                    VaultQueueEntry(video: $0, remoteURL: vault.streamURL(for: $0))
-                                }
-                                VaultPlaybackManager.shared.play(
-                                    video: video,
-                                    remoteURL: vault.streamURL(for: video),
-                                    inList: entries,
-                                    presentSheet: true
-                                )
-                            }
-                        }
                     }
                 }
             }
-            .navigationTitle("Kho Video Free 10 GB")
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        showUploadSheet = true
-                    } label: {
-                        Image(systemName: "icloud.and.arrow.up")
-                    }
-                }
-            }
+            .navigationTitle("Tài khoản")
             .sheet(isPresented: $showAccountSheet) {
                 AccountSetupSheet(vault: vault)
-            }
-            .sheet(isPresented: $showUploadSheet) {
-                QuickUploadSheet(vault: vault) {
-                    showAccountSheet = true
-                }
-            }
-            .task {
-                if vault.isConfigured {
-                    await vault.connectAndSync()
-                }
             }
         }
     }

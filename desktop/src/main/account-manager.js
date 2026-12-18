@@ -9,6 +9,18 @@ const {
 
 const SOCIAL_PARTITION = "persist:social";
 
+function sanitizeSecretInput(raw) {
+  if (typeof raw !== "string") return "";
+  let clean = raw.replace(/[\r\n\u200B-\u200D\uFEFF]/g, "").trim();
+  if (
+    (clean.startsWith('"') && clean.endsWith('"') && clean.length >= 2) ||
+    (clean.startsWith("'") && clean.endsWith("'") && clean.length >= 2)
+  ) {
+    clean = clean.slice(1, -1).trim();
+  }
+  return clean;
+}
+
 function sanitizePartitionId(rawId) {
   const clean = String(rawId || "")
     .toLowerCase()
@@ -300,10 +312,25 @@ class AccountStore {
   }
 
   setGoogleClientSecret(rawSecret) {
-    const clean = String(rawSecret || "").trim();
-    this.state.settings.encryptedGoogleClientSecret = this.encryptSecret("google_client_secret", clean);
+    const clean = sanitizeSecretInput(String(rawSecret || ""));
     delete this.state.settings.googleClientSecretOverride;
+    if (!clean) {
+      this.volatileSecrets.delete("google_client_secret");
+      this.state.settings.encryptedGoogleClientSecret = "";
+      this.save();
+      return { cleared: true, secretLength: 0 };
+    }
+    const stored = this.encryptSecret("google_client_secret", clean);
+    this.state.settings.encryptedGoogleClientSecret = stored;
+    if (stored) {
+      const verified = this.decryptSecret("google_client_secret", stored);
+      if (verified !== clean) {
+        this.state.settings.encryptedGoogleClientSecret = "";
+        this.volatileSecrets.set("google_client_secret", clean);
+      }
+    }
     this.save();
+    return { cleared: false, secretLength: clean.length };
   }
 
   getEffectiveGoogleClientSecret() {
@@ -312,9 +339,9 @@ class AccountStore {
       this.state.settings.encryptedGoogleClientSecret
     );
     if (encrypted) {
-      return encrypted;
+      return sanitizeSecretInput(encrypted);
     }
-    return String(this.state.settings.googleClientSecretOverride || "").trim();
+    return sanitizeSecretInput(String(this.state.settings.googleClientSecretOverride || ""));
   }
 
   updateSettings(patch = {}) {

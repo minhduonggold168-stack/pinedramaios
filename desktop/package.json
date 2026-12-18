@@ -1,6 +1,6 @@
 {
   "name": "pineplay-pc",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "PinePlay PC — Khong gian sang tao va giai tri OLED Dark khong quang cao",
   "main": "src/main/main.js",
   "author": "PinePlay",

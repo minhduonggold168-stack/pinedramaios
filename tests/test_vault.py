@@ -686,13 +686,11 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
         self.assertIn("pineshield-adguard.mobileconfig", app_cfg)
 
         vault_svc = (REPO_ROOT / "ios" / "PineShield" / "VaultService.swift").read_text(encoding="utf-8")
-        self.assertIn("ASWebAuthenticationSession", vault_svc)
-        self.assertIn("KeychainTokenStore", vault_svc)
-        self.assertIn("isValidGmailAddress", vault_svc)
-        self.assertIn("bridgeEndpointDisplay", vault_svc)
+        for sym in ("ASWebAuthenticationSession", "KeychainTokenStore", "CloudGoogleAccount", "syncWithCloud", "addGoogleAccount"):
+            self.assertIn(sym, vault_svc)
 
         vault_view = (REPO_ROOT / "ios" / "PineShield" / "VaultView.swift").read_text(encoding="utf-8")
-        for sym in ("oneTimeCode", "Mở Gmail để lấy mã OTP", "Gửi mã xác thực 6 số", "Text(verbatim:", "@FocusState", "isBridgeConfiguredWithoutActivePC"):
+        for sym in ("AccountSetupSheet", "PineAssistantSheet", "Đồng bộ ngay", "Xóa tài khoản & dữ liệu"):
             self.assertIn(sym, vault_view)
 
         playback_mgr = (REPO_ROOT / "ios" / "PineShield" / "VaultPlaybackManager.swift").read_text(encoding="utf-8")
@@ -783,12 +781,14 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
             "UnifiedAppRootView",
             "UnifiedHomeView",
             "UnifiedLibraryView",
-            "TikTokTabView",
             "YouTubeWatchOverlay",
             "preferredColorScheme(.dark)",
             "FloatingGlassDock",
             "PineTheme.youtubeSpring",
             "PineHaptics.light()",
+            '"Trang chủ"',
+            '"Thư viện"',
+            '"Cài đặt"',
         ):
             self.assertIn(sym, unified_view)
         self.assertNotIn("Lướt dọc 0% Quảng Cáo", unified_view)
@@ -800,11 +800,12 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
             "Chặn quảng cáo",
             "Bật chặn quảng cáo",
             "Dùng bộ lọc dự phòng (Mullvad)",
-            "Bộ nhớ Offline",
-            "Cấu hình nâng cao",
+            "Dọn bộ nhớ đệm",
+            "Kiểm tra cập nhật",
+            "Tùy chọn nâng cao",
             "DisclosureGroup",
-            "bridgeEndpointDisplay",
             "adguardDNSProfileURL",
+            "githubReleasesPageURL",
         ):
             self.assertIn(sym, settings_view)
         for forbidden in (
@@ -980,35 +981,45 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
             'static let BRIDGE_CONFIG_URL = "https://pineplay-bridge.minhduonggold168.workers.dev/config"',
             app_cfg,
         )
+        self.assertIn(
+            'static let BRIDGE_BASE_URL = "https://pineplay-bridge.minhduonggold168.workers.dev"',
+            app_cfg,
+        )
         self.assertIn("bridgeConfigURL", app_cfg)
+
+        proj_yml = (REPO_ROOT / "ios" / "project.yml").read_text(encoding="utf-8")
+        self.assertIn('MARKETING_VERSION: "1.1.0"', proj_yml)
+
+        lite_plist = (REPO_ROOT / "ios" / "PinePlayLite" / "Info.plist").read_text(encoding="utf-8")
+        for key in ("UIApplicationSceneManifest", "UILaunchScreen", "UIImageRespectsSafeAreaInsets"):
+            self.assertIn(key, lite_plist)
 
         vault_svc = (REPO_ROOT / "ios" / "PineShield" / "VaultService.swift").read_text(encoding="utf-8")
         for sym in (
-            "resolveBridgeServerURLIfNeeded",
-            "refreshServerFromBridgeAndSync",
-            "useManualServerOverride",
-            "reloadIgnoringLocalCacheData",
-            "[502, 503, 530]",
-            "Kho Video tạm nghỉ (PC đang tắt)",
-            "Chưa cấu hình trạm điều phối hoặc URL máy chủ PineVault",
+            "CloudGoogleAccount",
+            "KeychainTokenStore",
+            "addGoogleAccount",
+            "syncWithCloud",
+            "checkForAppUpdate",
+            "refreshBridgeConfig",
         ):
             self.assertIn(sym, vault_svc)
 
         vault_view = (REPO_ROOT / "ios" / "PineShield" / "VaultView.swift").read_text(encoding="utf-8")
         for sym in (
-            "onOpenAdvancedSettings",
-            "otpSent",
-            "canSendOTP",
-            "canVerifyOTP",
-            "Color.secondary",
+            "PineAssistantSheet",
+            "Tài khoản Google",
+            "Đồng bộ ngay",
+            "Xóa tài khoản & dữ liệu",
         ):
             self.assertIn(sym, vault_view)
 
         settings_view = (REPO_ROOT / "ios" / "PineShield" / "UnifiedSettingsView.swift").read_text(encoding="utf-8")
         for sym in (
             "initialExpandAdvanced",
-            "Làm mới URL máy chủ",
-            "Ghi đè URL thủ công",
+            "Tùy chọn nâng cao",
+            "Dọn bộ nhớ đệm",
+            "Kiểm tra cập nhật",
         ):
             self.assertIn(sym, settings_view)
 
@@ -1052,7 +1063,7 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
             scan_js_delimiters(js_file)
 
         pkg = json.loads((desktop_root / "package.json").read_text(encoding="utf-8"))
-        self.assertEqual(pkg["version"], "1.0.3")
+        self.assertEqual(pkg["version"], "1.0.4")
         self.assertTrue(pkg["build"]["nsis"]["oneClick"])
         self.assertFalse(pkg["build"]["nsis"]["perMachine"])
         self.assertFalse(pkg["build"]["nsis"]["allowToChangeInstallationDirectory"])

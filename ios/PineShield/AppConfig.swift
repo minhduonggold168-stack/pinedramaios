@@ -1,12 +1,28 @@
 import Foundation
 
 enum AppConfig {
+    /// Trạm điều phối Cloudflare Worker `pineplay-bridge` (Google OAuth + D1 Sync + AI Proxy).
+    static let BRIDGE_BASE_URL = "https://pineplay-bridge.minhduonggold168.workers.dev"
+
     /// URL endpoint `/config` của Cloudflare Worker `pineplay-bridge`.
     static let BRIDGE_CONFIG_URL = "https://pineplay-bridge.minhduonggold168.workers.dev/config"
 
-    /// URL máy chủ PineVault mặc định (nếu không dùng trạm điều phối PinePlay Bridge).
-    /// Để trống nếu lấy động từ BRIDGE_CONFIG_URL hoặc nhập trong Cài đặt → Cấu hình nâng cao.
+    /// Client ID OAuth loại iOS (lấy tự động từ `/config` `ios_google_client_id`, có thể gắn sẵn tại đây nếu có).
+    static let DEFAULT_IOS_GOOGLE_CLIENT_ID = ""
+
+    /// Hằng số tương thích ngược cho cấu hình máy chủ cũ (đã chuyển sang Cloud D1).
     static let DEFAULT_VAULT_SERVER_URL = ""
+
+    static let githubReleasesAPIURL = URL(
+        string: "https://api.github.com/repos/minhduonggold168-stack/pinedramaios/releases/latest"
+    )!
+    static let githubReleasesPageURL = URL(
+        string: "https://github.com/minhduonggold168-stack/pinedramaios/releases/latest"
+    )!
+
+    static var bridgeBaseURL: URL {
+        URL(string: BRIDGE_BASE_URL)!
+    }
 
     static var bridgeConfigURL: URL? {
         let trimmed = BRIDGE_CONFIG_URL.trimmingCharacters(in: .whitespacesAndNewlines)

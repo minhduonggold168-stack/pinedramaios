@@ -334,6 +334,8 @@ final class YouTubeService: ObservableObject {
     @Published var isSearching = false
     @Published var errorMessage: String?
 
+    var onSyncItemQueued: ((String, String, [String: Any], Bool) -> Void)?
+
     private var cache: [String: [YouTubeVideoItem]] = [:]
     private var activeSearchNonce: Int = 0
 
@@ -546,12 +548,21 @@ final class YouTubeService: ObservableObject {
     func toggleSubscription(channelId: String, name: String) {
         let cleanID = channelId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanID.isEmpty else { return }
+        let removed: Bool
         if let idx = subscribedChannels.firstIndex(where: { $0.id == cleanID }) {
             subscribedChannels.remove(at: idx)
+            removed = true
         } else {
             subscribedChannels.insert(YouTubeSubscribedChannel(id: cleanID, name: name), at: 0)
+            removed = false
         }
         Self.saveStoredValue(subscribedChannels, forKey: Keys.subscriptions)
+        onSyncItemQueued?(
+            "subscriptions",
+            cleanID,
+            ["id": cleanID, "name": name],
+            removed
+        )
     }
 
     func clearSearch() {
@@ -559,6 +570,10 @@ final class YouTubeService: ObservableObject {
         isSearching = false
         searchResults = []
         errorMessage = nil
+    }
+
+    func clearSearchCache() {
+        cache.removeAll()
     }
 
     func addRecentSearch(_ rawQuery: String) {
@@ -573,11 +588,23 @@ final class YouTubeService: ObservableObject {
         }
         recentSearches = updated
         Self.saveStoredValue(updated, forKey: Keys.recentSearches)
+        onSyncItemQueued?(
+            "search_history",
+            Self.syncSearchItemID(for: trimmed),
+            ["query": trimmed],
+            false
+        )
     }
 
     func removeRecentSearch(_ query: String) {
         recentSearches.removeAll { $0 == query }
         Self.saveStoredValue(recentSearches, forKey: Keys.recentSearches)
+        onSyncItemQueued?(
+            "search_history",
+            Self.syncSearchItemID(for: query),
+            [:],
+            true
+        )
     }
 
     func clearRecentSearches() {
@@ -659,7 +686,7 @@ final class YouTubeService: ObservableObject {
             }
         }
 
-        // No API Key: search directly via YouTube public results (UTF-8 encoded) + Piped fallback
+        // No API Key: InnerTube JSON search -> Web results scrape -> Worker keyless search -> Piped fallback
         let webOutcome = await Self.fetchWebOrFallbackSearch(query: trimmed)
         guard activeSearchNonce == currentNonce else { return }
 
@@ -672,7 +699,7 @@ final class YouTubeService: ObservableObject {
                 self.errorMessage = nil
             } else {
                 self.searchResults = []
-                self.errorMessage = "Không tìm thấy kết quả cho \"\(trimmed)\". Thử từ khóa khác hoặc dán link youtube.com."
+                self.errorMessage = "Không tìm thấy kết quả cho \"\(trimmed)\". Thử từ khóa khác hoặc dán đường dẫn video."
             }
         case .failure(let errMsg):
             self.searchResults = localMatches
@@ -693,6 +720,12 @@ final class YouTubeService: ObservableObject {
             categoryAffinity[cat, default: 0] += 1
             Self.saveStoredValue(categoryAffinity, forKey: Keys.affinity)
         }
+        onSyncItemQueued?(
+            "history",
+            item.id,
+            Self.videoPayloadDict(item),
+            false
+        )
     }
 
     func isFavorite(_ item: YouTubeVideoItem) -> Bool {
@@ -701,13 +734,22 @@ final class YouTubeService: ObservableObject {
 
     func toggleFavorite(_ item: YouTubeVideoItem) {
         var updated = favorites
+        let removed: Bool
         if let idx = updated.firstIndex(where: { $0.id == item.id }) {
             updated.remove(at: idx)
+            removed = true
         } else {
             updated.insert(item, at: 0)
+            removed = false
         }
         favorites = updated
         Self.saveStoredValue(updated, forKey: Keys.favorites)
+        onSyncItemQueued?(
+            "liked",
+            item.id,
+            removed ? [:] : Self.videoPayloadDict(item),
+            removed
+        )
     }
 
     func clearHistory() {
@@ -982,19 +1024,101 @@ final class YouTubeService: ObservableObject {
     }
 
     private nonisolated static func fetchWebOrFallbackSearch(query: String) async -> SearchFetchResult {
+        if let innerTubeItems = await fetchInnerTubeWebSearch(query: query), !innerTubeItems.isEmpty {
+            return .success(innerTubeItems)
+        }
         let webResult = await fetchWebYouTubeSearch(query: query)
-        switch webResult {
-        case .success(let items) where !items.isEmpty:
+        if case .success(let items) = webResult, !items.isEmpty {
             return .success(items)
-        default:
-            let pipedItems = await fetchPipedSearchFallback(query: query)
-            if !pipedItems.isEmpty {
-                return .success(pipedItems)
+        }
+        if let workerItems = await fetchWorkerSearchFallback(query: query), !workerItems.isEmpty {
+            return .success(workerItems)
+        }
+        let pipedItems = await fetchPipedSearchFallback(query: query)
+        if !pipedItems.isEmpty {
+            return .success(pipedItems)
+        }
+        return .failure("Không tải được kết quả tìm kiếm lúc này. Kiểm tra mạng rồi bấm Thử lại.")
+    }
+
+    private nonisolated static func fetchInnerTubeWebSearch(query: String) async -> [YouTubeVideoItem]? {
+        guard let url = URL(string: "https://www.youtube.com/youtubei/v1/search?prettyPrint=false") else {
+            return nil
+        }
+        let payload: [String: Any] = [
+            "context": [
+                "client": [
+                    "clientName": "WEB",
+                    "clientVersion": "2.20241120.01.00",
+                    "hl": "vi",
+                    "gl": "VN"
+                ]
+            ],
+            "query": query
+        ]
+        guard let body = try? JSONSerialization.data(withJSONObject: payload) else {
+            return nil
+        }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 7)
+        request.httpMethod = "POST"
+        request.httpBody = body
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("vi-VN,vi;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
+        request.setValue(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15",
+            forHTTPHeaderField: "User-Agent"
+        )
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode),
+                  let rootObj = try? JSONSerialization.jsonObject(with: data) else {
+                return nil
             }
-            if case .failure(let err) = webResult {
-                return .failure(err)
+            var items: [YouTubeVideoItem] = []
+            var seenIDs: Set<String> = []
+            collectVideoRenderers(from: rootObj, seenIDs: &seenIDs, into: &items)
+            return items
+        } catch {
+            return nil
+        }
+    }
+
+    private nonisolated static func fetchWorkerSearchFallback(query: String) async -> [YouTubeVideoItem]? {
+        var components = URLComponents(string: "\(AppConfig.BRIDGE_BASE_URL)/youtube/search")
+        components?.queryItems = [URLQueryItem(name: "q", value: query)]
+        guard let url = components?.url else { return nil }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 7)
+        request.httpMethod = "GET"
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let rawItems = json["items"] as? [[String: Any]] else {
+                return nil
             }
-            return .success([])
+            return rawItems.compactMap { row in
+                guard let id = row["id"] as? String, isValidVideoID(id),
+                      let title = row["title"] as? String, !title.isEmpty else {
+                    return nil
+                }
+                let channel = (row["channelTitle"] as? String) ?? "YouTube"
+                let thumb = (row["thumbnailURL"] as? String) ?? "https://i.ytimg.com/vi/\(id)/hqdefault.jpg"
+                return YouTubeVideoItem(
+                    id: id,
+                    title: decodeHTMLEntities(title),
+                    channelTitle: decodeHTMLEntities(channel),
+                    thumbnailURL: thumb,
+                    publishedAt: (row["publishedAt"] as? String) ?? "",
+                    channelId: row["channelId"] as? String,
+                    viewCountText: row["viewCountText"] as? String,
+                    durationText: row["durationText"] as? String,
+                    channelAvatarURL: row["channelAvatarURL"] as? String
+                )
+            }
+        } catch {
+            return nil
         }
     }
 
@@ -1020,14 +1144,14 @@ final class YouTubeService: ObservableObject {
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
             if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                return .failure("YouTube phản hồi mã HTTP \(http.statusCode). Hãy thử lại sau hoặc thêm API Key.")
+                return .failure("Không tìm thấy kết quả lúc này. Hãy thử lại sau.")
             }
 
             let html = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
             guard let jsonSlice = extractYTInitialDataJSON(from: html),
                   let jsonData = jsonSlice.data(using: .utf8),
                   let rootObj = try? JSONSerialization.jsonObject(with: jsonData) else {
-                return .failure("Không đọc được kết quả tìm kiếm từ YouTube (hãy thử lại hoặc dán trực tiếp link youtube.com).")
+                return .failure("Không đọc được kết quả tìm kiếm lúc này. Hãy thử lại sau.")
             }
 
             var items: [YouTubeVideoItem] = []
@@ -1371,6 +1495,111 @@ final class YouTubeService: ObservableObject {
             return YouTubeFeedCategory.knowledge.rawValue
         default:
             return YouTubeFeedCategory.entertainment.rawValue
+        }
+    }
+
+    nonisolated static func syncSearchItemID(for query: String) -> String {
+        let lower = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let allowed = lower.unicodeScalars.map { scalar -> Character in
+            if CharacterSet.alphanumerics.contains(scalar) {
+                return Character(scalar)
+            }
+            return "_"
+        }
+        let slug = String(allowed).prefix(64)
+        return "q_\(slug)"
+    }
+
+    nonisolated static func videoPayloadDict(_ item: YouTubeVideoItem) -> [String: Any] {
+        var dict: [String: Any] = [
+            "id": item.id,
+            "title": item.title,
+            "channelTitle": item.channelTitle,
+            "thumbnailURL": item.thumbnailURL,
+            "publishedAt": item.publishedAt,
+        ]
+        if let cid = item.channelId { dict["channelId"] = cid }
+        if let views = item.viewCountText { dict["viewCountText"] = views }
+        if let dur = item.durationText { dict["durationText"] = dur }
+        if let cat = item.category { dict["category"] = cat }
+        return dict
+    }
+
+    private static func videoItem(from id: String, payload: [String: Any]) -> YouTubeVideoItem? {
+        guard isValidVideoID(id),
+              let title = payload["title"] as? String, !title.isEmpty else {
+            return nil
+        }
+        return YouTubeVideoItem(
+            id: id,
+            title: title,
+            channelTitle: (payload["channelTitle"] as? String) ?? "YouTube",
+            thumbnailURL: (payload["thumbnailURL"] as? String) ?? "https://i.ytimg.com/vi/\(id)/hqdefault.jpg",
+            publishedAt: (payload["publishedAt"] as? String) ?? "",
+            channelId: payload["channelId"] as? String,
+            viewCountText: payload["viewCountText"] as? String,
+            durationText: payload["durationText"] as? String,
+            category: payload["category"] as? String
+        )
+    }
+
+    func snapshotLocalSyncItems() -> [(collection: String, itemId: String, payload: [String: Any])] {
+        var out: [(collection: String, itemId: String, payload: [String: Any])] = []
+        for fav in favorites.prefix(30) {
+            out.append(("liked", fav.id, Self.videoPayloadDict(fav)))
+        }
+        for h in history.prefix(30) {
+            out.append(("history", h.id, Self.videoPayloadDict(h)))
+        }
+        for sub in subscribedChannels.prefix(30) {
+            out.append(("subscriptions", sub.id, ["id": sub.id, "name": sub.name]))
+        }
+        for q in recentSearches.prefix(10) {
+            out.append(("search_history", Self.syncSearchItemID(for: q), ["query": q]))
+        }
+        return out
+    }
+
+    func applyRemoteSyncRecord(collection: String, itemId: String, payload: [String: Any], deleted: Bool) {
+        switch collection {
+        case "liked":
+            if deleted {
+                favorites.removeAll { $0.id == itemId }
+            } else if let item = Self.videoItem(from: itemId, payload: payload) {
+                favorites.removeAll { $0.id == itemId }
+                favorites.insert(item, at: 0)
+            }
+            Self.saveStoredValue(favorites, forKey: Keys.favorites)
+        case "history":
+            if deleted {
+                history.removeAll { $0.id == itemId }
+            } else if let item = Self.videoItem(from: itemId, payload: payload) {
+                history.removeAll { $0.id == itemId }
+                history.insert(item, at: 0)
+                if history.count > 40 { history = Array(history.prefix(40)) }
+            }
+            Self.saveStoredValue(history, forKey: Keys.history)
+        case "subscriptions":
+            if deleted {
+                subscribedChannels.removeAll { $0.id == itemId }
+            } else {
+                let name = (payload["name"] as? String) ?? "YouTube"
+                subscribedChannels.removeAll { $0.id == itemId }
+                subscribedChannels.insert(YouTubeSubscribedChannel(id: itemId, name: name), at: 0)
+            }
+            Self.saveStoredValue(subscribedChannels, forKey: Keys.subscriptions)
+        case "search_history":
+            if let q = payload["query"] as? String, !q.isEmpty {
+                if deleted {
+                    recentSearches.removeAll { $0 == q }
+                } else if !recentSearches.contains(where: { $0.caseInsensitiveCompare(q) == .orderedSame }) {
+                    recentSearches.insert(q, at: 0)
+                    if recentSearches.count > 10 { recentSearches = Array(recentSearches.prefix(10)) }
+                }
+                Self.saveStoredValue(recentSearches, forKey: Keys.recentSearches)
+            }
+        default:
+            break
         }
     }
 

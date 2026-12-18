@@ -106,24 +106,49 @@ function generateRandomTokenHex(byteLength = 32) {
   return bytesToHex(bytes);
 }
 
+function sanitizeSecretString(raw) {
+  if (typeof raw !== "string") return "";
+  let clean = raw.replace(/[\r\n\u200B-\u200D\uFEFF]/g, "").trim();
+  if (
+    (clean.startsWith('"') && clean.endsWith('"') && clean.length >= 2) ||
+    (clean.startsWith("'") && clean.endsWith("'") && clean.length >= 2)
+  ) {
+    clean = clean.slice(1, -1).trim();
+  }
+  return clean;
+}
+
+function resolveIosGoogleClientId(env) {
+  if (!env || typeof env !== "object") return "";
+  return sanitizeSecretString(env.GOOGLE_IOS_CLIENT_ID || "");
+}
+
 function parseAllowedClientIds(env) {
   const raw = env && typeof env.GOOGLE_CLIENT_IDS === "string" ? env.GOOGLE_CLIENT_IDS : "";
-  return raw
-    .split(",")
+  const list = raw
+    .split(/[\s,;]+/)
     .map((item) => item.trim())
     .filter(Boolean);
+  const iosId = resolveIosGoogleClientId(env);
+  if (iosId && !list.includes(iosId)) {
+    list.push(iosId);
+  }
+  return Array.from(new Set(list));
 }
 
 function resolveDesktopClientSecret(env) {
   if (!env || typeof env !== "object") return "";
-  const primary =
-    typeof env.GOOGLE_DESKTOP_CLIENT_SECRET === "string"
-      ? env.GOOGLE_DESKTOP_CLIENT_SECRET.trim()
-      : "";
+  const primary = sanitizeSecretString(env.GOOGLE_DESKTOP_CLIENT_SECRET);
   if (primary) return primary;
-  const alias =
-    typeof env.GOOGLE_CLIENT_SECRET === "string" ? env.GOOGLE_CLIENT_SECRET.trim() : "";
-  return alias;
+  return sanitizeSecretString(env.GOOGLE_CLIENT_SECRET);
+}
+
+function formatMaskedGoogleTokenError(source, secretLength, googleJson) {
+  const errCode = String((googleJson && googleJson.error) || "token_exchange_error");
+  const errDesc = String(
+    (googleJson && googleJson.error_description) || "Google token endpoint rejected request"
+  );
+  return `[source=${source}, secretLength=${secretLength}] ${errCode}: ${errDesc}`;
 }
 
 function parseCacheMaxAgeMs(cacheControlHeader) {
@@ -523,6 +548,7 @@ export async function handleRequest(request, env = {}, options = {}) {
         405
       );
     }
+    const desktopSecret = resolveDesktopClientSecret(env);
     return jsonResponse(
       request,
       {
@@ -531,8 +557,10 @@ export async function handleRequest(request, env = {}, options = {}) {
         cloud_sync: true,
         vault_url: "",
         updated_at: null,
-        oauth_exchange_ready: Boolean(resolveDesktopClientSecret(env)),
+        oauth_exchange_ready: Boolean(desktopSecret),
+        desktop_secret_length: desktopSecret.length,
         google_client_ids_count: parseAllowedClientIds(env).length,
+        ios_google_client_id: resolveIosGoogleClientId(env),
         collections: ALLOWED_COLLECTIONS,
       },
       200
@@ -604,20 +632,33 @@ export async function handleRequest(request, env = {}, options = {}) {
 
     const googleTokenJson = await googleTokenRes.json().catch(() => ({}));
     if (!googleTokenRes.ok || !googleTokenJson.id_token) {
-      const rawMsg =
-        googleTokenJson.error_description || googleTokenJson.error || "Google code exchange failed";
-      if (!clientSecret && /client_secret/i.test(String(rawMsg))) {
+      if (!clientSecret) {
         return jsonResponse(
           request,
           {
             error:
-              "Worker thiếu Secret GOOGLE_DESKTOP_CLIENT_SECRET (hãy kiểm tra tên Secret và bấm Deploy lại Worker).",
+              "Máy chủ Cloudflare thiếu Secret GOOGLE_DESKTOP_CLIENT_SECRET (source=cloudflare, secretLength=0). Hãy kiểm tra tên Secret và bấm Deploy lại Worker.",
             code: "worker_client_secret_missing",
+            source: "cloudflare",
+            secretLength: 0,
+            google_error: String(googleTokenJson.error || ""),
+            google_error_description: String(googleTokenJson.error_description || ""),
           },
           500
         );
       }
-      return jsonResponse(request, { error: rawMsg }, 401);
+      const maskedMsg = formatMaskedGoogleTokenError("cloudflare", clientSecret.length, googleTokenJson);
+      return jsonResponse(
+        request,
+        {
+          error: maskedMsg,
+          source: "cloudflare",
+          secretLength: clientSecret.length,
+          google_error: String(googleTokenJson.error || ""),
+          google_error_description: String(googleTokenJson.error_description || ""),
+        },
+        401
+      );
     }
 
     let googleUser;
@@ -980,6 +1021,124 @@ export async function handleRequest(request, env = {}, options = {}) {
         ...buildCorsHeaders(request),
       },
     });
+  }
+
+  if (pathname === "/youtube/search") {
+    if (method !== "GET") {
+      return jsonResponse(request, { error: "Method Not Allowed" }, 405);
+    }
+    const query = (url.searchParams.get("q") || "").trim().slice(0, 200);
+    if (!query) {
+      return jsonResponse(request, { error: "Missing search query" }, 400);
+    }
+
+    try {
+      const searchRes = await fetchImpl("https://www.youtube.com/youtubei/v1/search?prettyPrint=false", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Accept-Language": "vi-VN,vi;q=0.9,en;q=0.8",
+          "User-Agent":
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15",
+        },
+        body: JSON.stringify({
+          context: {
+            client: {
+              clientName: "WEB",
+              clientVersion: "2.20241120.01.00",
+              hl: "vi",
+              gl: "VN",
+            },
+          },
+          query,
+        }),
+      });
+      if (!searchRes || !searchRes.ok) {
+        return jsonResponse(
+          request,
+          { ok: false, error: `Search upstream HTTP ${searchRes ? searchRes.status : 502}`, items: [] },
+          502
+        );
+      }
+      const data = await searchRes.json().catch(() => null);
+      const items = [];
+      const seen = new Set();
+
+      const readText = (obj) => {
+        if (!obj || typeof obj !== "object") return "";
+        if (typeof obj.simpleText === "string") return obj.simpleText;
+        if (Array.isArray(obj.runs)) {
+          return obj.runs.map((r) => (r && typeof r.text === "string" ? r.text : "")).join("");
+        }
+        return "";
+      };
+
+      const visit = (node) => {
+        if (!node || items.length >= 20) return;
+        if (Array.isArray(node)) {
+          for (const el of node) visit(el);
+          return;
+        }
+        if (typeof node === "object") {
+          if (node.videoRenderer && typeof node.videoRenderer === "object") {
+            const vr = node.videoRenderer;
+            const id = typeof vr.videoId === "string" ? vr.videoId.trim() : "";
+            const title = readText(vr.title);
+            if (/^[A-Za-z0-9_-]{11}$/.test(id) && title && !seen.has(id)) {
+              seen.add(id);
+              const ownerObj = vr.ownerText || vr.longBylineText;
+              const channelTitle = readText(ownerObj) || "YouTube";
+              let channelId = null;
+              if (ownerObj && Array.isArray(ownerObj.runs)) {
+                for (const r of ownerObj.runs) {
+                  const bid = r && r.navigationEndpoint && r.navigationEndpoint.browseEndpoint && r.navigationEndpoint.browseEndpoint.browseId;
+                  if (typeof bid === "string" && bid) {
+                    channelId = bid;
+                    break;
+                  }
+                }
+              }
+              const thumbs = vr.thumbnail && Array.isArray(vr.thumbnail.thumbnails) ? vr.thumbnail.thumbnails : [];
+              const rawThumb = thumbs.length ? String(thumbs[thumbs.length - 1].url || "") : "";
+              const thumbUrl = rawThumb.startsWith("//")
+                ? `https:${rawThumb}`
+                : rawThumb || `https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
+              const avatarThumbs =
+                vr.channelThumbnailSupportedRenderers &&
+                vr.channelThumbnailSupportedRenderers.channelThumbnailWithLinkRenderer &&
+                vr.channelThumbnailSupportedRenderers.channelThumbnailWithLinkRenderer.thumbnail &&
+                vr.channelThumbnailSupportedRenderers.channelThumbnailWithLinkRenderer.thumbnail.thumbnails;
+              const rawAvatar =
+                Array.isArray(avatarThumbs) && avatarThumbs.length
+                  ? String(avatarThumbs[avatarThumbs.length - 1].url || "")
+                  : "";
+              const avatarUrl = rawAvatar ? (rawAvatar.startsWith("//") ? `https:${rawAvatar}` : rawAvatar) : null;
+
+              items.push({
+                id,
+                title,
+                channelTitle,
+                thumbnailURL: thumbUrl,
+                publishedAt: readText(vr.publishedTimeText),
+                channelId,
+                viewCountText: readText(vr.shortViewCountText) || readText(vr.viewCountText) || null,
+                durationText: readText(vr.lengthText) || null,
+                channelAvatarURL: avatarUrl,
+              });
+            }
+          }
+          for (const val of Object.values(node)) {
+            if (items.length >= 20) break;
+            if (val && typeof val === "object") visit(val);
+          }
+        }
+      };
+
+      visit(data);
+      return jsonResponse(request, { ok: true, items }, 200);
+    } catch (err) {
+      return jsonResponse(request, { ok: false, error: String(err), items: [] }, 502);
+    }
   }
 
   return jsonResponse(request, { error: "Not Found" }, 404);

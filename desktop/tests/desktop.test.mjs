@@ -342,7 +342,7 @@ test("startup-guard logging, GPU compat fallback, and main.js BrowserWindow regr
 
 test("one-click NSIS packaging, auto-updater, Worker exchange, and Settings/UI polish checks", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(DESKTOP_ROOT, "package.json"), "utf8"));
-  assert.equal(pkg.version, "1.0.3");
+  assert.equal(pkg.version, "1.0.4");
   assert.equal(
     GOOGLE_DESKTOP_CLIENT_ID,
     "741435256696-0mjedr8usr00cfjrf97ee87t3le3llrs.apps.googleusercontent.com"
@@ -429,11 +429,62 @@ test("AuthSyncService uses Worker exchange without local secret and blocks custo
     await assert.rejects(() => customAuthSvc.startGoogleSignIn(), /Mã phụ trợ Google/i);
     assert.equal(popupOpened, false);
 
-    // 3. Saving googleClientSecret encrypts it cleanly on disk
-    store.setGoogleClientSecret("custom-secret-demo-value");
+    // 3. Saving googleClientSecret encrypts cleanly on disk and trims quotes/newlines; saving empty clears disk & memory
+    store.setGoogleClientSecret('  "custom-secret-demo-value" \n');
     const diskText = fs.readFileSync(storageFile, "utf8");
     assert.equal(diskText.includes("custom-secret-demo-value"), false);
     assert.equal(store.getEffectiveGoogleClientSecret(), "custom-secret-demo-value");
+
+    // Custom Client ID error MUST mask secret and report source=local + secretLength
+    const customFailAuth = new AuthSyncService(store, {
+      oauthPopupRunner: async () => ({ code: "c2", redirectUri: "http://127.0.0.1:44445/callback" }),
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            error: "invalid_client",
+            error_description: "The provided client secret is invalid.",
+          }),
+          { status: 401, headers: { "Content-Type": "application/json" } }
+        ),
+    });
+    let thrownCustomMsg = "";
+    try {
+      await customFailAuth.startGoogleSignIn();
+    } catch (e) {
+      thrownCustomMsg = e.message;
+    }
+    assert.match(thrownCustomMsg, /source=local/);
+    assert.match(thrownCustomMsg, /secretLength=25/);
+    assert.match(thrownCustomMsg, /invalid_client/);
+    assert.equal(thrownCustomMsg.includes("custom-secret-demo-value"), false);
+
+    // Clearing local secret removes both disk encrypted value and volatile secret
+    const clearInfo = store.setGoogleClientSecret("   ");
+    assert.equal(clearInfo.cleared, true);
+    assert.equal(store.getEffectiveGoogleClientSecret(), "");
+
+    // Default Client ID ALWAYS uses Worker exchange (never falls back to stale local secret) and reports cloudflare source
+    store.updateSettings({ googleClientIdOverride: "" });
+    store.setGoogleClientSecret("stale-local-secret-should-be-ignored");
+    let hitDirectGoogleToken = false;
+    const defaultFailAuth = new AuthSyncService(store, {
+      oauthPopupRunner: async () => ({ code: "c3", redirectUri: "http://127.0.0.1:44446/callback" }),
+      fetchImpl: async (url) => {
+        if (String(url).includes("oauth2.googleapis.com")) {
+          hitDirectGoogleToken = true;
+        }
+        return new Response(
+          JSON.stringify({
+            error: "[source=cloudflare, secretLength=0] invalid_request: client_secret is missing.",
+            source: "cloudflare",
+            secretLength: 0,
+          }),
+          { status: 500, headers: { "Content-Type": "application/json" } }
+        );
+      },
+    });
+    await assert.rejects(() => defaultFailAuth.startGoogleSignIn(), /source=cloudflare/);
+    assert.equal(hitDirectGoogleToken, false);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

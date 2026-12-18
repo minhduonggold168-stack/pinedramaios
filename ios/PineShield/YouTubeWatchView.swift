@@ -119,6 +119,7 @@ struct YouTubeWatchOverlay: View {
                     .gesture(playerDismissDragGesture(travel: dragTravel), including: isFullscreen ? .none : .all)
                 }
             }
+            .ignoresSafeArea(edges: isFullscreen ? .all : [])
             .statusBarHidden(isFullscreen)
             .transition(.asymmetric(
                 insertion: .move(edge: .bottom).combined(with: .opacity),
@@ -474,10 +475,11 @@ struct YouTubeWatchOverlay: View {
                                 if editing {
                                     scrubValue = playerController.currentTime
                                     isScrubbing = true
+                                    playerController.beginSeeking()
                                     hideControlsTask?.cancel()
                                 } else {
                                     isScrubbing = false
-                                    playerController.seekTo(scrubValue)
+                                    playerController.endSeeking(at: scrubValue)
                                     scheduleAutoHideControls()
                                 }
                             }

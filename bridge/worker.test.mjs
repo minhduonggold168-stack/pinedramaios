@@ -892,4 +892,129 @@ test("POST /auth/google/exchange verifies loopback redirect_uri, injects Cloudfl
   assert.equal(missingSecRes.status, 500);
   const missingJson = await missingSecRes.json();
   assert.equal(missingJson.code, "worker_client_secret_missing");
+  assert.equal(missingJson.source, "cloudflare");
+  assert.equal(missingJson.secretLength, 0);
+});
+
+test("Worker sanitizes quoted secret, supports multiple GOOGLE_CLIENT_IDS + iOS client ID, masks token errors, and serves /youtube/search", async () => {
+  _resetTestState();
+  const rsa = await createTestRsaIdentity("kid-multi");
+  const nowSec = Math.floor(Date.now() / 1000);
+  const iosJwt = await signJwt(
+    rsa.keyPair.privateKey,
+    { alg: "RS256", kid: "kid-multi" },
+    {
+      iss: "https://accounts.google.com",
+      aud: "ios-client-id.apps.googleusercontent.com",
+      sub: "sub-ios-1",
+      email: "iosuser@gmail.com",
+      email_verified: true,
+      name: "iOS User",
+      exp: nowSec + 3600,
+    }
+  );
+
+  let seenFormSecret = "";
+  let seenContentType = "";
+  const rawSecretWithNoise = '  "quoted-desktop-secret-value" \r\n';
+  const db = new MockD1Database();
+  const env = {
+    DB: db,
+    GOOGLE_CLIENT_IDS: "pc-client-id.apps.googleusercontent.com, ios-client-id.apps.googleusercontent.com",
+    GOOGLE_IOS_CLIENT_ID: "ios-client-id.apps.googleusercontent.com",
+    GOOGLE_DESKTOP_CLIENT_SECRET: rawSecretWithNoise,
+  };
+
+  const fetchImpl = async (url, init) => {
+    const target = String(url);
+    if (target.includes("oauth2/v3/certs")) {
+      return new Response(JSON.stringify({ keys: [rsa.publicJwk] }), { status: 200 });
+    }
+    if (target === "https://oauth2.googleapis.com/token") {
+      seenContentType = init.headers["Content-Type"] || "";
+      const form = new URLSearchParams(String(init.body || ""));
+      seenFormSecret = form.get("client_secret") || "";
+      return new Response(
+        JSON.stringify({
+          error: "invalid_client",
+          error_description: "The OAuth client was not found.",
+        }),
+        { status: 401, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    if (target.includes("youtube.com/youtubei/v1/search")) {
+      return new Response(
+        JSON.stringify({
+          contents: {
+            a: {
+              videoRenderer: {
+                videoId: "dQw4w9WgXcQ",
+                title: { runs: [{ text: "Nhac Acoustic Test" }] },
+                ownerText: { runs: [{ text: "Pine Channel", navigationEndpoint: { browseEndpoint: { browseId: "UC123" } } }] },
+                lengthText: { simpleText: "3:45" },
+                shortViewCountText: { simpleText: "10 N lượt xem" },
+              },
+            },
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    throw new Error(`Unexpected fetch: ${target}`);
+  };
+
+  // Multi Client IDs + /config exposes ios_google_client_id + desktop_secret_length
+  const cfg = await (await handleRequest(new Request("https://bridge.example/config"), env, { fetchImpl })).json();
+  assert.equal(cfg.google_client_ids_count, 2);
+  assert.equal(cfg.ios_google_client_id, "ios-client-id.apps.googleusercontent.com");
+  assert.equal(cfg.desktop_secret_length, "quoted-desktop-secret-value".length);
+
+  // iOS ID token is accepted by /auth/google when listed in GOOGLE_CLIENT_IDS
+  const iosAuthRes = await handleRequest(
+    new Request("https://bridge.example/auth/google", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id_token: iosJwt, device_name: "iPhone" }),
+    }),
+    env,
+    { fetchImpl }
+  );
+  assert.equal(iosAuthRes.status, 200);
+
+  // Worker trims surrounding quotes + whitespace and masks secret on error
+  const failExchRes = await handleRequest(
+    new Request("https://bridge.example/auth/google/exchange", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        code: "bad-code",
+        code_verifier: "verifier-1",
+        redirect_uri: "http://127.0.0.1:4567/callback",
+        client_id: "pc-client-id.apps.googleusercontent.com",
+      }),
+    }),
+    env,
+    { fetchImpl }
+  );
+  assert.equal(failExchRes.status, 401);
+  assert.equal(seenContentType, "application/x-www-form-urlencoded");
+  assert.equal(seenFormSecret, "quoted-desktop-secret-value");
+  const failText = await failExchRes.text();
+  assert.equal(failText.includes("quoted-desktop-secret-value"), false);
+  const failJson = JSON.parse(failText);
+  assert.equal(failJson.source, "cloudflare");
+  assert.equal(failJson.secretLength, "quoted-desktop-secret-value".length);
+  assert.equal(failJson.google_error, "invalid_client");
+
+  // /youtube/search returns parsed results without API key
+  const ytRes = await handleRequest(
+    new Request("https://bridge.example/youtube/search?q=nhac%20acoustic"),
+    env,
+    { fetchImpl }
+  );
+  assert.equal(ytRes.status, 200);
+  const ytJson = await ytRes.json();
+  assert.equal(ytJson.ok, true);
+  assert.equal(ytJson.items.length, 1);
+  assert.equal(ytJson.items[0].id, "dQw4w9WgXcQ");
 });

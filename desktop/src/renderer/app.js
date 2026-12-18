@@ -1160,7 +1160,11 @@
       const secretVal = $("setGoogleClientSecret").value.trim();
       await window.pineplay.setGoogleClientSecret(secretVal);
       $("setGoogleClientSecret").value = "";
-      showToast(secretVal ? "Đã mã hóa và lưu mã phụ trợ cục bộ." : "Đã xóa mã phụ trợ cục bộ.");
+      showToast(
+        secretVal
+          ? "Đã mã hóa và lưu mã phụ trợ cục bộ."
+          : "Đã xóa mã phụ trợ cục bộ, chuyển sang dùng máy chủ mặc định."
+      );
     });
     $("setAiMode").addEventListener("change", (e) => {
       $("drawerModeSelect").value = e.target.value;

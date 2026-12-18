@@ -77,7 +77,7 @@ class AppUpdaterController {
         : Boolean(electronApp && electronApp.isPackaged);
     this.appVersion =
       options.appVersion ||
-      (electronApp && typeof electronApp.getVersion === "function" ? electronApp.getVersion() : "1.0.3");
+      (electronApp && typeof electronApp.getVersion === "function" ? electronApp.getVersion() : "1.0.4");
 
     this.setTimeoutFn = options.setTimeoutFn || setTimeout;
     this.clearTimeoutFn = options.clearTimeoutFn || clearTimeout;

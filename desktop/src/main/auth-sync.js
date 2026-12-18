@@ -21,6 +21,12 @@ function createPkcePair() {
   return { verifier, challenge, state };
 }
 
+function formatMaskedTokenError(source, secretLength, errCode, errDesc) {
+  const code = String(errCode || "token_exchange_error");
+  const desc = String(errDesc || "Google từ chối trao đổi mã xác thực.");
+  return `[source=${source}, secretLength=${Number(secretLength) || 0}] ${code}: ${desc}`;
+}
+
 class AuthSyncService {
   constructor(accountStore, options = {}) {
     this.accountStore = accountStore;
@@ -63,7 +69,7 @@ class AuthSyncService {
     const deviceName = os.hostname() || "PinePlay PC";
     let bridgeJson = null;
 
-    // Default flow (built-in public Client ID): always exchange via Cloudflare Worker /auth/google/exchange
+    // Default flow (built-in public Client ID): strictly exchange via Cloudflare Worker /auth/google/exchange
     if (!isCustomClient) {
       const exchRes = await this.fetchImpl(`${this.bridgeUrl}/auth/google/exchange`, {
         method: "POST",
@@ -76,18 +82,28 @@ class AuthSyncService {
           device_name: deviceName,
         }),
       });
-      if (exchRes.ok) {
-        bridgeJson = await exchRes.json();
-      } else {
+      if (!exchRes.ok) {
         const errJson = await exchRes.json().catch(() => ({}));
-        if (!localSecret && exchRes.status !== 404 && exchRes.status !== 405) {
-          throw new Error(errJson.error || `Không thể đăng nhập Google (mã ${exchRes.status})`);
+        const src = errJson.source || "cloudflare";
+        const len =
+          typeof errJson.secretLength === "number" ? errJson.secretLength : 0;
+        if (errJson.error && String(errJson.error).includes("source=")) {
+          throw new Error(String(errJson.error));
         }
+        throw new Error(
+          formatMaskedTokenError(
+            src,
+            len,
+            errJson.google_error || errJson.code || `HTTP_${exchRes.status}`,
+            errJson.google_error_description ||
+              errJson.error ||
+              `Không thể đăng nhập Google qua máy chủ (mã ${exchRes.status}).`
+          )
+        );
       }
-    }
-
-    // Fallback when using a custom local Client ID or when user saved a local backup secret
-    if (!bridgeJson) {
+      bridgeJson = await exchRes.json();
+    } else {
+      // Custom user-configured Google Client ID uses encrypted local secret directly
       const tokenParams = new URLSearchParams({
         code: callbackData.code,
         client_id: clientId,
@@ -104,13 +120,16 @@ class AuthSyncService {
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: tokenParams.toString(),
       });
-      const googleTokenJson = await googleTokenRes.json();
+      const googleTokenJson = await googleTokenRes.json().catch(() => ({}));
       if (!googleTokenRes.ok || !googleTokenJson.id_token) {
-        const msg =
-          googleTokenJson.error_description ||
-          googleTokenJson.error ||
-          "Không thể hoàn tất đăng nhập Google";
-        throw new Error(msg);
+        throw new Error(
+          formatMaskedTokenError(
+            "local",
+            localSecret.length,
+            googleTokenJson.error || `HTTP_${googleTokenRes.status}`,
+            googleTokenJson.error_description || "Google từ chối mã phụ trợ cục bộ."
+          )
+        );
       }
 
       const bridgeRes = await this.fetchImpl(`${this.bridgeUrl}/auth/google`, {
@@ -346,4 +365,5 @@ class AuthSyncService {
 module.exports = {
   AuthSyncService,
   createPkcePair,
+  formatMaskedTokenError,
 };

@@ -8,24 +8,30 @@ struct UnifiedSettingsView: View {
     @Environment(\.dismiss) private var dismiss
 
     @Binding var showAccountSheet: Bool
-    @Binding var showUploadSheet: Bool
+    @Binding var showAssistantSheet: Bool
     var showsCloseButton: Bool = false
     var initialExpandAdvanced: Bool = false
 
     @AppStorage("pineshield.dns.workerURL") private var customWorkerDNS = ""
     @State private var showAdvancedConfig = false
+    @State private var showDeleteConfirm = false
+    @State private var personalKeyInput = ""
+    @State private var cacheNotice: String?
+    @State private var storageBytes: Int64 = 0
 
     var body: some View {
         NavigationStack {
             Form {
-                accountAndStorageSection
+                accountAndSyncSection
                 adBlockSection
-                offlineStorageSection
+                assistantSection
+                storageAndUpdateSection
                 advancedConfigurationSection
             }
             .navigationTitle("Cài đặt")
             .navigationBarTitleDisplayMode(.inline)
             .onAppear {
+                storageBytes = vault.calculateTotalStorageBytes()
                 if initialExpandAdvanced {
                     showAdvancedConfig = true
                 }
@@ -36,7 +42,7 @@ struct UnifiedSettingsView: View {
                 }
             }
             .task {
-                await vault.resolveBridgeServerURLIfNeeded()
+                await vault.refreshBridgeConfig(force: false)
             }
             .toolbar {
                 if showsCloseButton {
@@ -47,88 +53,103 @@ struct UnifiedSettingsView: View {
                     }
                 }
             }
+            .alert("Xóa vĩnh viễn tài khoản?", isPresented: $showDeleteConfirm) {
+                Button("Hủy", role: .cancel) {}
+                Button("Xóa vĩnh viễn", role: .destructive) {
+                    Task { await vault.deleteActiveAccount() }
+                }
+            } message: {
+                Text("Thao tác này sẽ xóa phiên đăng nhập và toàn bộ dữ liệu đồng bộ đám mây của tài khoản hiện tại.")
+            }
         }
         .preferredColorScheme(.dark)
     }
 
-    private var accountAndStorageSection: some View {
-        Section("Tài khoản & Kho 10 GB Free") {
+    private var accountAndSyncSection: some View {
+        Section {
             if let user = vault.currentUser {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(user.email)
-                        .font(.headline)
-                    Text("Gói Free · 10 GB miễn phí · Phát nền tắt màn hình")
-                        .font(.caption)
-                        .foregroundStyle(PineTheme.emerald)
-                }
+                HStack(spacing: 12) {
+                    ChannelAvatarView(
+                        name: user.displayName,
+                        size: 40,
+                        imageURL: user.pictureURL
+                    )
 
-                if let quota = vault.quota {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ProgressView(value: min(1.0, quota.percentUsed / 100.0))
-                            .tint(quota.percentUsed > 90 ? .red : .blue)
-                        HStack {
-                            Text("Đã dùng \(VaultService.formatBytes(quota.usedBytes)) / \(VaultService.formatBytes(quota.limitBytes))")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Text("\(quota.videoCount) video")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(user.displayName)
+                            .font(.headline)
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                        Text(user.email)
+                            .font(.caption)
+                            .foregroundStyle(PineTheme.emerald)
+                            .lineLimit(1)
                     }
                 }
 
-                Button("Tải video mới lên") {
-                    if showsCloseButton {
-                        dismiss()
-                        Task {
-                            try? await Task.sleep(nanoseconds: 320_000_000)
-                            showUploadSheet = true
-                        }
-                    } else {
-                        showUploadSheet = true
-                    }
-                }
-
-                Button("Làm mới thư viện") {
-                    Task { await vault.refreshLibrary() }
-                }
-
-                Button("Đổi tài khoản Gmail") {
-                    if showsCloseButton {
-                        dismiss()
-                        Task {
-                            try? await Task.sleep(nanoseconds: 320_000_000)
-                            showAccountSheet = true
-                        }
-                    } else {
+                Button {
+                    openSheetAfterOptionalDismiss {
                         showAccountSheet = true
                     }
+                } label: {
+                    Label(
+                        vault.accounts.count > 1
+                            ? "Đổi tài khoản Google (\(vault.accounts.count))"
+                            : "+ Thêm tài khoản Google",
+                        systemImage: "person.2"
+                    )
                 }
 
-                Button("Đăng xuất", role: .destructive) {
-                    Task { await vault.logout() }
+                Button {
+                    PineHaptics.light()
+                    Task { await vault.syncWithCloud(youtube: youtube) }
+                } label: {
+                    HStack {
+                        Label("Đồng bộ ngay", systemImage: "arrow.triangle.2.circlepath")
+                        Spacer()
+                        if vault.isSyncing {
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+                }
+                .disabled(vault.isSyncing)
+
+                Button("Đăng xuất") {
+                    Task { await vault.logoutActiveAccount() }
+                }
+
+                Button("Xóa tài khoản & dữ liệu", role: .destructive) {
+                    showDeleteConfirm = true
                 }
             } else {
-                Text("Đăng nhập bằng Gmail để nhận ngay 10 GB lưu trữ video riêng tư miễn phí.")
+                Text("Đăng nhập bằng Google để đồng bộ video đã thích, lịch sử xem, kênh đăng ký và từ khóa giữa PC và iPhone.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
                 Button {
-                    if showsCloseButton {
-                        dismiss()
-                        Task {
-                            try? await Task.sleep(nanoseconds: 320_000_000)
-                            showAccountSheet = true
-                        }
-                    } else {
+                    openSheetAfterOptionalDismiss {
                         showAccountSheet = true
                     }
                 } label: {
-                    Label("Đăng nhập Gmail", systemImage: "person.badge.key.fill")
+                    Label("+ Thêm tài khoản Google", systemImage: "person.badge.plus")
+                        .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
             }
+
+            if let syncMsg = vault.syncStatusMessage, !syncMsg.isEmpty {
+                Text(syncMsg)
+                    .font(.caption)
+                    .foregroundStyle(PineTheme.emerald)
+            }
+
+            if let errMsg = vault.errorMessage, !errMsg.isEmpty {
+                Text(errMsg)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+        } header: {
+            Text("Tài khoản Google & Đồng bộ")
         }
     }
 
@@ -168,7 +189,7 @@ struct UnifiedSettingsView: View {
                         .foregroundStyle(.white)
                     Text("1. Bấm \"Bật chặn quảng cáo\" rồi chọn Cho phép trên Safari.")
                     Text("2. Mở Cài đặt iPhone → Đã tải về hồ sơ → Cài đặt.")
-                    Text("3. Vào Cài đặt chung → VPN & Quản lý thiết bị → DNS → chọn PineShield.")
+                    Text("3. Vào Cài đặt chung → VPN & Quản lý thiết bị → chọn PineShield.")
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -186,144 +207,158 @@ struct UnifiedSettingsView: View {
         }
     }
 
-    private var offlineStorageSection: some View {
+    private var assistantSection: some View {
         Section {
-            HStack(spacing: 12) {
-                Text("Dung lượng đã tải")
+            Button {
+                openSheetAfterOptionalDismiss {
+                    showAssistantSheet = true
+                }
+            } label: {
+                HStack {
+                    Label("Mở Trợ lý thông minh", systemImage: "sparkles")
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Text("Trợ lý mặc định được thu gọn để không che màn hình khi bạn xem video.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } header: {
+            Text("Trợ lý")
+        }
+    }
+
+    private var storageAndUpdateSection: some View {
+        Section {
+            HStack {
+                Text("Phiên bản")
                 Spacer()
-                Text("\(offlineStore.offlineVideos.count) video · \(VaultService.formatBytes(offlineStore.totalOfflineBytes))")
+                Text(vault.currentAppVersionString)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+            }
+
+            HStack(spacing: 12) {
+                Text("Dung lượng đệm & Offline")
+                Spacer()
+                Text(VaultService.formatBytes(storageBytes))
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+
+            Button {
+                PineHaptics.light()
+                Task {
+                    await vault.clearCache(youtube: youtube)
+                    storageBytes = vault.calculateTotalStorageBytes()
+                    cacheNotice = "Đã dọn bộ nhớ đệm, vẫn giữ nguyên đăng nhập."
+                }
+            } label: {
+                Label("Dọn bộ nhớ đệm", systemImage: "trash")
             }
 
             if !offlineStore.offlineVideos.isEmpty {
-                Button("Xóa toàn bộ video Offline", role: .destructive) {
+                Button("Xóa toàn bộ video Offline (\(offlineStore.offlineVideos.count))", role: .destructive) {
                     offlineStore.clearAllOffline()
+                    storageBytes = vault.calculateTotalStorageBytes()
                 }
             }
+
+            Button {
+                PineHaptics.light()
+                Task { await vault.checkForAppUpdate() }
+            } label: {
+                HStack {
+                    Label("Kiểm tra cập nhật", systemImage: "arrow.down.app")
+                    Spacer()
+                    if vault.isCheckingUpdate {
+                        ProgressView().controlSize(.small)
+                    }
+                }
+            }
+            .disabled(vault.isCheckingUpdate)
+
+            if let updateMsg = vault.updateStatusMessage, !updateMsg.isEmpty {
+                Text(updateMsg)
+                    .font(.caption)
+                    .foregroundStyle(vault.hasAvailableUpdate ? PineTheme.emerald : .secondary)
+            }
+
+            if vault.hasAvailableUpdate {
+                Button {
+                    openURL(AppConfig.githubReleasesPageURL)
+                } label: {
+                    Label("Mở trang tải bản mới (.ipa)", systemImage: "arrow.up.right.square.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+            }
+
+            if let cacheNotice {
+                Text(cacheNotice)
+                    .font(.caption)
+                    .foregroundStyle(PineTheme.emerald)
+            }
         } header: {
-            Text("Bộ nhớ Offline")
-        } footer: {
-            Text("Video tải Offline nằm trong bộ nhớ riêng của app và phát được ngay khi không có mạng.")
+            Text("Lưu trữ & Cập nhật")
         }
     }
 
     private var advancedConfigurationSection: some View {
         Section {
-            DisclosureGroup("Cấu hình nâng cao", isExpanded: $showAdvancedConfig) {
-                VStack(alignment: .leading, spacing: 10) {
-                    if vault.hasBridgeConfigured {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("Trạm điều phối (Bridge đã nạp sẵn)")
-                                .font(.caption.bold())
-                                .foregroundStyle(.secondary)
-                            Text(vault.bridgeEndpointDisplay)
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(PineTheme.emerald)
-                                .textSelection(.enabled)
-                        }
-                    }
-
-                    Text("Máy chủ Kho Video (PineVault)")
+            DisclosureGroup("Tùy chọn nâng cao", isExpanded: $showAdvancedConfig) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Khóa Trợ lý cá nhân (tùy chọn)")
                         .font(.caption.bold())
                         .foregroundStyle(.secondary)
 
-                    if vault.isConfigured && !vault.isServerOffline {
-                        Text(vault.vaultBaseURL)
-                            .font(.caption)
-                            .foregroundStyle(Color.primary)
-                            .textSelection(.enabled)
-                    } else if vault.hasBridgeConfigured && !vault.useManualServerOverride {
-                        Text(VaultService.pcOfflineMessage)
-                            .font(.caption)
-                            .foregroundStyle(.yellow)
-                            .fixedSize(horizontal: false, vertical: true)
-                    } else {
-                        Text(VaultService.unconfiguredMessage)
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                    }
-
-                    HStack(spacing: 10) {
-                        Button {
-                            Task { await vault.refreshServerFromBridgeAndSync() }
-                        } label: {
-                            Label("Làm mới URL máy chủ", systemImage: "arrow.clockwise")
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(vault.isRefreshingBridge || vault.useManualServerOverride)
-
-                        if vault.isRefreshingBridge || vault.isLoading {
-                            ProgressView()
-                                .controlSize(.small)
-                        }
-                    }
-
-                    if !vault.hasBridgeConfigured && !vault.useManualServerOverride {
-                        Text("BRIDGE_CONFIG_URL trong AppConfig.swift đang trống. Hãy bật Ghi đè URL thủ công để kiểm thử.")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    if let bridgeStatus = vault.bridgeStatusMessage, !bridgeStatus.isEmpty {
-                        Text(bridgeStatus)
-                            .font(.caption2)
-                            .foregroundStyle(vault.isServerOffline ? .yellow : .secondary)
-                    }
-
-                    Toggle("Ghi đè URL thủ công", isOn: $vault.useManualServerOverride)
-                        .onChange(of: vault.useManualServerOverride) { _, isManual in
-                            if !isManual && vault.hasBridgeConfigured {
-                                Task { await vault.refreshServerFromBridgeAndSync() }
-                            }
-                        }
-
-                    if vault.useManualServerOverride {
-                        TextField(
+                    HStack {
+                        SecureField(
                             "",
-                            text: $vault.vaultBaseURL,
-                            prompt: Text(verbatim: "https://...trycloudflare.com").foregroundStyle(Color.secondary)
+                            text: $personalKeyInput,
+                            prompt: Text(vault.hasPersonalGeminiKey ? "Đã lưu an toàn trên máy..." : "Nhập khóa Google AI Studio...").foregroundStyle(Color.secondary)
                         )
-                        .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .foregroundStyle(.white)
 
-                        HStack {
-                            Button("Kết nối & Kiểm tra") {
-                                Task { await vault.connectAndSync() }
-                            }
-                            .buttonStyle(.bordered)
-
-                            if !AppConfig.DEFAULT_VAULT_SERVER_URL.isEmpty {
-                                Button("Mặc định") {
-                                    vault.vaultBaseURL = AppConfig.DEFAULT_VAULT_SERVER_URL
-                                    Task { await vault.connectAndSync() }
-                                }
-                                .buttonStyle(.bordered)
-                            }
+                        Button("Lưu") {
+                            vault.savePersonalGeminiKey(personalKeyInput)
+                            personalKeyInput = ""
                         }
-                    }
-
-                    if let vaultError = vault.errorMessage, !vaultError.isEmpty {
-                        Text(vaultError)
-                            .font(.caption2)
-                            .foregroundStyle(vault.isServerOffline ? .yellow : .red)
+                        .buttonStyle(.bordered)
                     }
                 }
                 .padding(.vertical, 4)
 
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("URL Cloudflare Worker DNS riêng")
+                    Text("Mã ứng dụng Google iOS (tùy chọn)")
+                        .font(.caption.bold())
+                        .foregroundStyle(.secondary)
+
+                    TextField(
+                        "",
+                        text: $vault.customIosClientIdOverride,
+                        prompt: Text(verbatim: "Tự lấy từ máy chủ mặc định...").foregroundStyle(Color.secondary)
+                    )
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .foregroundStyle(.white)
+                }
+                .padding(.vertical, 4)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("URL máy chủ lọc riêng (tùy chọn)")
                         .font(.caption.bold())
                         .foregroundStyle(.secondary)
 
                     TextField(
                         "",
                         text: $customWorkerDNS,
-                        prompt: Text(verbatim: "https://pineshield-doh.ten-ban.workers.dev").foregroundStyle(Color.secondary)
+                        prompt: Text(verbatim: "https://...workers.dev").foregroundStyle(Color.secondary)
                     )
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)
@@ -334,7 +369,7 @@ struct UnifiedSettingsView: View {
                         Button {
                             openURL(workerProfileURL)
                         } label: {
-                            Label("Cài hồ sơ Worker trên Safari", systemImage: "arrow.up.right.square")
+                            Label("Cài hồ sơ riêng trên Safari", systemImage: "arrow.up.right.square")
                         }
                         .font(.caption.bold())
                     }
@@ -342,25 +377,33 @@ struct UnifiedSettingsView: View {
                 .padding(.vertical, 4)
 
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("YouTube Data API v3 Key")
+                    Text("Khóa tìm kiếm YouTube cá nhân (tùy chọn)")
                         .font(.caption.bold())
                         .foregroundStyle(.secondary)
 
                     SecureField(
                         "",
                         text: $youtube.apiKey,
-                        prompt: Text(verbatim: "AIzaSy...").foregroundStyle(Color.secondary)
+                        prompt: Text(verbatim: "Không bắt buộc...").foregroundStyle(Color.secondary)
                     )
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .foregroundStyle(.white)
-
-                    Text("Tùy chọn: Trang chủ đã tự đề xuất video; thêm API Key nếu muốn dùng hạn mức Google Data API riêng.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
                 }
                 .padding(.vertical, 4)
             }
+        }
+    }
+
+    private func openSheetAfterOptionalDismiss(_ action: @escaping () -> Void) {
+        if showsCloseButton {
+            dismiss()
+            Task {
+                try? await Task.sleep(nanoseconds: 320_000_000)
+                action()
+            }
+        } else {
+            action()
         }
     }
 

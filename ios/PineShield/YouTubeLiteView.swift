@@ -22,10 +22,34 @@ enum PineHaptics {
     }
 }
 
+@MainActor
+final class AvatarImageCache {
+    static let shared = AvatarImageCache()
+    private let cache = NSCache<NSString, UIImage>()
+
+    private init() {
+        cache.countLimit = 120
+    }
+
+    func image(for urlString: String) -> UIImage? {
+        cache.object(forKey: urlString as NSString)
+    }
+
+    func store(_ image: UIImage, for urlString: String) {
+        cache.setObject(image, forKey: urlString as NSString)
+    }
+
+    func clear() {
+        cache.removeAllObjects()
+    }
+}
+
 struct ChannelAvatarView: View {
     let name: String
     var size: CGFloat = 38
     var imageURL: String? = nil
+
+    @State private var loadedImage: UIImage?
 
     private static let palette: [(Color, Color)] = [
         (Color(red: 0.92, green: 0.25, blue: 0.35), Color(red: 0.65, green: 0.10, blue: 0.28)),
@@ -46,6 +70,16 @@ struct ChannelAvatarView: View {
         return String(first).uppercased()
     }
 
+    private var sanitizedURL: String? {
+        guard let raw = imageURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let url = URL(string: raw),
+              url.scheme?.lowercased() == "https" else {
+            return nil
+        }
+        return url.absoluteString
+    }
+
     private var monogramCircle: some View {
         ZStack {
             Circle()
@@ -64,23 +98,40 @@ struct ChannelAvatarView: View {
 
     var body: some View {
         Group {
-            if let imageURL, let url = URL(string: imageURL), !imageURL.isEmpty {
-                AsyncImage(url: url) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image
-                            .resizable()
-                            .scaledToFill()
-                    default:
-                        monogramCircle
-                    }
-                }
+            if let displayImage = loadedImage ?? sanitizedURL.flatMap({ AvatarImageCache.shared.image(for: $0) }) {
+                Image(uiImage: displayImage)
+                    .resizable()
+                    .scaledToFill()
             } else {
                 monogramCircle
             }
         }
         .frame(width: size, height: size)
         .clipShape(Circle())
+        .task(id: sanitizedURL) {
+            guard let targetURL = sanitizedURL else {
+                loadedImage = nil
+                return
+            }
+            if let cached = AvatarImageCache.shared.image(for: targetURL) {
+                loadedImage = cached
+                return
+            }
+            guard let url = URL(string: targetURL) else { return }
+            do {
+                let (data, response) = try await URLSession.shared.data(from: url)
+                guard !Task.isCancelled,
+                      let http = response as? HTTPURLResponse,
+                      (200...299).contains(http.statusCode),
+                      let uiImage = UIImage(data: data) else {
+                    return
+                }
+                AvatarImageCache.shared.store(uiImage, for: targetURL)
+                loadedImage = uiImage
+            } catch {
+                // Keep monogram fallback cleanly.
+            }
+        }
     }
 }
 

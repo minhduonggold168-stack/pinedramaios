@@ -82,10 +82,15 @@ jobs:
         run: |
           export BUILD_NUM="${GITHUB_RUN_NUMBER:-1}"
           python3 - << 'PY'
-          import os, pathlib
+          import os, pathlib, re
           yml_path = pathlib.Path("ios/project.yml")
           text = yml_path.read_text(encoding="utf-8")
-          text = text.replace('CURRENT_PROJECT_VERSION: "1"', f'CURRENT_PROJECT_VERSION: "{os.environ["BUILD_NUM"]}"', 1)
+          text = re.sub(
+              r'CURRENT_PROJECT_VERSION:\s*"[^"]*"',
+              f'CURRENT_PROJECT_VERSION: "{os.environ["BUILD_NUM"]}"',
+              text,
+              count=1,
+          )
           yml_path.write_text(text, encoding="utf-8")
           PY
 
@@ -424,6 +429,7 @@ jobs:
                   assert len(app_plists) == 1, f"Expected 1 app Info.plist in {ipa.name}, found {app_plists}"
                   pl = plistlib.loads(zf.read(app_plists[0]))
                   assert "UILaunchScreen" in pl, f"{ipa.name} missing UILaunchScreen"
+                  assert "UIApplicationSceneManifest" in pl, f"{ipa.name} missing UIApplicationSceneManifest"
                   assert "audio" in pl.get("UIBackgroundModes", []), f"{ipa.name} missing audio background mode"
                   assert "googlegmail" in pl.get("LSApplicationQueriesSchemes", []), f"{ipa.name} missing googlegmail query scheme"
                   schemes = [s for entry in pl.get("CFBundleURLTypes", []) for s in entry.get("CFBundleURLSchemes", [])]
