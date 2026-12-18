@@ -446,15 +446,17 @@ final class VaultService: ObservableObject {
         self.hasPersonalGeminiKey = KeychainTokenStore.loadPersonalGeminiKey()?.isEmpty == false
         self.lastSyncMap = UserDefaults.standard.dictionary(forKey: Keys.lastSyncMap) as? [String: String] ?? [:]
 
+        var loadedAccounts: [CloudGoogleAccount] = []
         if let data = UserDefaults.standard.data(forKey: Keys.accounts),
            let decoded = try? JSONDecoder().decode([CloudGoogleAccount].self, from: data) {
-            self.accounts = decoded
+            loadedAccounts = decoded
         }
+        self.accounts = loadedAccounts
         let savedActiveId = UserDefaults.standard.string(forKey: Keys.activeAccountId)
-        if let savedActiveId, accounts.contains(where: { $0.id == savedActiveId }) {
+        if let savedActiveId, loadedAccounts.contains(where: { $0.id == savedActiveId }) {
             self.activeAccountId = savedActiveId
         } else {
-            self.activeAccountId = accounts.first?.id
+            self.activeAccountId = loadedAccounts.first?.id
         }
 
         let config = URLSessionConfiguration.default
