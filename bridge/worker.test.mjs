@@ -834,4 +834,62 @@ test("POST /auth/google/exchange verifies loopback redirect_uri, injects Cloudfl
   assert.equal(okJson.user.email, "exchuser@gmail.com");
   assert.equal(db.sessions.has(okJson.session_token), false);
   assert.equal(db.sessions.has(await sha256Hex(okJson.session_token)), true);
+
+  // Check /config readiness diagnostic & GOOGLE_CLIENT_SECRET alias
+  const cfgReady = await (
+    await handleRequest(new Request("https://bridge.example/config"), env, { fetchImpl })
+  ).json();
+  assert.equal(cfgReady.oauth_exchange_ready, true);
+  assert.equal(cfgReady.google_client_ids_count, 1);
+
+  const aliasEnv = {
+    DB: new MockD1Database(),
+    GOOGLE_CLIENT_IDS: "desktop-client-id.apps.googleusercontent.com",
+    GOOGLE_CLIENT_SECRET: "alias-desktop-secret",
+  };
+  const aliasRes = await handleRequest(
+    new Request("https://bridge.example/auth/google/exchange", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        code: "auth-code-123",
+        code_verifier: "verifier-xyz",
+        redirect_uri: "http://127.0.0.1:43210/callback",
+      }),
+    }),
+    aliasEnv,
+    { fetchImpl }
+  );
+  assert.equal(aliasRes.status, 200);
+  assert.equal(seenSecretInGooglePost, "alias-desktop-secret");
+
+  // Clear message when both secrets missing on Worker
+  const noSecretEnv = {
+    DB: new MockD1Database(),
+    GOOGLE_CLIENT_IDS: "desktop-client-id.apps.googleusercontent.com",
+  };
+  const noSecretFetch = async (url) => {
+    if (String(url).includes("oauth2/v3/certs")) {
+      return new Response(JSON.stringify({ keys: [rsa.publicJwk] }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ error: "invalid_request", error_description: "client_secret is missing." }), {
+      status: 400,
+    });
+  };
+  const missingSecRes = await handleRequest(
+    new Request("https://bridge.example/auth/google/exchange", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        code: "auth-code-123",
+        code_verifier: "verifier-xyz",
+        redirect_uri: "http://127.0.0.1:43210/callback",
+      }),
+    }),
+    noSecretEnv,
+    { fetchImpl: noSecretFetch }
+  );
+  assert.equal(missingSecRes.status, 500);
+  const missingJson = await missingSecRes.json();
+  assert.equal(missingJson.code, "worker_client_secret_missing");
 });

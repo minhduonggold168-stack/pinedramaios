@@ -419,7 +419,7 @@
             <button id="clearCacheBtn">Dọn bộ nhớ đệm</button>
           </div>
           <div class="row-between" style="padding-top: 8px; border-top: 1px solid var(--border-subtle);">
-            <span id="appVersionLabel" class="muted">Phiên bản 1.0.1</span>
+            <span id="appVersionLabel" class="muted">Phiên bản 1.0.2</span>
             <button id="checkUpdatesBtn">Kiểm tra cập nhật</button>
           </div>
         </div>
@@ -431,14 +431,14 @@
           <div>
             <label class="muted">Mã ứng dụng Google (Desktop)</label>
             <div class="row" style="margin-top:4px;">
-              <input id="setGoogleClientId" class="flex-input" type="text" spellcheck="false" placeholder="Dán mã ứng dụng Google nếu muốn dùng mã riêng..." />
+              <input id="setGoogleClientId" class="flex-input" type="text" spellcheck="false" placeholder="Đang dùng mã tích hợp sẵn (để trống nếu không đổi)..." />
               <button id="saveGoogleClientBtn">Lưu</button>
             </div>
           </div>
           <div>
             <label class="muted">Mã phụ trợ Google (nếu có)</label>
             <div class="row" style="margin-top:4px;">
-              <input id="setGoogleClientSecret" class="flex-input" type="password" placeholder="Chỉ nhập nếu dùng ứng dụng Google riêng..." />
+              <input id="setGoogleClientSecret" class="flex-input" type="password" placeholder="Chỉ nhập nếu dùng mã ứng dụng Google riêng..." />
               <button id="saveGoogleSecretBtn">Lưu</button>
             </div>
           </div>
@@ -487,7 +487,7 @@
       </div>
       <div class="row">
         <button id="openGeminiWebBtn" title="Mở Gemini Web" style="font-size:11px; padding:4px 8px;">Gemini Web</button>
-        <button id="pinDrawerBtn" class="icon-btn" title="Ghim ngăn">📌</button>
+        <button id="pinDrawerBtn" class="icon-btn" aria-pressed="false" style="opacity: 0.6;" title="Ghim ngăn">📌</button>
         <button id="closeDrawerBtn" class="icon-btn" title="Đóng (Esc)">×</button>
       </div>
     </div>

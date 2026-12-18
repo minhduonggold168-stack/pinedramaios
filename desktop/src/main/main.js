@@ -1000,6 +1000,12 @@ function registerIpcHandlers() {
     return { ok: true, hasKey: accountStore.hasPersonalGeminiKey() };
   });
 
+  ipcMain.handle("settings:set-google-secret", (_ev, rawSecret) => {
+    accountStore.setGoogleClientSecret(rawSecret);
+    emitStateUpdate();
+    return { ok: true, hasSecret: Boolean(accountStore.getEffectiveGoogleClientSecret()) };
+  });
+
   ipcMain.handle("dialog:pick-dir", async () => {
     const res = await dialog.showOpenDialog(mainWindow, { properties: ["openDirectory"] });
     return res.canceled ? "" : res.filePaths[0] || "";

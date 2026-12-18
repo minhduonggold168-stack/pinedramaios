@@ -691,11 +691,15 @@ body.update-banner-open .ai-drawer { top: 82px; }
   flex-direction: column;
   z-index: 35;
   transform: translateX(100%);
-  transition: transform 0.18s ease;
+  visibility: hidden;
+  pointer-events: none;
+  transition: transform 0.18s ease, visibility 0.18s ease;
 }
 
 .ai-drawer.open {
   transform: translateX(0);
+  visibility: visible;
+  pointer-events: auto;
 }
 
 .drawer-header {

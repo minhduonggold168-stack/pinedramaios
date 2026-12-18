@@ -55,6 +55,7 @@ function defaultAppSettings() {
     whisperBinaryPath: "",
     whisperModelPath: "",
     encryptedPersonalGeminiKey: "",
+    encryptedGoogleClientSecret: "",
     downloadsIndex: [],
   };
 }
@@ -292,24 +293,57 @@ class AccountStore {
     return override || GOOGLE_DESKTOP_CLIENT_ID;
   }
 
+  hasCustomGoogleClientId() {
+    const override = String(this.state.settings.googleClientIdOverride || "").trim();
+    return Boolean(override && override !== GOOGLE_DESKTOP_CLIENT_ID);
+  }
+
+  setGoogleClientSecret(rawSecret) {
+    const clean = String(rawSecret || "").trim();
+    this.state.settings.encryptedGoogleClientSecret = this.encryptSecret("google_client_secret", clean);
+    delete this.state.settings.googleClientSecretOverride;
+    this.save();
+  }
+
   getEffectiveGoogleClientSecret() {
+    const encrypted = this.decryptSecret(
+      "google_client_secret",
+      this.state.settings.encryptedGoogleClientSecret
+    );
+    if (encrypted) {
+      return encrypted;
+    }
     return String(this.state.settings.googleClientSecretOverride || "").trim();
   }
 
   updateSettings(patch = {}) {
     const safePatch = { ...patch };
     delete safePatch.encryptedPersonalGeminiKey;
+    delete safePatch.encryptedGoogleClientSecret;
+    if (typeof safePatch.googleClientSecretOverride === "string") {
+      this.state.settings.encryptedGoogleClientSecret = this.encryptSecret(
+        "google_client_secret",
+        safePatch.googleClientSecretOverride.trim()
+      );
+      delete safePatch.googleClientSecretOverride;
+    }
     this.state.settings = { ...this.state.settings, ...safePatch };
     this.save();
     return this.getPublicSettings();
   }
 
   getPublicSettings() {
-    const { encryptedPersonalGeminiKey, googleClientSecretOverride, ...rest } = this.state.settings;
+    const {
+      encryptedPersonalGeminiKey,
+      encryptedGoogleClientSecret,
+      googleClientSecretOverride,
+      ...rest
+    } = this.state.settings;
     return {
       ...rest,
       hasPersonalGeminiKey: Boolean(this.getPersonalGeminiKey()),
-      hasGoogleClientSecret: Boolean(googleClientSecretOverride),
+      hasGoogleClientSecret: Boolean(this.getEffectiveGoogleClientSecret()),
+      hasCustomGoogleClientId: this.hasCustomGoogleClientId(),
       effectiveGoogleClientId: this.getEffectiveGoogleClientId(),
     };
   }

@@ -1,7 +1,6 @@
 const crypto = require("node:crypto");
 const http = require("node:http");
 const os = require("node:os");
-const { BrowserWindow } = require("electron");
 const {
   BRIDGE_BASE_URL,
   isGoogleClientConfigured,
@@ -27,30 +26,45 @@ class AuthSyncService {
     this.accountStore = accountStore;
     this.bridgeUrl = String(options.bridgeUrl || BRIDGE_BASE_URL).replace(/\/+$/, "");
     this.fetchImpl = options.fetchImpl || fetch;
+    this.oauthPopupRunner = options.oauthPopupRunner || null;
   }
 
   async startGoogleSignIn(parentWindow = null) {
     const clientId = this.accountStore.getEffectiveGoogleClientId();
     if (!isGoogleClientConfigured(clientId)) {
       throw new Error(
-        "Chưa điền mã ứng dụng Google. Hãy mở Cài đặt → Tài khoản Google để nhập hoặc cấu hình sẵn."
+        "Chưa điền mã ứng dụng Google. Hãy mở Cài đặt → Tùy chọn nâng cao để nhập mã ứng dụng."
       );
     }
-    const clientSecret = this.accountStore.getEffectiveGoogleClientSecret();
+    const isCustomClient =
+      typeof this.accountStore.hasCustomGoogleClientId === "function"
+        ? this.accountStore.hasCustomGoogleClientId()
+        : false;
+    const localSecret = this.accountStore.getEffectiveGoogleClientSecret();
+
+    // Fail fast BEFORE opening Google OAuth window if user entered a custom local Client ID without a secret
+    if (isCustomClient && !localSecret) {
+      throw new Error(
+        "Bạn đang dùng mã ứng dụng Google riêng nhưng chưa lưu Mã phụ trợ Google. Hãy nhập Mã phụ trợ trong Cài đặt → Tùy chọn nâng cao rồi thử lại."
+      );
+    }
+
     const { verifier, challenge, state } = createPkcePair();
 
-    const callbackData = await this.runLoopbackOAuthPopup({
-      clientId,
-      challenge,
-      state,
-      parentWindow,
-    });
+    const callbackData = this.oauthPopupRunner
+      ? await this.oauthPopupRunner({ clientId, challenge, state, parentWindow })
+      : await this.runLoopbackOAuthPopup({
+          clientId,
+          challenge,
+          state,
+          parentWindow,
+        });
 
     const deviceName = os.hostname() || "PinePlay PC";
     let bridgeJson = null;
 
-    // Prefer Worker-side /auth/google/exchange so end users never need a local Client Secret
-    if (!clientSecret) {
+    // Default flow (built-in public Client ID): always exchange via Cloudflare Worker /auth/google/exchange
+    if (!isCustomClient) {
       const exchRes = await this.fetchImpl(`${this.bridgeUrl}/auth/google/exchange`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -64,13 +78,15 @@ class AuthSyncService {
       });
       if (exchRes.ok) {
         bridgeJson = await exchRes.json();
-      } else if (exchRes.status !== 404 && exchRes.status !== 405) {
+      } else {
         const errJson = await exchRes.json().catch(() => ({}));
-        throw new Error(errJson.error || `Không thể đăng nhập Google (mã ${exchRes.status})`);
+        if (!localSecret && exchRes.status !== 404 && exchRes.status !== 405) {
+          throw new Error(errJson.error || `Không thể đăng nhập Google (mã ${exchRes.status})`);
+        }
       }
     }
 
-    // Fallback when user supplied custom local Client Secret or Worker is older
+    // Fallback when using a custom local Client ID or when user saved a local backup secret
     if (!bridgeJson) {
       const tokenParams = new URLSearchParams({
         code: callbackData.code,
@@ -79,8 +95,8 @@ class AuthSyncService {
         redirect_uri: callbackData.redirectUri,
         grant_type: "authorization_code",
       });
-      if (clientSecret) {
-        tokenParams.set("client_secret", clientSecret);
+      if (localSecret) {
+        tokenParams.set("client_secret", localSecret);
       }
 
       const googleTokenRes = await this.fetchImpl("https://oauth2.googleapis.com/token", {
@@ -199,6 +215,7 @@ class AuthSyncService {
       });
 
       server.listen(0, "127.0.0.1", () => {
+        const { BrowserWindow } = require("electron");
         const address = server.address();
         const port = typeof address === "object" && address ? address.port : 0;
         const redirectUri = `http://127.0.0.1:${port}/callback`;

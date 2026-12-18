@@ -1052,11 +1052,14 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
             scan_js_delimiters(js_file)
 
         pkg = json.loads((desktop_root / "package.json").read_text(encoding="utf-8"))
+        self.assertEqual(pkg["version"], "1.0.2")
         self.assertTrue(pkg["build"]["nsis"]["oneClick"])
         self.assertFalse(pkg["build"]["nsis"]["perMachine"])
         self.assertFalse(pkg["build"]["nsis"]["allowToChangeInstallationDirectory"])
         self.assertFalse(pkg["build"]["nsis"]["deleteAppDataOnUninstall"])
         self.assertIn("electron-updater", pkg["dependencies"])
+        app_cfg_js = (desktop_root / "src" / "config" / "app-config.js").read_text(encoding="utf-8")
+        self.assertIn("741435256696-0mjedr8usr00cfjrf97ee87t3le3llrs.apps.googleusercontent.com", app_cfg_js)
 
         forbidden_patterns = [
             re.compile(r"\belectron\b", re.IGNORECASE),

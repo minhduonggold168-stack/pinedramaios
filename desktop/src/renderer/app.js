@@ -268,6 +268,9 @@
     $("setWhisperBin").value = s.whisperBinaryPath || "";
     $("setWhisperModel").value = s.whisperModelPath || "";
     $("setGoogleClientId").value = s.googleClientIdOverride || "";
+    $("setGoogleClientSecret").placeholder = s.hasGoogleClientSecret
+      ? "Đã lưu mã phụ trợ cục bộ (nhập mới để thay đổi, để trống để xóa)..."
+      : "Chỉ nhập nếu dùng mã ứng dụng Google riêng...";
     $("setGeminiKey").placeholder = s.hasPersonalGeminiKey
       ? "Đã lưu khóa cá nhân (nhập mới để thay đổi)..."
       : "Nhập khóa Google AI Studio cá nhân...";
@@ -773,6 +776,7 @@
     $("pinDrawerBtn").addEventListener("click", () => {
       state.drawerPinned = !state.drawerPinned;
       $("pinDrawerBtn").style.opacity = state.drawerPinned ? "1" : "0.6";
+      $("pinDrawerBtn").setAttribute("aria-pressed", state.drawerPinned ? "true" : "false");
       showToast(state.drawerPinned ? "Đã ghim ngăn trợ lý." : "Đã bỏ ghim.");
     });
     $("openGeminiWebBtn").addEventListener("click", () => navigate("gemini"));
@@ -1041,10 +1045,11 @@
       window.pineplay.updateSettings({ googleClientIdOverride: $("setGoogleClientId").value.trim() });
       showToast("Đã lưu mã ứng dụng Google.");
     });
-    $("saveGoogleSecretBtn").addEventListener("click", () => {
-      window.pineplay.updateSettings({ googleClientSecretOverride: $("setGoogleClientSecret").value.trim() });
+    $("saveGoogleSecretBtn").addEventListener("click", async () => {
+      const secretVal = $("setGoogleClientSecret").value.trim();
+      await window.pineplay.setGoogleClientSecret(secretVal);
       $("setGoogleClientSecret").value = "";
-      showToast("Đã lưu mã phụ trợ.");
+      showToast(secretVal ? "Đã mã hóa và lưu mã phụ trợ cục bộ." : "Đã xóa mã phụ trợ cục bộ.");
     });
     $("setAiMode").addEventListener("change", (e) => {
       $("drawerModeSelect").value = e.target.value;
@@ -1237,9 +1242,12 @@
       }
       state.drawerOpen = false;
       state.drawerPinned = false;
+      $("pinDrawerBtn").style.opacity = "0.6";
+      $("pinDrawerBtn").setAttribute("aria-pressed", "false");
       $("aiDrawer").classList.remove("open");
       setDrawerContent("");
       updateSidebarNavActive();
+      syncOverlayToMain();
       renderAccountHeaderAndList();
       applySettingsToInputs();
       updateUnreadBadges();

@@ -26,6 +26,7 @@ contextBridge.exposeInMainWorld("pineplay", {
   checkForUpdates: () => ipcRenderer.invoke("app:check-updates"),
   installUpdate: () => ipcRenderer.invoke("app:install-update"),
   setPersonalGeminiKey: (key) => ipcRenderer.invoke("settings:set-gemini-key", key),
+  setGoogleClientSecret: (secret) => ipcRenderer.invoke("settings:set-google-secret", secret),
   pickDirectory: () => ipcRenderer.invoke("dialog:pick-dir"),
   pickFile: (filters) => ipcRenderer.invoke("dialog:pick-file", filters),
   openFolder: (folderKey) => ipcRenderer.invoke("app:open-folder", folderKey),

@@ -33,6 +33,8 @@ const {
   shouldDisableHardwareAcceleration,
   recordGpuCrashAndShouldRelaunch,
 } = require(path.join(SRC_ROOT, "main", "startup-guard.js"));
+const { GOOGLE_DESKTOP_CLIENT_ID } = require(path.join(SRC_ROOT, "config", "app-config.js"));
+const { AuthSyncService } = require(path.join(SRC_ROOT, "main", "auth-sync.js"));
 
 function walkFiles(dir, extFilter) {
   const out = [];
@@ -331,6 +333,11 @@ test("startup-guard logging, GPU compat fallback, and main.js BrowserWindow regr
 
 test("one-click NSIS packaging, auto-updater, Worker exchange, and Settings/UI polish checks", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(DESKTOP_ROOT, "package.json"), "utf8"));
+  assert.equal(pkg.version, "1.0.2");
+  assert.equal(
+    GOOGLE_DESKTOP_CLIENT_ID,
+    "741435256696-0mjedr8usr00cfjrf97ee87t3le3llrs.apps.googleusercontent.com"
+  );
   assert.equal(pkg.build.nsis.oneClick, true);
   assert.equal(pkg.build.nsis.perMachine, false);
   assert.equal(pkg.build.nsis.allowToChangeInstallationDirectory, false);
@@ -348,6 +355,7 @@ test("one-click NSIS packaging, auto-updater, Worker exchange, and Settings/UI p
   const stylesCss = fs.readFileSync(path.join(RENDERER_ROOT, "styles.css"), "utf8");
   assert.match(stylesCss, /::-webkit-scrollbar-thumb/);
   assert.match(stylesCss, /white-space:\s*nowrap/);
+  assert.match(stylesCss, /visibility:\s*hidden/);
 
   const geminiJs = fs.readFileSync(path.join(SRC_ROOT, "ai", "gemini-client.js"), "utf8");
   assert.match(geminiJs, /rateLimited:\s*true/);
@@ -355,6 +363,67 @@ test("one-click NSIS packaging, auto-updater, Worker exchange, and Settings/UI p
 
   const authSyncJs = fs.readFileSync(path.join(SRC_ROOT, "main", "auth-sync.js"), "utf8");
   assert.match(authSyncJs, /\/auth\/google\/exchange/);
+});
+
+test("AuthSyncService uses Worker exchange without local secret and blocks custom client ID missing secret before OAuth", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pineplay-auth-"));
+  const storageFile = path.join(tmpDir, "state.json");
+  const fakeSafeStorage = {
+    isEncryptionAvailable: () => true,
+    encryptString: (str) => Buffer.from(`ENC(${str})`, "utf8"),
+    decryptString: (buf) => {
+      const s = buf.toString("utf8");
+      return s.startsWith("ENC(") && s.endsWith(")") ? s.slice(4, -1) : s;
+    },
+  };
+
+  try {
+    const store = new AccountStore({ storageFile, secretProvider: fakeSafeStorage });
+
+    // 1. Default built-in Client ID exchanges via Worker /auth/google/exchange with NO local secret
+    let seenExchangeUrl = "";
+    const authSvc = new AuthSyncService(store, {
+      oauthPopupRunner: async () => ({ code: "oauth-code-1", redirectUri: "http://127.0.0.1:44444/callback" }),
+      fetchImpl: async (url) => {
+        const target = String(url);
+        if (target.endsWith("/auth/google/exchange")) {
+          seenExchangeUrl = target;
+          return new Response(
+            JSON.stringify({
+              session_token: "sess-tok-1234567890",
+              expires_at: "2027-03-01T00:00:00Z",
+              user: { id: "u_default", email: "user@gmail.com", name: "User" },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        return new Response(JSON.stringify({ server_time: "2026-12-18T10:00:00Z", items: [] }), { status: 200 });
+      },
+    });
+    const signedIn = await authSvc.startGoogleSignIn();
+    assert.equal(seenExchangeUrl, "https://pineplay-bridge.minhduonggold168.workers.dev/auth/google/exchange");
+    assert.equal(signedIn.email, "user@gmail.com");
+
+    // 2. Custom local Client ID without local secret MUST reject BEFORE opening OAuth popup
+    let popupOpened = false;
+    store.updateSettings({ googleClientIdOverride: "9999-custom.apps.googleusercontent.com" });
+    const customAuthSvc = new AuthSyncService(store, {
+      oauthPopupRunner: async () => {
+        popupOpened = true;
+        return { code: "should-not-run", redirectUri: "http://127.0.0.1:1/callback" };
+      },
+    });
+    await assert.rejects(() => customAuthSvc.startGoogleSignIn(), /Mã phụ trợ Google/i);
+    assert.equal(popupOpened, false);
+
+    // 3. Saving googleClientSecret encrypts it cleanly on disk
+    store.setGoogleClientSecret("custom-secret-demo-value");
+    const diskText = fs.readFileSync(storageFile, "utf8");
+    assert.equal(diskText.includes("custom-secret-demo-value"), false);
+    assert.equal(store.getEffectiveGoogleClientSecret(), "custom-secret-demo-value");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 

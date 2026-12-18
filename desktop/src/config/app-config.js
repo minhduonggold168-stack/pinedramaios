@@ -4,7 +4,7 @@ const path = require("node:path");
 
 const BRIDGE_BASE_URL = "https://pineplay-bridge.minhduonggold168.workers.dev";
 const GOOGLE_DESKTOP_CLIENT_ID_PLACEHOLDER = "DAN_GOOGLE_DESKTOP_CLIENT_ID_VAO_DAY";
-const GOOGLE_DESKTOP_CLIENT_ID = GOOGLE_DESKTOP_CLIENT_ID_PLACEHOLDER;
+const GOOGLE_DESKTOP_CLIENT_ID = "741435256696-0mjedr8usr00cfjrf97ee87t3le3llrs.apps.googleusercontent.com";
 
 const AI_MODELS = {
   fast: "gemini-2.5-flash",

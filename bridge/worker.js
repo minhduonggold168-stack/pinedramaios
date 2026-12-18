@@ -114,6 +114,18 @@ function parseAllowedClientIds(env) {
     .filter(Boolean);
 }
 
+function resolveDesktopClientSecret(env) {
+  if (!env || typeof env !== "object") return "";
+  const primary =
+    typeof env.GOOGLE_DESKTOP_CLIENT_SECRET === "string"
+      ? env.GOOGLE_DESKTOP_CLIENT_SECRET.trim()
+      : "";
+  if (primary) return primary;
+  const alias =
+    typeof env.GOOGLE_CLIENT_SECRET === "string" ? env.GOOGLE_CLIENT_SECRET.trim() : "";
+  return alias;
+}
+
 function parseCacheMaxAgeMs(cacheControlHeader) {
   if (!cacheControlHeader) {
     return JWKS_DEFAULT_TTL_MS;
@@ -519,6 +531,8 @@ export async function handleRequest(request, env = {}, options = {}) {
         cloud_sync: true,
         vault_url: "",
         updated_at: null,
+        oauth_exchange_ready: Boolean(resolveDesktopClientSecret(env)),
+        google_client_ids_count: parseAllowedClientIds(env).length,
         collections: ALLOWED_COLLECTIONS,
       },
       200
@@ -572,10 +586,7 @@ export async function handleRequest(request, env = {}, options = {}) {
       redirect_uri: safeRedirectUri,
       grant_type: "authorization_code",
     });
-    const clientSecret =
-      env && typeof env.GOOGLE_DESKTOP_CLIENT_SECRET === "string"
-        ? env.GOOGLE_DESKTOP_CLIENT_SECRET.trim()
-        : "";
+    const clientSecret = resolveDesktopClientSecret(env);
     if (clientSecret) {
       tokenParams.set("client_secret", clientSecret);
     }
@@ -593,8 +604,20 @@ export async function handleRequest(request, env = {}, options = {}) {
 
     const googleTokenJson = await googleTokenRes.json().catch(() => ({}));
     if (!googleTokenRes.ok || !googleTokenJson.id_token) {
-      const msg = googleTokenJson.error_description || googleTokenJson.error || "Google code exchange failed";
-      return jsonResponse(request, { error: msg }, 401);
+      const rawMsg =
+        googleTokenJson.error_description || googleTokenJson.error || "Google code exchange failed";
+      if (!clientSecret && /client_secret/i.test(String(rawMsg))) {
+        return jsonResponse(
+          request,
+          {
+            error:
+              "Worker thiếu Secret GOOGLE_DESKTOP_CLIENT_SECRET (hãy kiểm tra tên Secret và bấm Deploy lại Worker).",
+            code: "worker_client_secret_missing",
+          },
+          500
+        );
+      }
+      return jsonResponse(request, { error: rawMsg }, 401);
     }
 
     let googleUser;
