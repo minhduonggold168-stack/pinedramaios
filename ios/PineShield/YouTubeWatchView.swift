@@ -1104,7 +1104,7 @@ private struct VideoDetailsSheet: View {
                         )
                         VStack(alignment: .leading, spacing: 2) {
                             Text(item.channelTitle)
-                                .font(.subheadline.semibold())
+                                .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.white)
                             let rel = YouTubeService.formatRelativeTime(item.publishedAt)
                             if let views = item.viewCountText, !views.isEmpty {
