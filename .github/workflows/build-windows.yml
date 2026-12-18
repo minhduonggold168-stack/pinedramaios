@@ -64,7 +64,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $logFile = Join-Path $env:RUNNER_TEMP "electron-builder.log"
-          npx electron-builder --win nsis portable --x64 --publish onTag -c.generateUpdatesFilesForAllChannels=true 2>&1 | Tee-Object -FilePath $logFile
+          npx electron-builder --win nsis portable --x64 --publish never 2>&1 | Tee-Object -FilePath $logFile
           $code = $LASTEXITCODE
           if ($code -ne 0) {
             $tail = Get-Content $logFile -Tail 25 -ErrorAction SilentlyContinue

@@ -18,10 +18,11 @@
     "electron": "^33.2.0",
     "electron-builder": "^25.1.8"
   },
-  "build": {
+    "build": {
     "appId": "com.pineplay.pc",
     "productName": "PinePlay PC",
     "asar": true,
+    "generateUpdatesFilesForAllChannels": true,
     "asarUnpack": [
       "**/ffmpeg-static/**"
     ],
