@@ -56,17 +56,26 @@ async function runSingleSmokePass(exePath, extraArgs = [], label = "default") {
       });
     });
 
+    const startupLogPath = path.join(userDataDir, "startup.log");
+    const startupLogTail = fs.existsSync(startupLogPath)
+      ? fs.readFileSync(startupLogPath, "utf8").split(/\r?\n/).slice(-20).join(" | ")
+      : "missing startup.log";
+
     if (!fs.existsSync(reportPath)) {
       throw new Error(
-        `Missing smoke report at ${reportPath} (exit=${exitResult.code}). stderr=${exitResult.stderr}`
+        `Missing smoke report [${label}] (exit=${exitResult.code}). stderr=${exitResult.stderr} log=${startupLogTail}`
       );
     }
 
     const report = JSON.parse(fs.readFileSync(reportPath, "utf8"));
     console.log(`Report [${label}]:`, JSON.stringify(report, null, 2));
 
-    assert.equal(exitResult.code, 0, `Expected exit code 0 for [${label}], got ${exitResult.code}`);
-    assert.equal(report.ok, true, `Smoke report ok!==true for [${label}]`);
+    if (exitResult.code !== 0 || report.ok !== true) {
+      throw new Error(
+        `Smoke test [${label}] failed (exit=${exitResult.code}): ${JSON.stringify(report)} | log=${startupLogTail}`
+      );
+    }
+
     assert.equal(report.visible, true, `Window not visible in [${label}]`);
     assert.ok(report.contentSize[0] >= 780 && report.contentSize[1] >= 540, "Window size too small");
     assert.equal(report.domCheck.hasPreloadApi, true, "window.pineplay missing");
@@ -91,6 +100,7 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error(`::error::${err && err.stack ? err.stack : err}`);
+  console.error(`::error::${err && err.message ? err.message : err}`);
+  if (err && err.stack) console.error(err.stack);
   process.exit(1);
 });
