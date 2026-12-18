@@ -1,5 +1,5 @@
 const path = require("node:path");
-const { BaseWindow, WebContentsView, screen } = require("electron");
+const { BrowserWindow, WebContentsView, screen } = require("electron");
 
 const CONTROL_BAR_HEIGHT = 44;
 const SNAP_THRESHOLD_PX = 36;
@@ -35,7 +35,7 @@ class PipWindowController {
     const x = workArea.x + workArea.width - width - CORNER_MARGIN_PX;
     const y = workArea.y + workArea.height - height - CORNER_MARGIN_PX;
 
-    this.pipWin = new BaseWindow({
+    this.pipWin = new BrowserWindow({
       width,
       height,
       minWidth: 300,

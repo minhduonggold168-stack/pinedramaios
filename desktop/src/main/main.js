@@ -360,7 +360,7 @@ function getOrCreatePlatformView(platformId) {
     view.webContents.loadURL("about:blank").catch(() => null);
   }
 
-  platformViews.set(platformId, { view, partition: expectedPartition });
+  platformViews.set(platformId, { view, partition: expectedPartition, visible: false });
   viewLastUsedAt.set(platformId, Date.now());
   return view;
 }
@@ -398,8 +398,10 @@ function layoutViews() {
         height: availHeight,
       });
       view.setVisible(true);
+      entry.visible = true;
     } else {
       view.setVisible(false);
+      entry.visible = false;
     }
   }
 }
@@ -1212,7 +1214,7 @@ async function runSmokeVerification() {
 
     const ytEntry = platformViews.get("youtube");
     const ytBounds = ytEntry ? ytEntry.view.getBounds() : null;
-    const ytVisible = ytEntry ? ytEntry.view.getVisible() : false;
+    const ytVisible = Boolean(ytEntry && ytEntry.visible);
 
     const allDomValid = Object.values(domCheck.rects).every((r) => r.exists && r.width > 0 && r.height > 0);
     const report = {
