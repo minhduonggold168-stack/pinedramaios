@@ -59,6 +59,7 @@ final class VaultPlaybackManager: ObservableObject {
     @Published var sleepRemainingSeconds: Int = 0
 
     weak var activeYouTubeController: YouTubePlayerController?
+    weak var activeYouTubeWebController: YouTubeWebSessionController?
 
     private var timeObserverToken: Any?
     private var endObserver: NSObjectProtocol?
@@ -275,8 +276,12 @@ final class VaultPlaybackManager: ObservableObject {
         currentTime = 0
         duration = 0
         setSleepTimer(minutes: 0)
-        if activeYouTubeController == nil {
-            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        if activeYouTubeController == nil || (activeYouTubeController?.currentVideoID.isEmpty ?? true) {
+            if let ytWeb = activeYouTubeWebController, !ytWeb.currentVideoTitle.isEmpty || ytWeb.isPlaying {
+                ytWeb.updateNowPlayingInfo(force: true)
+            } else {
+                MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            }
         } else {
             activeYouTubeController?.updateNowPlayingInfo(force: true)
         }
@@ -540,8 +545,10 @@ final class VaultPlaybackManager: ObservableObject {
                 guard let self else { return }
                 if self.currentEntry != nil {
                     self.play()
+                } else if let yt = self.activeYouTubeController, !yt.currentVideoID.isEmpty {
+                    yt.play()
                 } else {
-                    self.activeYouTubeController?.play()
+                    self.activeYouTubeWebController?.play()
                 }
             }
             return .success
@@ -553,8 +560,10 @@ final class VaultPlaybackManager: ObservableObject {
                 guard let self else { return }
                 if self.currentEntry != nil {
                     self.pause()
+                } else if let yt = self.activeYouTubeController, !yt.currentVideoID.isEmpty {
+                    yt.pause()
                 } else {
-                    self.activeYouTubeController?.pause()
+                    self.activeYouTubeWebController?.pause()
                 }
             }
             return .success
@@ -566,8 +575,10 @@ final class VaultPlaybackManager: ObservableObject {
                 guard let self else { return }
                 if self.currentEntry != nil {
                     self.togglePlayPause()
+                } else if let yt = self.activeYouTubeController, !yt.currentVideoID.isEmpty {
+                    yt.togglePlayPause()
                 } else {
-                    self.activeYouTubeController?.togglePlayPause()
+                    self.activeYouTubeWebController?.togglePlayPause()
                 }
             }
             return .success
@@ -579,8 +590,8 @@ final class VaultPlaybackManager: ObservableObject {
                 guard let self else { return }
                 if self.currentEntry != nil {
                     self.nextTrack()
-                } else {
-                    self.activeYouTubeController?.onNextTrack?()
+                } else if let yt = self.activeYouTubeController, !yt.currentVideoID.isEmpty {
+                    yt.onNextTrack?()
                 }
             }
             return .success
@@ -592,8 +603,8 @@ final class VaultPlaybackManager: ObservableObject {
                 guard let self else { return }
                 if self.currentEntry != nil {
                     self.previousTrack()
-                } else {
-                    self.activeYouTubeController?.onPreviousTrack?()
+                } else if let yt = self.activeYouTubeController, !yt.currentVideoID.isEmpty {
+                    yt.onPreviousTrack?()
                 }
             }
             return .success
@@ -607,8 +618,10 @@ final class VaultPlaybackManager: ObservableObject {
                 guard let self else { return }
                 if self.currentEntry != nil {
                     self.skip(by: interval)
+                } else if let yt = self.activeYouTubeController, !yt.currentVideoID.isEmpty {
+                    yt.seekBy(interval)
                 } else {
-                    self.activeYouTubeController?.seekBy(interval)
+                    self.activeYouTubeWebController?.seekBy(interval)
                 }
             }
             return .success
@@ -622,8 +635,10 @@ final class VaultPlaybackManager: ObservableObject {
                 guard let self else { return }
                 if self.currentEntry != nil {
                     self.skip(by: -interval)
+                } else if let yt = self.activeYouTubeController, !yt.currentVideoID.isEmpty {
+                    yt.seekBy(-interval)
                 } else {
-                    self.activeYouTubeController?.seekBy(-interval)
+                    self.activeYouTubeWebController?.seekBy(-interval)
                 }
             }
             return .success
@@ -639,8 +654,10 @@ final class VaultPlaybackManager: ObservableObject {
                 guard let self else { return }
                 if self.currentEntry != nil {
                     self.seek(to: position)
+                } else if let yt = self.activeYouTubeController, !yt.currentVideoID.isEmpty {
+                    yt.seekTo(position)
                 } else {
-                    self.activeYouTubeController?.seekTo(position)
+                    self.activeYouTubeWebController?.seekTo(position)
                 }
             }
             return .success
@@ -652,14 +669,19 @@ final class VaultPlaybackManager: ObservableObject {
         if currentEntry != nil {
             remoteCenter.nextTrackCommand.isEnabled = hasNext
             remoteCenter.previousTrackCommand.isEnabled = true
+        } else if let yt = activeYouTubeController, !yt.currentVideoID.isEmpty {
+            remoteCenter.nextTrackCommand.isEnabled = yt.canGoNext
+            remoteCenter.previousTrackCommand.isEnabled = yt.canGoPrevious
         } else {
-            remoteCenter.nextTrackCommand.isEnabled = activeYouTubeController?.canGoNext ?? false
-            remoteCenter.previousTrackCommand.isEnabled = activeYouTubeController?.canGoPrevious ?? false
+            remoteCenter.nextTrackCommand.isEnabled = activeYouTubeWebController?.canGoNext ?? false
+            remoteCenter.previousTrackCommand.isEnabled = activeYouTubeWebController?.canGoPrevious ?? false
         }
 
         guard let video = currentVideo else {
-            if let yt = activeYouTubeController {
+            if let yt = activeYouTubeController, !yt.currentVideoID.isEmpty {
                 yt.updateNowPlayingInfo(force: true)
+            } else if let ytWeb = activeYouTubeWebController, !ytWeb.currentVideoTitle.isEmpty || ytWeb.isPlaying {
+                ytWeb.updateNowPlayingInfo(force: true)
             } else {
                 MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
             }

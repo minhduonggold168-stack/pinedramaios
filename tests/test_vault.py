@@ -663,6 +663,7 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
             "ios/PineShield/YouTubeService.swift",
             "ios/PineShield/YouTubeStreamExtractor.swift",
             "ios/PineShield/YouTubeEmbedPlayerView.swift",
+            "ios/PineShield/YouTubeWebBrowserView.swift",
             "ios/PineShield/YouTubeWatchView.swift",
             "ios/PineShield/YouTubeLiteView.swift",
             "ios/PineShield/TikTokTabView.swift",
@@ -700,12 +701,36 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
             self.assertIn(sym, vault_svc)
 
         vault_view = (REPO_ROOT / "ios" / "PineShield" / "VaultView.swift").read_text(encoding="utf-8")
-        for sym in ("AccountSetupSheet", "PineAssistantSheet", "Đồng bộ ngay", "Xóa tài khoản & dữ liệu", "Kết nối kênh YouTube"):
+        for sym in ("AccountSetupSheet", "PineAssistantSheet", "Đồng bộ ngay", "Xóa tài khoản & dữ liệu"):
             self.assertIn(sym, vault_view)
 
         playback_mgr = (REPO_ROOT / "ios" / "PineShield" / "VaultPlaybackManager.swift").read_text(encoding="utf-8")
-        for sym in ("MPNowPlayingInfoCenter", "MPRemoteCommandCenter", "AVAudioSession", "playImmediately(atRate:", "activeYouTubeController"):
+        for sym in (
+            "MPNowPlayingInfoCenter",
+            "MPRemoteCommandCenter",
+            "AVAudioSession",
+            "playImmediately(atRate:",
+            "activeYouTubeController",
+            "activeYouTubeWebController",
+        ):
             self.assertIn(sym, playback_mgr)
+
+        yt_web = (REPO_ROOT / "ios" / "PineShield" / "YouTubeWebBrowserView.swift").read_text(encoding="utf-8")
+        for sym in (
+            "WKWebsiteDataStore.default()",
+            "mobileSafariUserAgent",
+            "UIRefreshControl",
+            "reloadCurrentPage",
+            "handleHomeTabRetapped",
+            "/shorts",
+            "allowsPictureInPictureMediaPlayback = true",
+            "webkitSetPresentationMode",
+            "createWebViewWith",
+            "signOutYouTubeWeb",
+            "__pineYTWebInstalled",
+            "ytm-mealbar-promo-renderer",
+        ):
+            self.assertIn(sym, yt_web)
 
         offline_store = (REPO_ROOT / "ios" / "PineShield" / "OfflineVideoStore.swift").read_text(encoding="utf-8")
         self.assertIn("OfflineVideos", offline_store)
@@ -1001,8 +1026,8 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
         self.assertIn("bridgeConfigURL", app_cfg)
 
         proj_yml = (REPO_ROOT / "ios" / "project.yml").read_text(encoding="utf-8")
-        self.assertIn('MARKETING_VERSION: "1.1.1"', proj_yml)
-        self.assertIn('CURRENT_PROJECT_VERSION: "20"', proj_yml)
+        self.assertIn('MARKETING_VERSION: "1.2.0"', proj_yml)
+        self.assertIn('CURRENT_PROJECT_VERSION: "21"', proj_yml)
 
         lite_plist = (REPO_ROOT / "ios" / "PinePlayLite" / "Info.plist").read_text(encoding="utf-8")
         for key in ("UIApplicationSceneManifest", "UILaunchScreen", "UIImageRespectsSafeAreaInsets"):
@@ -1034,6 +1059,9 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
             "Tùy chọn nâng cao",
             "Dọn bộ nhớ đệm",
             "Kiểm tra cập nhật",
+            "Tài khoản YouTube (xem trực tiếp)",
+            "Đăng nhập / Chuyển kênh YouTube",
+            "Đăng xuất YouTube",
         ):
             self.assertIn(sym, settings_view)
 

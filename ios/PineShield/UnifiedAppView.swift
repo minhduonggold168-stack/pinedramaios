@@ -29,6 +29,7 @@ struct UnifiedAppRootView: View {
     @StateObject private var vault = VaultService()
     @StateObject private var youtube = YouTubeService()
     @StateObject private var ytPlayer = YouTubePlayerController()
+    @StateObject private var ytWeb = YouTubeWebSessionController()
     @ObservedObject private var playback = VaultPlaybackManager.shared
     @ObservedObject private var offlineStore = OfflineVideoStore.shared
 
@@ -55,7 +56,7 @@ struct UnifiedAppRootView: View {
     }
 
     private var scrollBottomInset: CGFloat {
-        112
+        24
             + (playback.currentVideo != nil ? 70 : 0)
             + ((activeYouTubeVideo != nil && isYouTubeMinimized) ? 76 : 0)
     }
@@ -64,57 +65,66 @@ struct UnifiedAppRootView: View {
         ZStack(alignment: .bottom) {
             PineTheme.bg.ignoresSafeArea()
 
-            ZStack {
-                if selectedTab == .home {
-                    UnifiedHomeView(
-                        vault: vault,
-                        youtube: youtube,
-                        selectedCategory: $selectedCategory,
-                        showSearchOverlay: $showSearchOverlay,
+            VStack(spacing: 0) {
+                ZStack {
+                    // Persistent m.youtube.com session kept mounted across all tabs without reloading.
+                    YouTubeWebHomeView(
+                        webController: ytWeb,
                         showSettingsSheet: $showSettingsSheet,
-                        showAssistantSheet: $showAssistantSheet,
-                        showAccountSheet: $showAccountSheet,
-                        videoToAddToPlaylist: $videoToAddToPlaylist,
-                        bottomInset: scrollBottomInset,
-                        onOpenYouTube: openYouTube
-                    )
-                    .transition(.opacity)
-                } else if selectedTab == .library {
-                    UnifiedLibraryView(
-                        vault: vault,
-                        youtube: youtube,
-                        libraryDetail: $libraryDetail,
-                        showSearchOverlay: $showSearchOverlay,
-                        showSettingsSheet: $showSettingsSheet,
-                        showAccountSheet: $showAccountSheet,
-                        showQuickLinkAlert: $showQuickLinkAlert,
-                        showNewPlaylistAlert: $showNewPlaylistAlert,
-                        videoToAddToPlaylist: $videoToAddToPlaylist,
-                        bottomInset: scrollBottomInset,
-                        onOpenYouTube: openYouTube
-                    )
-                    .transition(.opacity)
-                } else if selectedTab == .settings {
-                    UnifiedSettingsView(
-                        vault: vault,
-                        youtube: youtube,
-                        showAccountSheet: $showAccountSheet,
                         showAssistantSheet: $showAssistantSheet
                     )
-                    .transition(.opacity)
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .animation(PineTheme.youtubeSpring, value: selectedTab)
+                    .opacity(selectedTab == .home ? 1 : 0)
+                    .allowsHitTesting(selectedTab == .home)
+                    .accessibilityHidden(selectedTab != .home)
 
-            VStack(spacing: 8) {
-                VaultMiniPlayerBar()
-                FloatingGlassDock(
-                    selectedTab: $selectedTab,
-                    userDisplayName: vault.currentUser?.displayName ?? "PinePlay",
-                    userPictureURL: vault.currentUser?.pictureURL,
-                    isSignedIn: vault.isSignedIn
-                )
+                    if selectedTab == .library {
+                        UnifiedLibraryView(
+                            vault: vault,
+                            youtube: youtube,
+                            ytWeb: ytWeb,
+                            libraryDetail: $libraryDetail,
+                            showSearchOverlay: $showSearchOverlay,
+                            showSettingsSheet: $showSettingsSheet,
+                            showAccountSheet: $showAccountSheet,
+                            showQuickLinkAlert: $showQuickLinkAlert,
+                            showNewPlaylistAlert: $showNewPlaylistAlert,
+                            videoToAddToPlaylist: $videoToAddToPlaylist,
+                            bottomInset: scrollBottomInset,
+                            onOpenYouTube: openYouTube,
+                            onOpenYouTubeWebPath: openYouTubeWebURL,
+                            onOpenYouTubeAuth: openYouTubeSignIn
+                        )
+                        .transition(.opacity)
+                    } else if selectedTab == .settings {
+                        UnifiedSettingsView(
+                            vault: vault,
+                            youtube: youtube,
+                            ytWeb: ytWeb,
+                            showAccountSheet: $showAccountSheet,
+                            showAssistantSheet: $showAssistantSheet,
+                            onOpenYouTubeAuth: openYouTubeSignIn
+                        )
+                        .transition(.opacity)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                VStack(spacing: 6) {
+                    VaultMiniPlayerBar()
+                    FloatingGlassDock(
+                        selectedTab: $selectedTab,
+                        userDisplayName: ytWeb.isYouTubeSignedIn
+                            ? (ytWeb.youtubeAccountLabel ?? vault.currentUser?.displayName ?? "YouTube")
+                            : (vault.currentUser?.displayName ?? "PinePlay"),
+                        userPictureURL: vault.currentUser?.pictureURL,
+                        isSignedIn: ytWeb.isYouTubeSignedIn || vault.isSignedIn,
+                        onRetapHome: {
+                            ytWeb.handleHomeTabRetapped()
+                        }
+                    )
+                }
+                .padding(.top, 6)
+                .background(PineTheme.bg)
             }
 
             YouTubeWatchOverlay(
@@ -130,6 +140,7 @@ struct UnifiedAppRootView: View {
         .onChange(of: playback.isPlaying) { _, isPlaying in
             if isPlaying {
                 ytPlayer.pause()
+                ytWeb.pause()
             }
         }
         .sheet(isPresented: $playback.isSheetPresented) {
@@ -154,10 +165,12 @@ struct UnifiedAppRootView: View {
             UnifiedSettingsView(
                 vault: vault,
                 youtube: youtube,
+                ytWeb: ytWeb,
                 showAccountSheet: $showAccountSheet,
                 showAssistantSheet: $showAssistantSheet,
                 showsCloseButton: true,
-                initialExpandAdvanced: openSettingsWithAdvancedExpanded
+                initialExpandAdvanced: openSettingsWithAdvancedExpanded,
+                onOpenYouTubeAuth: openYouTubeSignIn
             )
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
@@ -168,7 +181,8 @@ struct UnifiedAppRootView: View {
         .sheet(isPresented: $showAssistantSheet) {
             PineAssistantSheet(
                 vault: vault,
-                initialContext: activeYouTubeVideo.map { "\($0.title) - \($0.channelTitle)" } ?? ""
+                initialContext: activeYouTubeVideo.map { "\($0.title) - \($0.channelTitle)" }
+                    ?? (ytWeb.currentVideoTitle.isEmpty ? "" : "\(ytWeb.currentVideoTitle) - \(ytWeb.currentChannelName)")
             )
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
@@ -246,7 +260,7 @@ struct UnifiedAppRootView: View {
             youtube.onSyncItemQueued = { collection, itemId, payload, deleted in
                 vault.queueSyncItem(collection: collection, itemId: itemId, payload: payload, deleted: deleted)
             }
-            await youtube.loadHomeFeed()
+            ytWeb.refreshYouTubeAuthCookies()
             await vault.refreshBridgeConfig(force: false)
             if vault.isSignedIn {
                 await vault.syncWithCloud(youtube: youtube)
@@ -256,12 +270,23 @@ struct UnifiedAppRootView: View {
 
     private func openYouTube(_ item: YouTubeVideoItem) {
         VaultPlaybackManager.shared.pause()
+        ytWeb.pause()
         PineHaptics.light()
         withAnimation(PineTheme.youtubeSpring) {
             isYouTubeMinimized = false
             youtube.recordPlay(item)
             activeYouTubeVideo = item
         }
+    }
+
+    private func openYouTubeWebURL(_ urlString: String) {
+        selectedTab = .home
+        ytWeb.openYouTubePath(urlString)
+    }
+
+    private func openYouTubeSignIn() {
+        selectedTab = .home
+        ytWeb.openYouTubeSignInOrSwitcher()
     }
 }
 
@@ -270,6 +295,7 @@ private struct FloatingGlassDock: View {
     let userDisplayName: String
     var userPictureURL: String? = nil
     let isSignedIn: Bool
+    var onRetapHome: (() -> Void)? = nil
     @Namespace private var tabPillNamespace
 
     var body: some View {
@@ -340,8 +366,12 @@ private struct FloatingGlassDock: View {
         let isActive = selectedTab == tab
         return Button {
             PineHaptics.light()
-            withAnimation(PineTheme.youtubeSpring) {
-                selectedTab = tab
+            if tab == .home && selectedTab == .home {
+                onRetapHome?()
+            } else {
+                withAnimation(PineTheme.youtubeSpring) {
+                    selectedTab = tab
+                }
             }
         } label: {
             VStack(spacing: 3) {
@@ -761,6 +791,7 @@ private struct VaultFeedCard: View {
 struct UnifiedLibraryView: View {
     @ObservedObject var vault: VaultService
     @ObservedObject var youtube: YouTubeService
+    @ObservedObject var ytWeb: YouTubeWebSessionController
     @ObservedObject private var playback = VaultPlaybackManager.shared
     @ObservedObject private var offlineStore = OfflineVideoStore.shared
 
@@ -773,25 +804,32 @@ struct UnifiedLibraryView: View {
     @Binding var videoToAddToPlaylist: YouTubeVideoItem?
     var bottomInset: CGFloat = 105
     let onOpenYouTube: (YouTubeVideoItem) -> Void
+    var onOpenYouTubeWebPath: ((String) -> Void)? = nil
+    var onOpenYouTubeAuth: (() -> Void)? = nil
 
     private var profileTitle: String {
-        if let ytTitle = vault.youtubeChannel?.title, !ytTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return ytTitle
+        if ytWeb.isYouTubeSignedIn,
+           let ytLabel = ytWeb.youtubeAccountLabel,
+           !ytLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return ytLabel
         }
         if let name = vault.currentUser?.displayName, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return name
         }
-        return "PinePlay"
+        return ytWeb.isYouTubeSignedIn ? "Tài khoản YouTube" : "PinePlay"
     }
 
     private var profileSubtitle: String {
-        if let user = vault.currentUser {
-            if let handle = vault.youtubeChannel?.customUrl ?? user.channelHandle, !handle.isEmpty {
-                return "\(handle) · \(user.email)"
+        if ytWeb.isYouTubeSignedIn {
+            if let email = vault.currentUser?.email, !email.isEmpty {
+                return "Đã đăng nhập YouTube · \(email)"
             }
-            return user.email
+            return "Đã đăng nhập YouTube trực tiếp · 0% QC"
         }
-        return "Chế độ khách · 0% QC"
+        if let user = vault.currentUser {
+            return "Đồng bộ PinePlay · \(user.email)"
+        }
+        return "Chưa đăng nhập YouTube · 0% QC"
     }
 
     var body: some View {
@@ -802,6 +840,7 @@ struct UnifiedLibraryView: View {
                 VStack(alignment: .leading, spacing: 20) {
                     profileIdentityBlock
                     profileQuickPillsRow
+                    youtubeDirectShortcutsSection
                     historyCarouselSection
                     libraryPlaylistsSection
                 }
@@ -815,10 +854,10 @@ struct UnifiedLibraryView: View {
     private var profileTopBar: some View {
         HStack(spacing: 12) {
             Button {
-                showAccountSheet = true
+                onOpenYouTubeAuth?()
             } label: {
                 HStack(spacing: 6) {
-                    Text("Tài khoản")
+                    Text(ytWeb.isYouTubeSignedIn ? "Chuyển kênh YouTube" : "Đăng nhập YouTube")
                         .font(.system(size: 13, weight: .semibold))
                     Image(systemName: "chevron.down")
                         .font(.system(size: 10, weight: .bold))
@@ -876,14 +915,16 @@ struct UnifiedLibraryView: View {
                     .foregroundStyle(PineTheme.subtleText)
                     .lineLimit(1)
 
-                if vault.isYouTubeConnected {
-                    Text("Đã kết nối kênh YouTube · đồng bộ PC ↔ iPhone")
+                if ytWeb.isYouTubeSignedIn {
+                    Text("Đề xuất cá nhân, Kênh đăng ký, Lịch sử & Xem sau đang hoạt động")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(PineTheme.emerald)
-                } else if vault.isSignedIn {
-                    Text("Đã bật đồng bộ PC ↔ iPhone")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(PineTheme.emerald)
+                        .lineLimit(2)
+                } else {
+                    Text("Bấm Đăng nhập YouTube để đồng bộ đề xuất, lịch sử & kênh @handle")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(PineTheme.subtleText)
+                        .lineLimit(2)
                 }
             }
 
@@ -897,9 +938,9 @@ struct UnifiedLibraryView: View {
             HStack(spacing: 8) {
                 Button {
                     PineHaptics.light()
-                    showAccountSheet = true
+                    onOpenYouTubeAuth?()
                 } label: {
-                    Text(vault.isSignedIn ? "Đổi tài khoản" : "Đăng nhập Google")
+                    Text(ytWeb.isYouTubeSignedIn ? "Đổi kênh YouTube" : "Đăng nhập YouTube")
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(.black)
                         .padding(.horizontal, 16)
@@ -908,20 +949,17 @@ struct UnifiedLibraryView: View {
                         .clipShape(Capsule())
                 }
 
-                if !vault.isYouTubeConnected {
-                    Button {
-                        PineHaptics.light()
-                        Task { await vault.connectYouTubeChannel(youtube: youtube) }
-                    } label: {
-                        Label("Kết nối YouTube", systemImage: "play.rectangle.on.rectangle")
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundStyle(.black)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 10)
-                            .background(PineTheme.emerald)
-                            .clipShape(Capsule())
-                    }
-                    .disabled(vault.isConnectingYouTube)
+                Button {
+                    PineHaptics.light()
+                    showAccountSheet = true
+                } label: {
+                    Text(vault.isSignedIn ? "Đồng bộ PinePlay" : "Đồng bộ PC ↔ iPhone")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(PineTheme.pill)
+                        .clipShape(Capsule())
                 }
 
                 Button {
@@ -952,6 +990,88 @@ struct UnifiedLibraryView: View {
             }
             .padding(.horizontal, 14)
         }
+    }
+
+    private var youtubeDirectShortcutsSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("YouTube của bạn (trên cùng phiên)")
+                .font(.system(size: 18, weight: .bold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 14)
+
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                youtubeShortcutCard(
+                    title: "Kênh đăng ký",
+                    icon: "bell.badge.fill",
+                    tint: PineTheme.emerald,
+                    urlString: "https://m.youtube.com/feed/subscriptions"
+                )
+                youtubeShortcutCard(
+                    title: "Lịch sử xem",
+                    icon: "clock.arrow.circlepath",
+                    tint: PineTheme.lavenderButton,
+                    urlString: "https://m.youtube.com/feed/history"
+                )
+                youtubeShortcutCard(
+                    title: "Xem sau",
+                    icon: "clock.fill",
+                    tint: .white,
+                    urlString: "https://m.youtube.com/playlist?list=WL"
+                )
+                youtubeShortcutCard(
+                    title: "Video đã thích",
+                    icon: "hand.thumbsup.fill",
+                    tint: PineTheme.lavenderButton,
+                    urlString: "https://m.youtube.com/playlist?list=LL"
+                )
+                youtubeShortcutCard(
+                    title: "Danh sách phát",
+                    icon: "music.note.list",
+                    tint: .orange,
+                    urlString: "https://m.youtube.com/feed/playlists"
+                )
+                youtubeShortcutCard(
+                    title: "Trang cá nhân",
+                    icon: "person.crop.circle.fill",
+                    tint: PineTheme.emerald,
+                    urlString: "https://m.youtube.com/feed/you"
+                )
+            }
+            .padding(.horizontal, 14)
+        }
+    }
+
+    private func youtubeShortcutCard(
+        title: String,
+        icon: String,
+        tint: Color,
+        urlString: String
+    ) -> some View {
+        Button {
+            PineHaptics.light()
+            onOpenYouTubeWebPath?(urlString)
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: icon)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(tint)
+                    .frame(width: 24)
+                Text(title)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 12)
+            .background(PineTheme.surface)
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12)
+                    .stroke(Color.white.opacity(0.08), lineWidth: 0.7)
+            )
+        }
+        .buttonStyle(.plain)
     }
 
     private var historyCarouselSection: some View {
@@ -1126,7 +1246,7 @@ struct UnifiedLibraryView: View {
                 }
             }
 
-            Text("Video đã thích, Kênh đăng ký và Playlist đồng bộ từ YouTube khi bạn kết nối kênh; Video đã xem & Xem sau đồng bộ giữa PC và iPhone.")
+            Text("Video đã tải Offline, Video đã thích và Lịch sử đồng bộ PC ↔ iPhone; các lối tắt phía trên mở trực tiếp phiên YouTube đã đăng nhập của bạn.")
                 .font(.caption2)
                 .foregroundStyle(PineTheme.subtleText)
                 .padding(.horizontal, 14)

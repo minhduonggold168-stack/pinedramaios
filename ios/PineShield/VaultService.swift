@@ -265,11 +265,17 @@ final class GoogleOAuthSessionCoordinator: NSObject, ASWebAuthenticationPresenta
                     self?.activeSession = nil
                 }
                 if let error {
-                    continuation.resume(
-                        throwing: VaultClientError.authCanceledOrFailed(
-                            "Đăng nhập Google đã bị hủy hoặc gặp lỗi: \(error.localizedDescription)"
+                    let nsErr = error as NSError
+                    if nsErr.domain == ASWebAuthenticationSessionError.errorDomain,
+                       nsErr.code == ASWebAuthenticationSessionError.canceledLogin.rawValue {
+                        continuation.resume(throwing: error)
+                    } else {
+                        continuation.resume(
+                            throwing: VaultClientError.authCanceledOrFailed(
+                                "Đăng nhập Google gặp lỗi: \(error.localizedDescription)"
+                            )
                         )
-                    )
+                    }
                     return
                 }
                 guard let callbackURL,
@@ -553,8 +559,8 @@ final class VaultService: ObservableObject {
     }
 
     var currentAppVersionString: String {
-        let short = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.1.1"
-        let build = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "20"
+        let short = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.2.0"
+        let build = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "21"
         return "\(short) (\(build))"
     }
 
@@ -702,9 +708,10 @@ final class VaultService: ObservableObject {
             syncStatusMessage = "Đã đăng nhập \(newAcc.account.email)."
             await syncWithCloud(youtube: youtube)
         } catch {
-            if let nsErr = error as NSError?,
-               nsErr.domain == ASWebAuthenticationSessionError.errorDomain,
+            let nsErr = error as NSError
+            if nsErr.domain == ASWebAuthenticationSessionError.errorDomain,
                nsErr.code == ASWebAuthenticationSessionError.canceledLogin.rawValue {
+                errorMessage = nil
                 return
             }
             errorMessage = error.localizedDescription
@@ -818,9 +825,10 @@ final class VaultService: ObservableObject {
             await syncYouTubeAccount(youtube: youtube)
             await syncWithCloud(youtube: youtube)
         } catch {
-            if let nsErr = error as NSError?,
-               nsErr.domain == ASWebAuthenticationSessionError.errorDomain,
+            let nsErr = error as NSError
+            if nsErr.domain == ASWebAuthenticationSessionError.errorDomain,
                nsErr.code == ASWebAuthenticationSessionError.canceledLogin.rawValue {
+                errorMessage = nil
                 return
             }
             errorMessage = error.localizedDescription
@@ -1193,10 +1201,7 @@ final class VaultService: ObservableObject {
             lastSyncMap[accountId] = decoded.serverTime
             UserDefaults.standard.set(lastSyncMap, forKey: Keys.lastSyncMap)
             errorMessage = nil
-            syncStatusMessage = "Đã đồng bộ dữ liệu gần nhất."
-            if isYouTubeConnected {
-                await syncYouTubeAccount(youtube: youtube)
-            }
+            syncStatusMessage = "Đã đồng bộ dữ liệu PinePlay gần nhất."
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -1352,7 +1357,7 @@ final class VaultService: ObservableObject {
                 return
             }
 
-            let installedVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.1.1"
+            let installedVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.2.0"
             let remoteSemver = Self.extractSemver(from: "\(release.name ?? "")\n\(release.body ?? "")")
 
             if let remoteSemver, Self.compareSemver(remoteSemver, installedVer) > 0 {

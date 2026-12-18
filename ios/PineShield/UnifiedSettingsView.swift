@@ -3,6 +3,7 @@ import SwiftUI
 struct UnifiedSettingsView: View {
     @ObservedObject var vault: VaultService
     @ObservedObject var youtube: YouTubeService
+    @ObservedObject var ytWeb: YouTubeWebSessionController
     @ObservedObject private var offlineStore = OfflineVideoStore.shared
     @Environment(\.openURL) private var openURL
     @Environment(\.dismiss) private var dismiss
@@ -11,10 +12,12 @@ struct UnifiedSettingsView: View {
     @Binding var showAssistantSheet: Bool
     var showsCloseButton: Bool = false
     var initialExpandAdvanced: Bool = false
+    var onOpenYouTubeAuth: (() -> Void)? = nil
 
     @AppStorage("pineshield.dns.workerURL") private var customWorkerDNS = ""
     @State private var showAdvancedConfig = false
     @State private var showDeleteConfirm = false
+    @State private var showYouTubeSignOutConfirm = false
     @State private var personalKeyInput = ""
     @State private var cacheNotice: String?
     @State private var storageBytes: Int64 = 0
@@ -22,6 +25,7 @@ struct UnifiedSettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                youtubeWebAccountSection
                 accountAndSyncSection
                 adBlockSection
                 assistantSection
@@ -32,6 +36,7 @@ struct UnifiedSettingsView: View {
             .navigationBarTitleDisplayMode(.inline)
             .onAppear {
                 storageBytes = vault.calculateTotalStorageBytes()
+                ytWeb.refreshYouTubeAuthCookies()
                 if initialExpandAdvanced {
                     showAdvancedConfig = true
                 }
@@ -53,16 +58,70 @@ struct UnifiedSettingsView: View {
                     }
                 }
             }
+            .alert("Đăng xuất YouTube?", isPresented: $showYouTubeSignOutConfirm) {
+                Button("Hủy", role: .cancel) {}
+                Button("Đăng xuất YouTube", role: .destructive) {
+                    Task { await ytWeb.signOutYouTubeWeb() }
+                }
+            } message: {
+                Text("Thao tác này chỉ xóa cookie đăng nhập Google/YouTube của trình phát trực tiếp.")
+            }
             .alert("Xóa vĩnh viễn tài khoản?", isPresented: $showDeleteConfirm) {
                 Button("Hủy", role: .cancel) {}
                 Button("Xóa vĩnh viễn", role: .destructive) {
                     Task { await vault.deleteActiveAccount() }
                 }
             } message: {
-                Text("Thao tác này sẽ xóa phiên đăng nhập và toàn bộ dữ liệu đồng bộ đám mây của tài khoản hiện tại.")
+                Text("Thao tác này sẽ xóa phiên đồng bộ PinePlay và toàn bộ dữ liệu đám mây của tài khoản hiện tại.")
             }
         }
         .preferredColorScheme(.dark)
+    }
+
+    private var youtubeWebAccountSection: some View {
+        Section {
+            HStack(spacing: 12) {
+                Image(systemName: ytWeb.isYouTubeSignedIn ? "person.crop.circle.fill.badge.checkmark" : "person.crop.circle")
+                    .font(.title2)
+                    .foregroundStyle(ytWeb.isYouTubeSignedIn ? PineTheme.emerald : .secondary)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(ytWeb.isYouTubeSignedIn ? "Đã đăng nhập YouTube" : "Chưa đăng nhập YouTube")
+                        .font(.headline)
+                        .foregroundStyle(.white)
+                    Text(
+                        ytWeb.isYouTubeSignedIn
+                            ? (ytWeb.youtubeAccountLabel ?? "Phiên đăng nhập trực tiếp đang hoạt động (đủ đề xuất, lịch sử, kênh đăng ký & @handle).")
+                            : "Đăng nhập trực tiếp trên YouTube để có Đề xuất cá nhân, Lịch sử xem, Xem sau và chuyển kênh @handle."
+                    )
+                    .font(.caption)
+                    .foregroundStyle(ytWeb.isYouTubeSignedIn ? PineTheme.emerald : .secondary)
+                }
+            }
+
+            Button {
+                PineHaptics.light()
+                openSheetAfterOptionalDismiss {
+                    onOpenYouTubeAuth?()
+                }
+            } label: {
+                Label("Đăng nhập / Chuyển kênh YouTube", systemImage: "play.rectangle.on.rectangle")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(PineTheme.lavenderButton)
+            .foregroundStyle(.black)
+
+            if ytWeb.isYouTubeSignedIn {
+                Button("Đăng xuất YouTube", role: .destructive) {
+                    showYouTubeSignOutConfirm = true
+                }
+            }
+        } header: {
+            Text("Tài khoản YouTube (xem trực tiếp)")
+        } footer: {
+            Text("Phiên YouTube được lưu bền vững ngay trên máy và KHÔNG bị xóa khi bấm Dọn bộ nhớ đệm.")
+        }
     }
 
     private var accountAndSyncSection: some View {
@@ -80,38 +139,12 @@ struct UnifiedSettingsView: View {
                             .font(.headline)
                             .foregroundStyle(.white)
                             .lineLimit(1)
-                        if let handle = user.channelHandle, !handle.isEmpty {
-                            Text("\(handle) · \(user.email)")
-                                .font(.caption)
-                                .foregroundStyle(PineTheme.emerald)
-                                .lineLimit(1)
-                        } else {
-                            Text(user.email)
-                                .font(.caption)
-                                .foregroundStyle(PineTheme.emerald)
-                                .lineLimit(1)
-                        }
+                        Text(user.email)
+                            .font(.caption)
+                            .foregroundStyle(PineTheme.emerald)
+                            .lineLimit(1)
                     }
                 }
-
-                Button {
-                    PineHaptics.light()
-                    Task { await vault.connectYouTubeChannel(youtube: youtube) }
-                } label: {
-                    HStack {
-                        if vault.isConnectingYouTube {
-                            ProgressView().controlSize(.small)
-                            Text("Đang kết nối kênh YouTube...")
-                        } else {
-                            Label(
-                                vault.isYouTubeConnected ? "Đổi / đồng bộ lại kênh YouTube" : "Kết nối kênh YouTube",
-                                systemImage: "play.rectangle.on.rectangle"
-                            )
-                        }
-                    }
-                }
-                .foregroundStyle(PineTheme.emerald)
-                .disabled(vault.isConnectingYouTube)
 
                 Button {
                     openSheetAfterOptionalDismiss {
@@ -120,7 +153,7 @@ struct UnifiedSettingsView: View {
                 } label: {
                     Label(
                         vault.accounts.count > 1
-                            ? "Đổi tài khoản Google (\(vault.accounts.count))"
+                            ? "Đổi tài khoản PinePlay (\(vault.accounts.count))"
                             : "+ Thêm tài khoản Google",
                         systemImage: "person.2"
                     )
@@ -148,7 +181,7 @@ struct UnifiedSettingsView: View {
                     showDeleteConfirm = true
                 }
             } else {
-                Text("Đăng nhập bằng Google để đồng bộ video đã thích, lịch sử xem, kênh đăng ký và từ khóa giữa PC và iPhone.")
+                Text("Tùy chọn: đăng nhập Google để đồng bộ ghi chú, video lưu, lịch sử tìm kiếm và Trợ lý giữa PinePlay PC và iPhone.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
@@ -160,36 +193,8 @@ struct UnifiedSettingsView: View {
                     Label("+ Thêm tài khoản Google", systemImage: "person.badge.plus")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
-
-                Button {
-                    PineHaptics.light()
-                    Task { await vault.connectYouTubeChannel(youtube: youtube) }
-                } label: {
-                    HStack {
-                        if vault.isConnectingYouTube {
-                            ProgressView().controlSize(.small)
-                            Text("Đang kết nối kênh YouTube...")
-                        } else {
-                            Label("Kết nối kênh YouTube", systemImage: "play.rectangle.on.rectangle")
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                }
                 .buttonStyle(.bordered)
-                .tint(PineTheme.emerald)
-                .disabled(vault.isConnectingYouTube)
             }
-
-            if let ytSummary = vault.youtubeSyncSummary, !ytSummary.isEmpty {
-                Text(ytSummary)
-                    .font(.caption)
-                    .foregroundStyle(PineTheme.emerald)
-            }
-
-            Text("Kênh đăng ký, Video đã thích và Playlist đồng bộ trực tiếp từ YouTube; Video đã xem & Xem sau đồng bộ qua PinePlay PC ↔ iPhone.")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
 
             if let syncMsg = vault.syncStatusMessage, !syncMsg.isEmpty {
                 Text(syncMsg)
@@ -203,7 +208,7 @@ struct UnifiedSettingsView: View {
                     .foregroundStyle(.orange)
             }
         } header: {
-            Text("Tài khoản Google & Đồng bộ")
+            Text("Đồng bộ PinePlay PC ↔ iPhone (tùy chọn)")
         }
     }
 
@@ -308,7 +313,7 @@ struct UnifiedSettingsView: View {
                 Task {
                     await vault.clearCache(youtube: youtube)
                     storageBytes = vault.calculateTotalStorageBytes()
-                    cacheNotice = "Đã dọn bộ nhớ đệm, vẫn giữ nguyên đăng nhập."
+                    cacheNotice = "Đã dọn bộ nhớ đệm, vẫn giữ nguyên đăng nhập YouTube và PinePlay."
                 }
             } label: {
                 Label("Dọn bộ nhớ đệm", systemImage: "trash")

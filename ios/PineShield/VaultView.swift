@@ -83,30 +83,7 @@ struct AccountSetupSheet: View {
                         .padding(.vertical, 4)
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(vault.isAuthenticating || vault.isConnectingYouTube)
-
-                    Button {
-                        PineHaptics.light()
-                        Task { await vault.connectYouTubeChannel(youtube: youtube) }
-                    } label: {
-                        HStack {
-                            if vault.isConnectingYouTube {
-                                ProgressView()
-                                    .controlSize(.small)
-                                Text("Đang kết nối kênh YouTube...")
-                            } else {
-                                Label(
-                                    vault.isYouTubeConnected ? "Chọn lại kênh YouTube" : "Kết nối kênh YouTube",
-                                    systemImage: "play.rectangle.on.rectangle"
-                                )
-                            }
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 4)
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(PineTheme.emerald)
-                    .disabled(vault.isAuthenticating || vault.isConnectingYouTube)
+                    .disabled(vault.isAuthenticating)
 
                     if vault.isSignedIn {
                         Button {
@@ -134,17 +111,9 @@ struct AccountSetupSheet: View {
                         }
                     }
                 } header: {
-                    Text("Đồng bộ PC ↔ iPhone & YouTube")
+                    Text("Đồng bộ PC ↔ iPhone (tùy chọn)")
                 } footer: {
-                    Text("Bấm \"Kết nối kênh YouTube\" để đồng bộ tên kênh, @handle, Kênh đăng ký, Video đã thích và Playlist từ YouTube (hỗ trợ chọn Tài khoản thương hiệu). Video đã xem và Xem sau đồng bộ riêng giữa PC và iPhone.")
-                }
-
-                if let ytSummary = vault.youtubeSyncSummary, !ytSummary.isEmpty {
-                    Section {
-                        Text(ytSummary)
-                            .font(.footnote)
-                            .foregroundStyle(PineTheme.emerald)
-                    }
+                    Text("Đồng bộ video lưu, ghi chú và Trợ lý giữa PC và iPhone. Để xem YouTube với Đề xuất, Lịch sử và Đổi kênh @handle, hãy dùng mục Tài khoản YouTube trong Cài đặt.")
                 }
 
                 if let msg = vault.syncStatusMessage, !msg.isEmpty {
