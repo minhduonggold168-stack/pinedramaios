@@ -454,7 +454,7 @@ test("AuthSyncService uses Worker exchange without local secret and blocks custo
       thrownCustomMsg = e.message;
     }
     assert.match(thrownCustomMsg, /source=local/);
-    assert.match(thrownCustomMsg, /secretLength=25/);
+    assert.match(thrownCustomMsg, new RegExp(`secretLength=${"custom-secret-demo-value".length}\\b`));
     assert.match(thrownCustomMsg, /invalid_client/);
     assert.equal(thrownCustomMsg.includes("custom-secret-demo-value"), false);
 
