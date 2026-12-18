@@ -191,7 +191,8 @@ jobs:
         if: steps.signing.outputs.full_signed != 'true'
         working-directory: ios
         run: |
-          xcodebuild \
+          set -o pipefail
+          if ! xcodebuild \
             -project PineShield.xcodeproj \
             -scheme PineShield \
             -configuration Release \
@@ -200,7 +201,12 @@ jobs:
             archive \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY=""
+            CODE_SIGN_IDENTITY="" 2>&1 | tee "$RUNNER_TEMP/xcodebuild-full.log"; then
+            grep -E "error:" "$RUNNER_TEMP/xcodebuild-full.log" | tail -n 20 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 65
+          fi
 
           mkdir -p "$RUNNER_TEMP/ipa_stage_full/Payload"
           cp -R "$RUNNER_TEMP/PineShield.xcarchive/Products/Applications/PineShield.app" "$RUNNER_TEMP/ipa_stage_full/Payload/"
@@ -211,7 +217,8 @@ jobs:
         if: steps.signing.outputs.lite_signed != 'true'
         working-directory: ios
         run: |
-          xcodebuild \
+          set -o pipefail
+          if ! xcodebuild \
             -project PineShield.xcodeproj \
             -scheme PinePlayLite \
             -configuration Release \
@@ -220,7 +227,12 @@ jobs:
             archive \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY=""
+            CODE_SIGN_IDENTITY="" 2>&1 | tee "$RUNNER_TEMP/xcodebuild-lite.log"; then
+            grep -E "error:" "$RUNNER_TEMP/xcodebuild-lite.log" | tail -n 20 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 65
+          fi
 
           mkdir -p "$RUNNER_TEMP/ipa_stage_lite/Payload"
           cp -R "$RUNNER_TEMP/PinePlayLite.xcarchive/Products/Applications/PinePlayLite.app" "$RUNNER_TEMP/ipa_stage_lite/Payload/"

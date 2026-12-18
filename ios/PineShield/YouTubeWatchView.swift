@@ -116,7 +116,7 @@ struct YouTubeWatchOverlay: View {
                     .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
                     .offset(x: videoX, y: videoY)
                     .allowsHitTesting(!isMinimized)
-                    .gesture(isFullscreen ? nil : playerDismissDragGesture(travel: dragTravel))
+                    .gesture(playerDismissDragGesture(travel: dragTravel), including: isFullscreen ? .none : .all)
                 }
             }
             .statusBarHidden(isFullscreen)
