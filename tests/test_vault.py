@@ -666,7 +666,7 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
             "ios/PineShield/YouTubeWebBrowserView.swift",
             "ios/PineShield/YouTubeWatchView.swift",
             "ios/PineShield/YouTubeLiteView.swift",
-            "ios/PineShield/TikTokTabView.swift",
+            "ios/PineShield/YouTubeSharedWebScripts.swift",
             "ios/PineShield/UnifiedAppView.swift",
             "ios/PineShield/UnifiedSettingsView.swift",
             "ios/PinePlayLite/PinePlayLiteApp.swift",
@@ -693,10 +693,7 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
             "CloudGoogleAccount",
             "syncWithCloud",
             "addGoogleAccount",
-            "connectYouTubeChannel",
-            "YouTubeChannelProfile",
-            "YouTubeOAuthTokens",
-            "youtube.readonly",
+            "clearTransientError",
         ):
             self.assertIn(sym, vault_svc)
 
@@ -729,6 +726,13 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
             "signOutYouTubeWeb",
             "__pineYTWebInstalled",
             "ytm-mealbar-promo-renderer",
+            "YouTubeSharedWebScripts",
+            "webViewWebContentProcessDidTerminate",
+            "routeChangeNotification",
+            "setPlaybackRate",
+            "setSleepAtEndOfVideo",
+            "resumeLastWatch",
+            "preferVietnameseYouTube",
         ):
             self.assertIn(sym, yt_web)
 
@@ -777,13 +781,20 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
             "isCompilingRules",
             "onError",
             "MPNowPlayingInfoCenter",
+            "YouTubeSharedWebScripts.backgroundAudioUnblockJS",
+            "YouTubeSharedWebScripts.adBlockContentRulesJSON",
+            "let controller: YouTubePlayerController",
+        ):
+            self.assertIn(sym, yt_embed)
+
+        shared_scripts = (REPO_ROOT / "ios" / "PineShield" / "YouTubeSharedWebScripts.swift").read_text(encoding="utf-8")
+        for sym in (
             "visibilityState",
             "visibilitychange",
             "webkitvisibilitychange",
             "pagehide",
-            "let controller: YouTubePlayerController",
         ):
-            self.assertIn(sym, yt_embed)
+            self.assertIn(sym, shared_scripts)
 
         yt_watch = (REPO_ROOT / "ios" / "PineShield" / "YouTubeWatchView.swift").read_text(encoding="utf-8")
         for sym in (
@@ -804,20 +815,11 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
         self.assertNotIn("Tắt màn hình YouTube sẽ tự tạm dừng", yt_watch)
         self.assertNotIn("youtube-nocookie.com", yt_watch)
 
-        tiktok_view = (REPO_ROOT / "ios" / "PineShield" / "TikTokTabView.swift").read_text(encoding="utf-8")
-        for sym in (
-            "TikTokTabView",
-            "WKWebsiteDataStore.default()",
-            "Đăng nhập TikTok bằng Google (1 lần duy nhất)",
-            "createWebViewWith",
-            "pineTikTokPauseAll",
-        ):
-            self.assertIn(sym, tiktok_view)
+        self.assertFalse((REPO_ROOT / "ios" / "PineShield" / "TikTokTabView.swift").exists())
 
         unified_view = (REPO_ROOT / "ios" / "PineShield" / "UnifiedAppView.swift").read_text(encoding="utf-8")
         for sym in (
             "UnifiedAppRootView",
-            "UnifiedHomeView",
             "UnifiedLibraryView",
             "YouTubeWatchOverlay",
             "preferredColorScheme(.dark)",
@@ -825,6 +827,7 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
             "PineTheme.youtubeSpring",
             "PineHaptics.light()",
             '"Trang chủ"',
+            '"Shorts"',
             '"Thư viện"',
             '"Cài đặt"',
         ):
@@ -1026,8 +1029,8 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
         self.assertIn("bridgeConfigURL", app_cfg)
 
         proj_yml = (REPO_ROOT / "ios" / "project.yml").read_text(encoding="utf-8")
-        self.assertIn('MARKETING_VERSION: "1.2.0"', proj_yml)
-        self.assertIn('CURRENT_PROJECT_VERSION: "21"', proj_yml)
+        self.assertIn('MARKETING_VERSION: "1.2.1"', proj_yml)
+        self.assertIn('CURRENT_PROJECT_VERSION: "22"', proj_yml)
 
         lite_plist = (REPO_ROOT / "ios" / "PinePlayLite" / "Info.plist").read_text(encoding="utf-8")
         for key in ("UIApplicationSceneManifest", "UILaunchScreen", "UIImageRespectsSafeAreaInsets"):
@@ -1060,8 +1063,10 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
             "Dọn bộ nhớ đệm",
             "Kiểm tra cập nhật",
             "Tài khoản YouTube (xem trực tiếp)",
-            "Đăng nhập / Chuyển kênh YouTube",
+            "Đổi kênh / Đăng nhập lại",
             "Đăng xuất YouTube",
+            "Ngôn ngữ YouTube",
+            "PineCloudSyncSettingsView",
         ):
             self.assertIn(sym, settings_view)
 
@@ -1143,6 +1148,91 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
                     msg=f"Forbidden technical term ({pat.pattern}) found in {ui_file.name}",
                 )
 
+
+    def test_youtube_account_label_never_matches_subscribe_button(self) -> None:
+        yt_web = (REPO_ROOT / "ios" / "PineShield" / "YouTubeWebBrowserView.swift").read_text(encoding="utf-8")
+        self.assertNotIn('button[aria-label*="@"]', yt_web)
+        self.assertNotIn('a[aria-label*="@"]', yt_web)
+        self.assertNotIn('img[alt*="Avatar"]', yt_web)
+        self.assertIn("activeAccountHeaderRenderer", yt_web)
+        self.assertIn("ytm-active-account-header-renderer", yt_web)
+        self.assertIn("ytm-subscribe-button-renderer", yt_web)
+        self.assertIn("sanitizeAccountCandidate", yt_web)
+
+        # Mirror the Swift/JS sanitizer rule to verify bad Subscribe/Đăng ký labels are rejected.
+        def sanitize(raw: str) -> str:
+            cleaned = raw.replace("\u00a0", " ").replace("\n", " ").strip()
+            if not cleaned or len(cleaned) > 80:
+                return ""
+            low = cleaned.lower()
+            bad_prefixes = (
+                "subscribe", "unsubscribe", "subscribed",
+                "đăng ký", "đã đăng ký", "hủy đăng ký",
+                "theo dõi", "đang theo dõi", "bỏ theo dõi",
+            )
+            if any(low.startswith(p) for p in bad_prefixes):
+                return ""
+            if "subscribe to " in low or "đăng ký kênh " in low:
+                return ""
+            return cleaned
+
+        for bad in ("Subscribe to @qlee019.", "Đăng ký @abc", "Theo dõi kênh", "Unsubscribe"):
+            self.assertEqual(sanitize(bad), "", msg=f"Should reject {bad!r}")
+        self.assertEqual(sanitize("Transcend"), "Transcend")
+        self.assertEqual(sanitize("@Transcend168"), "@Transcend168")
+
+    def test_ios_clear_cache_never_deletes_cookies(self) -> None:
+        vault_svc = (REPO_ROOT / "ios" / "PineShield" / "VaultService.swift").read_text(encoding="utf-8")
+        start = vault_svc.index("func clearCache(")
+        end = vault_svc.index("\n    // MARK: - Internal Helpers", start)
+        clear_fn = vault_svc[start:end]
+        self.assertIn("WKWebsiteDataTypeDiskCache", clear_fn)
+        self.assertIn("WKWebsiteDataTypeMemoryCache", clear_fn)
+        self.assertIn("WKWebsiteDataTypeFetchCache", clear_fn)
+        self.assertNotIn("WKWebsiteDataTypeCookies", clear_fn)
+        self.assertNotIn("allWebsiteDataTypes", clear_fn)
+
+    def test_shorts_url_matching_boundary_and_refresh_guard(self) -> None:
+        yt_web = (REPO_ROOT / "ios" / "PineShield" / "YouTubeWebBrowserView.swift").read_text(encoding="utf-8")
+        self.assertIn('path == "/shorts" || path.hasPrefix("/shorts/")', yt_web)
+        self.assertIn("scrollView.bounces = false", yt_web)
+        self.assertIn("scrollView.alwaysBounceVertical = false", yt_web)
+        self.assertIn("fromPullToRefresh && Self.isShortsURL(liveURL)", yt_web)
+        self.assertIn("endRefreshing()", yt_web)
+        self.assertIn("8_000_000_000", yt_web)
+        self.assertIn("didFinish", yt_web)
+        self.assertIn("didFail", yt_web)
+        self.assertIn("didFailProvisionalNavigation", yt_web)
+
+        def is_shorts_path(path: str) -> bool:
+            low = path.lower()
+            return low == "/shorts" or low.startswith("/shorts/")
+
+        self.assertTrue(is_shorts_path("/shorts"))
+        self.assertTrue(is_shorts_path("/shorts/"))
+        self.assertTrue(is_shorts_path("/shorts/abc123"))
+        self.assertFalse(is_shorts_path("/shortstop"))
+        self.assertFalse(is_shorts_path("/watch"))
+        self.assertFalse(is_shorts_path("/"))
+
+    def test_ios_skip_ad_selector_strict_and_ready_state_guard(self) -> None:
+        yt_web = (REPO_ROOT / "ios" / "PineShield" / "YouTubeWebBrowserView.swift").read_text(encoding="utf-8")
+        self.assertNotIn('button[class*="skip"]', yt_web)
+        self.assertIn(".ytp-ad-skip-button", yt_web)
+        self.assertIn(".ytp-ad-skip-button-modern", yt_web)
+        self.assertIn(".ytp-skip-ad-button", yt_web)
+        self.assertIn("v.readyState >= 2", yt_web)
+        self.assertIn("v.currentTime = Math.max(0, v.duration - 0.12)", yt_web)
+
+        shared = (REPO_ROOT / "ios" / "PineShield" / "YouTubeSharedWebScripts.swift").read_text(encoding="utf-8")
+        embed = (REPO_ROOT / "ios" / "PineShield" / "YouTubeEmbedPlayerView.swift").read_text(encoding="utf-8")
+        self.assertIn("enum YouTubeSharedWebScripts", shared)
+        self.assertIn("adBlockContentRulesJSON", shared)
+        self.assertIn("backgroundAudioUnblockJS", shared)
+        self.assertIn("YouTubeSharedWebScripts.adBlockContentRulesJSON", embed)
+        self.assertIn("YouTubeSharedWebScripts.backgroundAudioUnblockJS", embed)
+        self.assertNotIn("private enum YouTubeContentRules", embed)
+        self.assertNotIn("private enum YouTubeWebContentRules", yt_web)
 
 if __name__ == "__main__":
     unittest.main()

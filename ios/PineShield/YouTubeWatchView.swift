@@ -971,7 +971,7 @@ struct YouTubeWatchOverlay: View {
                 title: item.title,
                 channel: item.channelTitle,
                 thumbnailURL: item.thumbnailURL,
-                vaultOrigin: vault?.normalizedOriginURL()
+                vaultOrigin: nil
             )
         } else {
             playerController.setActiveMetadata(

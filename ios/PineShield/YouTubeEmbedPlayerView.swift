@@ -6,39 +6,6 @@ import SwiftUI
 import UIKit
 import WebKit
 
-private enum YouTubeContentRules {
-    static let identifier = "PineShieldYouTubeLiteRules"
-
-    static let json = """
-    [
-      {
-        "trigger": { "url-filter": ".*doubleclick\\\\.net.*" },
-        "action": { "type": "block" }
-      },
-      {
-        "trigger": { "url-filter": ".*googlesyndication\\\\.com.*" },
-        "action": { "type": "block" }
-      },
-      {
-        "trigger": { "url-filter": ".*googleadservices\\\\.com.*" },
-        "action": { "type": "block" }
-      },
-      {
-        "trigger": { "url-filter": ".*youtube\\\\.com/api/stats/ads.*" },
-        "action": { "type": "block" }
-      },
-      {
-        "trigger": { "url-filter": ".*youtube\\\\.com/pagead/.*" },
-        "action": { "type": "block" }
-      },
-      {
-        "trigger": { "url-filter": ".*youtube\\\\.com/ptracking.*" },
-        "action": { "type": "block" }
-      }
-    ]
-    """
-}
-
 enum YouTubePlaybackEngine: String, Equatable, Sendable {
     case resolving
     case nativeAVPlayer
@@ -1060,50 +1027,6 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
         }
     }
 
-    private static let backgroundAudioUnblockScript = """
-    (function () {
-      try {
-        var defineFalse = function (obj, prop) {
-          try { Object.defineProperty(obj, prop, { get: function () { return false; }, configurable: true }); } catch (e) {}
-        };
-        var defineVisible = function (obj, prop) {
-          try { Object.defineProperty(obj, prop, { get: function () { return 'visible'; }, configurable: true }); } catch (e) {}
-        };
-        defineFalse(document, 'hidden');
-        defineFalse(document, 'webkitHidden');
-        defineVisible(document, 'visibilityState');
-        defineVisible(document, 'webkitVisibilityState');
-        if (typeof Document !== 'undefined' && Document.prototype) {
-          defineFalse(Document.prototype, 'hidden');
-          defineFalse(Document.prototype, 'webkitHidden');
-          defineVisible(Document.prototype, 'visibilityState');
-          defineVisible(Document.prototype, 'webkitVisibilityState');
-        }
-        var blocked = { visibilitychange: true, webkitvisibilitychange: true, pagehide: true, blur: true };
-        var origWinAdd = window.addEventListener;
-        var origDocAdd = document.addEventListener;
-        window.addEventListener = function (type, listener, options) {
-          if (blocked[String(type || '').toLowerCase()]) return;
-          return origWinAdd.apply(this, arguments);
-        };
-        document.addEventListener = function (type, listener, options) {
-          if (blocked[String(type || '').toLowerCase()]) return;
-          return origDocAdd.apply(this, arguments);
-        };
-        ['visibilitychange', 'webkitvisibilitychange', 'pagehide', 'blur'].forEach(function (name) {
-          try {
-            origWinAdd.call(window, name, function (evt) {
-              if (evt && evt.stopImmediatePropagation) evt.stopImmediatePropagation();
-            }, true);
-            origDocAdd.call(document, name, function (evt) {
-              if (evt && evt.stopImmediatePropagation) evt.stopImmediatePropagation();
-            }, true);
-          } catch (err) {}
-        });
-      } catch (e) {}
-    })();
-    """
-
     private static let hideEmbedChromeScript = """
     (function () {
       try {
@@ -1227,7 +1150,7 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
         config.mediaTypesRequiringUserActionForPlayback = []
 
         let bgScript = WKUserScript(
-            source: Self.backgroundAudioUnblockScript,
+            source: YouTubeSharedWebScripts.backgroundAudioUnblockJS,
             injectionTime: .atDocumentStart,
             forMainFrameOnly: false
         )
@@ -1305,8 +1228,8 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
         }
 
         WKContentRuleListStore.default().compileContentRuleList(
-            forIdentifier: YouTubeContentRules.identifier,
-            encodedContentRuleList: YouTubeContentRules.json
+            forIdentifier: YouTubeSharedWebScripts.adBlockRuleIdentifier,
+            encodedContentRuleList: YouTubeSharedWebScripts.adBlockContentRulesJSON
         ) { ruleList, _ in
             DispatchQueue.main.async {
                 context.coordinator.isCompilingRules = false

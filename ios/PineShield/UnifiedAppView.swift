@@ -3,6 +3,7 @@ import UIKit
 
 enum UnifiedTab: Hashable {
     case home
+    case shorts
     case library
     case settings
 }
@@ -70,12 +71,13 @@ struct UnifiedAppRootView: View {
                     // Persistent m.youtube.com session kept mounted across all tabs without reloading.
                     YouTubeWebHomeView(
                         webController: ytWeb,
+                        showSearchOverlay: $showSearchOverlay,
                         showSettingsSheet: $showSettingsSheet,
                         showAssistantSheet: $showAssistantSheet
                     )
-                    .opacity(selectedTab == .home ? 1 : 0)
-                    .allowsHitTesting(selectedTab == .home)
-                    .accessibilityHidden(selectedTab != .home)
+                    .opacity((selectedTab == .home || selectedTab == .shorts) ? 1 : 0)
+                    .allowsHitTesting(selectedTab == .home || selectedTab == .shorts)
+                    .accessibilityHidden(selectedTab != .home && selectedTab != .shorts)
 
                     if selectedTab == .library {
                         UnifiedLibraryView(
@@ -114,12 +116,19 @@ struct UnifiedAppRootView: View {
                     FloatingGlassDock(
                         selectedTab: $selectedTab,
                         userDisplayName: ytWeb.isYouTubeSignedIn
-                            ? (ytWeb.youtubeAccountLabel ?? vault.currentUser?.displayName ?? "YouTube")
+                            ? (ytWeb.youtubeAccountName ?? vault.currentUser?.displayName ?? "YouTube")
                             : (vault.currentUser?.displayName ?? "PinePlay"),
-                        userPictureURL: vault.currentUser?.pictureURL,
+                        userPictureURL: ytWeb.youtubeAccountAvatarURL ?? vault.currentUser?.pictureURL,
                         isSignedIn: ytWeb.isYouTubeSignedIn || vault.isSignedIn,
-                        onRetapHome: {
-                            ytWeb.handleHomeTabRetapped()
+                        onSelectHome: { wasOnHome in
+                            if wasOnHome {
+                                ytWeb.handleHomeTabRetapped()
+                            } else if ytWeb.isShortsPage {
+                                ytWeb.goHome()
+                            }
+                        },
+                        onSelectShorts: {
+                            ytWeb.openShorts()
                         }
                     )
                 }
@@ -137,6 +146,13 @@ struct UnifiedAppRootView: View {
             )
         }
         .preferredColorScheme(.dark)
+        .onChange(of: ytWeb.isShortsPage) { _, inShorts in
+            if selectedTab == .home && inShorts {
+                withAnimation(PineTheme.youtubeSpring) { selectedTab = .shorts }
+            } else if selectedTab == .shorts && !inShorts {
+                withAnimation(PineTheme.youtubeSpring) { selectedTab = .home }
+            }
+        }
         .onChange(of: playback.isPlaying) { _, isPlaying in
             if isPlaying {
                 ytPlayer.pause()
@@ -295,15 +311,22 @@ private struct FloatingGlassDock: View {
     let userDisplayName: String
     var userPictureURL: String? = nil
     let isSignedIn: Bool
-    var onRetapHome: (() -> Void)? = nil
+    var onSelectHome: ((Bool) -> Void)? = nil
+    var onSelectShorts: (() -> Void)? = nil
     @Namespace private var tabPillNamespace
 
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 4) {
             dockButton(
                 tab: .home,
                 title: "Trang chủ",
                 icon: selectedTab == .home ? "house.fill" : "house"
+            )
+
+            dockButton(
+                tab: .shorts,
+                title: "Shorts",
+                icon: selectedTab == .shorts ? "play.square.stack.fill" : "play.square.stack"
             )
 
             Button {
@@ -325,6 +348,7 @@ private struct FloatingGlassDock: View {
                     }
                     Text("Thư viện")
                         .font(.system(size: 10, weight: selectedTab == .library ? .bold : .medium))
+                        .lineLimit(1)
                 }
                 .foregroundStyle(selectedTab == .library ? .white : PineTheme.subtleText)
                 .frame(maxWidth: .infinity)
@@ -354,7 +378,7 @@ private struct FloatingGlassDock: View {
                 .stroke(Color.white.opacity(0.18), lineWidth: 0.8)
         )
         .shadow(color: Color.black.opacity(0.58), radius: 16, y: 8)
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 14)
         .padding(.bottom, 6)
     }
 
@@ -366,8 +390,17 @@ private struct FloatingGlassDock: View {
         let isActive = selectedTab == tab
         return Button {
             PineHaptics.light()
-            if tab == .home && selectedTab == .home {
-                onRetapHome?()
+            if tab == .home {
+                let wasOnHome = selectedTab == .home
+                withAnimation(PineTheme.youtubeSpring) {
+                    selectedTab = .home
+                }
+                onSelectHome?(wasOnHome)
+            } else if tab == .shorts {
+                withAnimation(PineTheme.youtubeSpring) {
+                    selectedTab = .shorts
+                }
+                onSelectShorts?()
             } else {
                 withAnimation(PineTheme.youtubeSpring) {
                     selectedTab = tab
@@ -379,6 +412,7 @@ private struct FloatingGlassDock: View {
                     .font(.system(size: 19, weight: .medium))
                 Text(title)
                     .font(.system(size: 10, weight: isActive ? .bold : .medium))
+                    .lineLimit(1)
             }
             .foregroundStyle(isActive ? .white : PineTheme.subtleText)
             .frame(maxWidth: .infinity)
@@ -392,399 +426,6 @@ private struct FloatingGlassDock: View {
             }
         }
         .buttonStyle(.plain)
-    }
-}
-
-struct UnifiedHomeView: View {
-    @ObservedObject var vault: VaultService
-    @ObservedObject var youtube: YouTubeService
-    @ObservedObject private var playback = VaultPlaybackManager.shared
-    @ObservedObject private var offlineStore = OfflineVideoStore.shared
-
-    @Binding var selectedCategory: YouTubeFeedCategory
-    @Binding var showSearchOverlay: Bool
-    @Binding var showSettingsSheet: Bool
-    @Binding var showAssistantSheet: Bool
-    @Binding var showAccountSheet: Bool
-    @Binding var videoToAddToPlaylist: YouTubeVideoItem?
-    var bottomInset: CGFloat = 105
-    let onOpenYouTube: (YouTubeVideoItem) -> Void
-
-    @Namespace private var chipNamespace
-
-    var body: some View {
-        ScrollView {
-            LazyVStack(spacing: 20) {
-                youtubeFeedContent
-            }
-            .padding(.top, 8)
-            .padding(.bottom, bottomInset)
-        }
-        .safeAreaInset(edge: .top, spacing: 0) {
-            VStack(spacing: 0) {
-                topNavigationBar
-                categoryPillsBar
-                Divider().overlay(PineTheme.divider)
-            }
-            .background(.ultraThinMaterial)
-            .background(PineTheme.bg.opacity(0.68))
-        }
-        .refreshable {
-            await youtube.loadHomeFeed(forceRefresh: true)
-            if vault.isSignedIn {
-                await vault.syncWithCloud(youtube: youtube)
-            }
-        }
-        .background(PineTheme.bg)
-    }
-
-    private var topNavigationBar: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 7) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(PineTheme.crimson)
-                        .frame(width: 28, height: 20)
-                    Image(systemName: "play.fill")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(.white)
-                }
-
-                Text("PinePlay")
-                    .font(.system(size: 20, weight: .bold, design: .rounded))
-                    .foregroundStyle(.white)
-            }
-
-            Spacer()
-
-            Button {
-                PineHaptics.light()
-                showAssistantSheet = true
-            } label: {
-                Image(systemName: "sparkles")
-                    .font(.system(size: 17, weight: .medium))
-                    .foregroundStyle(.white)
-                    .frame(width: 34, height: 34)
-            }
-            .accessibilityLabel("Trợ lý")
-
-            Button {
-                PineHaptics.light()
-                showSettingsSheet = true
-            } label: {
-                Image(systemName: "checkmark.shield")
-                    .font(.system(size: 18, weight: .medium))
-                    .foregroundStyle(.white)
-                    .frame(width: 34, height: 34)
-            }
-            .accessibilityLabel("Chặn quảng cáo & Cài đặt")
-
-            Button {
-                PineHaptics.light()
-                showSearchOverlay = true
-            } label: {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 18, weight: .medium))
-                    .foregroundStyle(.white)
-                    .frame(width: 34, height: 34)
-            }
-            .accessibilityLabel("Tìm kiếm")
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-    }
-
-    private var categoryPillsBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(YouTubeFeedCategory.allCases.filter { $0 != .vault }) { category in
-                    let isSelected = selectedCategory == category
-                    Button {
-                        PineHaptics.light()
-                        withAnimation(PineTheme.youtubeSpring) {
-                            selectedCategory = category
-                        }
-                    } label: {
-                        Text(category.rawValue)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(isSelected ? Color.black : Color.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background {
-                                if isSelected {
-                                    RoundedRectangle(cornerRadius: 8)
-                                        .fill(Color(white: 0.96))
-                                        .matchedGeometryEffect(id: "CATEGORY_CHIP", in: chipNamespace)
-                                } else {
-                                    RoundedRectangle(cornerRadius: 8)
-                                        .fill(PineTheme.pill.opacity(0.92))
-                                }
-                            }
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-        }
-    }
-
-    @ViewBuilder
-    private var youtubeFeedContent: some View {
-        let items = youtube.videos(for: selectedCategory)
-
-        if selectedCategory == .subscriptions && youtube.subscribedChannels.isEmpty {
-            emptyInfoCard(
-                icon: "bell.badge",
-                title: "Chưa đăng ký kênh nào",
-                subtitle: "Bấm \"Đăng ký\" ngay dưới bất kỳ video nào để theo dõi video mới tại đây.",
-                buttonTitle: "Khám phá Tất cả"
-            ) {
-                selectedCategory = .all
-            }
-        } else if items.isEmpty && youtube.isLoadingFeed {
-            ForEach(0..<3, id: \.self) { _ in
-                SkeletonFeedCard()
-            }
-        } else if items.isEmpty {
-            emptyInfoCard(
-                icon: "wifi.exclamationmark",
-                title: "Chưa tải được bảng tin đề xuất",
-                subtitle: "Kiểm tra kết nối mạng và kéo xuống để làm mới, hoặc dán link YouTube trong ô Tìm kiếm.",
-                buttonTitle: "Tải lại ngay"
-            ) {
-                Task { await youtube.loadHomeFeed(forceRefresh: true) }
-            }
-        } else {
-            ForEach(items) { item in
-                YouTubeFeedCard(
-                    item: item,
-                    service: youtube,
-                    onTap: { onOpenYouTube(item) },
-                    onSaveToPlaylist: { videoToAddToPlaylist = $0 }
-                )
-            }
-        }
-    }
-
-    private func emptyInfoCard(
-        icon: String,
-        title: String,
-        subtitle: String,
-        buttonTitle: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        VStack(spacing: 12) {
-            Image(systemName: icon)
-                .font(.system(size: 32))
-                .foregroundStyle(PineTheme.lavenderButton)
-
-            Text(title)
-                .font(.system(size: 16, weight: .bold))
-                .foregroundStyle(.white)
-                .multilineTextAlignment(.center)
-
-            Text(subtitle)
-                .font(.system(size: 13))
-                .foregroundStyle(PineTheme.subtleText)
-                .multilineTextAlignment(.center)
-
-            Button(action: action) {
-                Text(buttonTitle)
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(.black)
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 9)
-                    .background(PineTheme.lavenderButton)
-                    .clipShape(Capsule())
-            }
-        }
-        .padding(22)
-        .frame(maxWidth: .infinity)
-        .background(PineTheme.surface)
-        .clipShape(RoundedRectangle(cornerRadius: 16))
-        .padding(.horizontal, 14)
-        .padding(.top, 8)
-    }
-}
-
-private struct SkeletonFeedCard: View {
-    @State private var shimmerPhase: CGFloat = -0.7
-
-    private var shimmerOverlay: some View {
-        GeometryReader { geo in
-            LinearGradient(
-                stops: [
-                    .init(color: .clear, location: 0.0),
-                    .init(color: Color.white.opacity(0.08), location: 0.48),
-                    .init(color: .clear, location: 1.0),
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            .frame(width: geo.size.width * 1.4)
-            .offset(x: shimmerPhase * geo.size.width * 1.6)
-        }
-        .clipped()
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Rectangle()
-                .fill(PineTheme.surface)
-                .aspectRatio(16.0 / 9.0, contentMode: .fit)
-                .overlay(shimmerOverlay)
-
-            HStack(alignment: .top, spacing: 12) {
-                Circle()
-                    .fill(PineTheme.surface)
-                    .frame(width: 38, height: 38)
-                    .overlay(shimmerOverlay)
-                    .clipShape(Circle())
-
-                VStack(alignment: .leading, spacing: 6) {
-                    RoundedRectangle(cornerRadius: 4)
-                        .fill(PineTheme.surface)
-                        .frame(height: 14)
-                        .overlay(shimmerOverlay)
-                        .clipShape(RoundedRectangle(cornerRadius: 4))
-                    RoundedRectangle(cornerRadius: 4)
-                        .fill(PineTheme.surface)
-                        .frame(width: 210, height: 12)
-                        .overlay(shimmerOverlay)
-                        .clipShape(RoundedRectangle(cornerRadius: 4))
-                }
-                Spacer()
-            }
-            .padding(.horizontal, 12)
-        }
-        .onAppear {
-            withAnimation(.linear(duration: 1.35).repeatForever(autoreverses: false)) {
-                shimmerPhase = 1.2
-            }
-        }
-    }
-}
-
-private struct VaultFeedCard: View {
-    let video: VaultVideoItem
-    let queueSource: [VaultVideoItem]
-    @ObservedObject var vault: VaultService
-    @ObservedObject private var playback = VaultPlaybackManager.shared
-    @ObservedObject private var offlineStore = OfflineVideoStore.shared
-
-    var body: some View {
-        let isDownloaded = offlineStore.isDownloaded(video)
-        let isDownloading = offlineStore.isDownloading(video)
-        let isActive = playback.currentVideo?.id == video.id
-
-        VStack(alignment: .leading, spacing: 0) {
-            Button {
-                let entries = queueSource.map {
-                    VaultQueueEntry(video: $0, remoteURL: vault.streamURL(for: $0))
-                }
-                playback.play(
-                    video: video,
-                    remoteURL: vault.streamURL(for: video),
-                    inList: entries,
-                    presentSheet: true
-                )
-            } label: {
-                ZStack(alignment: .bottomTrailing) {
-                    RoundedRectangle(cornerRadius: 0)
-                        .fill(
-                            LinearGradient(
-                                colors: [Color(red: 0.08, green: 0.16, blue: 0.24), Color(red: 0.04, green: 0.06, blue: 0.09)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                        .aspectRatio(16.0 / 9.0, contentMode: .fit)
-                        .overlay {
-                            VStack(spacing: 8) {
-                                Image(systemName: isActive ? "waveform.circle.fill" : "play.circle.fill")
-                                    .font(.system(size: 46))
-                                    .foregroundStyle(isActive ? PineTheme.emerald : .white.opacity(0.92))
-                                Text(isDownloaded ? "Offline · Nghe nền Spotify" : "Kho 10 GB · 0% QC")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(PineTheme.emerald)
-                            }
-                        }
-
-                    Text(VaultService.formatBytes(video.size))
-                        .font(.system(size: 11, weight: .bold).monospacedDigit())
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
-                        .background(Color.black.opacity(0.75))
-                        .clipShape(RoundedRectangle(cornerRadius: 4))
-                        .padding(8)
-                }
-            }
-            .buttonStyle(.plain)
-
-            HStack(alignment: .top, spacing: 12) {
-                ChannelAvatarView(name: "Kho Video", size: 38)
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(video.title)
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(isActive ? PineTheme.emerald : .white)
-                        .lineLimit(2)
-
-                    Text(
-                        (isDownloaded ? "Đã tải Offline · " : "PineVault · ") +
-                        VaultService.formatBytes(video.size)
-                    )
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(PineTheme.subtleText)
-                }
-
-                Spacer()
-
-                if isDownloading {
-                    ProgressView()
-                        .tint(.white)
-                        .padding(6)
-                } else {
-                    Menu {
-                        Button {
-                            playback.playNext(video: video, remoteURL: vault.streamURL(for: video))
-                        } label: {
-                            Label("Phát tiếp theo", systemImage: "text.insert")
-                        }
-
-                        Button {
-                            playback.enqueue(video: video, remoteURL: vault.streamURL(for: video))
-                        } label: {
-                            Label("Thêm vào hàng đợi", systemImage: "text.badge.plus")
-                        }
-
-                        if isDownloaded {
-                            Button(role: .destructive) {
-                                offlineStore.removeOffline(videoKey: video.key)
-                            } label: {
-                                Label("Xóa bản Offline", systemImage: "trash")
-                            }
-                        } else if let url = vault.streamURL(for: video) {
-                            Button {
-                                Task { await offlineStore.download(video: video, from: url) }
-                            } label: {
-                                Label("Tải xem Offline", systemImage: "arrow.down.circle")
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .foregroundStyle(PineTheme.subtleText)
-                            .rotationEffect(.degrees(90))
-                            .frame(width: 30, height: 32)
-                    }
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.top, 10)
-            .padding(.bottom, 6)
-        }
     }
 }
 
@@ -807,71 +448,61 @@ struct UnifiedLibraryView: View {
     var onOpenYouTubeWebPath: ((String) -> Void)? = nil
     var onOpenYouTubeAuth: (() -> Void)? = nil
 
-    private var profileTitle: String {
+    private var profileName: String {
         if ytWeb.isYouTubeSignedIn,
-           let ytLabel = ytWeb.youtubeAccountLabel,
-           !ytLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return ytLabel
+           let realName = YouTubeWebSessionController.sanitizeAccountCandidate(ytWeb.youtubeAccountName) {
+            return realName
         }
-        if let name = vault.currentUser?.displayName, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if let name = vault.currentUser?.displayName,
+           !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return name
         }
         return ytWeb.isYouTubeSignedIn ? "Tài khoản YouTube" : "PinePlay"
     }
 
-    private var profileSubtitle: String {
+    private var profileHandleSubtitle: String {
         if ytWeb.isYouTubeSignedIn {
-            if let email = vault.currentUser?.email, !email.isEmpty {
-                return "Đã đăng nhập YouTube · \(email)"
+            if let handle = YouTubeWebSessionController.sanitizeAccountCandidate(ytWeb.youtubeAccountHandle) {
+                return handle
             }
-            return "Đã đăng nhập YouTube trực tiếp · 0% QC"
+            if let email = vault.currentUser?.email, !email.isEmpty {
+                return email
+            }
+            return "Đã đăng nhập YouTube · 0% QC"
         }
-        if let user = vault.currentUser {
-            return "Đồng bộ PinePlay · \(user.email)"
-        }
-        return "Chưa đăng nhập YouTube · 0% QC"
+        return "Chưa đăng nhập YouTube"
+    }
+
+    private var profileAvatarURL: String? {
+        ytWeb.youtubeAccountAvatarURL ?? vault.currentUser?.pictureURL
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            profileTopBar
+            libraryTopBar
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    profileIdentityBlock
-                    profileQuickPillsRow
-                    youtubeDirectShortcutsSection
-                    historyCarouselSection
-                    libraryPlaylistsSection
+                VStack(alignment: .leading, spacing: 18) {
+                    accountHeaderCard
+                    youtubeLinksListSection
+                    offlineStorageSection
+                    localHistoryRow
                 }
-                .padding(.top, 4)
+                .padding(.top, 6)
                 .padding(.bottom, bottomInset)
             }
         }
         .background(PineTheme.bg)
     }
 
-    private var profileTopBar: some View {
-        HStack(spacing: 12) {
-            Button {
-                onOpenYouTubeAuth?()
-            } label: {
-                HStack(spacing: 6) {
-                    Text(ytWeb.isYouTubeSignedIn ? "Chuyển kênh YouTube" : "Đăng nhập YouTube")
-                        .font(.system(size: 13, weight: .semibold))
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 10, weight: .bold))
-                }
+    private var libraryTopBar: some View {
+        HStack {
+            Text("Thư viện")
+                .font(.system(size: 20, weight: .bold))
                 .foregroundStyle(.white)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(PineTheme.pill)
-                .clipShape(Capsule())
-            }
-
             Spacer()
-
             Button {
+                PineHaptics.light()
                 showSearchOverlay = true
             } label: {
                 Image(systemName: "magnifyingglass")
@@ -882,6 +513,7 @@ struct UnifiedLibraryView: View {
             .accessibilityLabel("Tìm kiếm")
 
             Button {
+                PineHaptics.light()
                 showSettingsSheet = true
             } label: {
                 Image(systemName: "gearshape")
@@ -896,152 +528,120 @@ struct UnifiedLibraryView: View {
         .background(PineTheme.bg)
     }
 
-    private var profileIdentityBlock: some View {
-        HStack(spacing: 14) {
-            ChannelAvatarView(
-                name: profileTitle,
-                size: 64,
-                imageURL: vault.currentUser?.pictureURL
-            )
+    private var accountHeaderCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 14) {
+                ChannelAvatarView(
+                    name: profileName,
+                    size: 58,
+                    imageURL: profileAvatarURL
+                )
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text(profileTitle)
-                    .font(.system(size: 22, weight: .bold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(profileName)
+                        .font(.system(size: 20, weight: .bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
 
-                Text(profileSubtitle)
-                    .font(.system(size: 13))
-                    .foregroundStyle(PineTheme.subtleText)
-                    .lineLimit(1)
-
-                if ytWeb.isYouTubeSignedIn {
-                    Text("Đề xuất cá nhân, Kênh đăng ký, Lịch sử & Xem sau đang hoạt động")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(PineTheme.emerald)
-                        .lineLimit(2)
-                } else {
-                    Text("Bấm Đăng nhập YouTube để đồng bộ đề xuất, lịch sử & kênh @handle")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(PineTheme.subtleText)
-                        .lineLimit(2)
+                    Text(profileHandleSubtitle)
+                        .font(.system(size: 13))
+                        .foregroundStyle(ytWeb.isYouTubeSignedIn ? PineTheme.emerald : PineTheme.subtleText)
+                        .lineLimit(1)
                 }
+
+                Spacer(minLength: 0)
             }
 
-            Spacer()
-        }
-        .padding(.horizontal, 14)
-    }
-
-    private var profileQuickPillsRow: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
                 Button {
                     PineHaptics.light()
                     onOpenYouTubeAuth?()
                 } label: {
-                    Text(ytWeb.isYouTubeSignedIn ? "Đổi kênh YouTube" : "Đăng nhập YouTube")
-                        .font(.system(size: 13.5, weight: .semibold))
+                    Label(ytWeb.isYouTubeSignedIn ? "Đổi kênh" : "Đăng nhập", systemImage: "person.crop.circle")
+                        .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(.black)
-                        .padding(.horizontal, 16)
+                        .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
-                        .background(PineTheme.lavenderButton)
-                        .clipShape(Capsule())
+                        .background(PineTheme.lavenderButton, in: Capsule())
                 }
-
-                Button {
-                    PineHaptics.light()
-                    showAccountSheet = true
-                } label: {
-                    Text(vault.isSignedIn ? "Đồng bộ PinePlay" : "Đồng bộ PC ↔ iPhone")
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        .background(PineTheme.pill)
-                        .clipShape(Capsule())
-                }
+                .buttonStyle(.plain)
 
                 Button {
                     PineHaptics.light()
                     showQuickLinkAlert = true
                 } label: {
                     Label("Mở link", systemImage: "link")
-                        .font(.system(size: 13.5, weight: .semibold))
+                        .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 14)
+                        .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
-                        .background(PineTheme.pill)
-                        .clipShape(Capsule())
+                        .background(PineTheme.pill, in: Capsule())
                 }
-
-                Button {
-                    PineHaptics.light()
-                    showSettingsSheet = true
-                } label: {
-                    Text("Chặn quảng cáo")
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        .background(PineTheme.pill)
-                        .clipShape(Capsule())
-                }
+                .buttonStyle(.plain)
             }
-            .padding(.horizontal, 14)
         }
+        .padding(14)
+        .background(PineTheme.surface, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(Color.white.opacity(0.08), lineWidth: 0.7)
+        )
+        .padding(.horizontal, 14)
     }
 
-    private var youtubeDirectShortcutsSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("YouTube của bạn (trên cùng phiên)")
-                .font(.system(size: 18, weight: .bold))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 14)
-
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-                youtubeShortcutCard(
-                    title: "Kênh đăng ký",
-                    icon: "bell.badge.fill",
-                    tint: PineTheme.emerald,
-                    urlString: "https://m.youtube.com/feed/subscriptions"
-                )
-                youtubeShortcutCard(
-                    title: "Lịch sử xem",
-                    icon: "clock.arrow.circlepath",
-                    tint: PineTheme.lavenderButton,
-                    urlString: "https://m.youtube.com/feed/history"
-                )
-                youtubeShortcutCard(
-                    title: "Xem sau",
-                    icon: "clock.fill",
-                    tint: .white,
-                    urlString: "https://m.youtube.com/playlist?list=WL"
-                )
-                youtubeShortcutCard(
-                    title: "Video đã thích",
-                    icon: "hand.thumbsup.fill",
-                    tint: PineTheme.lavenderButton,
-                    urlString: "https://m.youtube.com/playlist?list=LL"
-                )
-                youtubeShortcutCard(
-                    title: "Danh sách phát",
-                    icon: "music.note.list",
-                    tint: .orange,
-                    urlString: "https://m.youtube.com/feed/playlists"
-                )
-                youtubeShortcutCard(
-                    title: "Trang cá nhân",
-                    icon: "person.crop.circle.fill",
-                    tint: PineTheme.emerald,
-                    urlString: "https://m.youtube.com/feed/you"
-                )
-            }
-            .padding(.horizontal, 14)
+    private var youtubeLinksListSection: some View {
+        VStack(spacing: 0) {
+            youtubeListRow(
+                title: "Kênh đăng ký",
+                icon: "bell.badge.fill",
+                tint: PineTheme.emerald,
+                urlString: "https://m.youtube.com/feed/subscriptions"
+            )
+            Divider().overlay(PineTheme.divider).padding(.leading, 50)
+            youtubeListRow(
+                title: "Lịch sử xem",
+                icon: "clock.arrow.circlepath",
+                tint: PineTheme.lavenderButton,
+                urlString: "https://m.youtube.com/feed/history"
+            )
+            Divider().overlay(PineTheme.divider).padding(.leading, 50)
+            youtubeListRow(
+                title: "Xem sau",
+                icon: "clock.fill",
+                tint: .white,
+                urlString: "https://m.youtube.com/playlist?list=WL"
+            )
+            Divider().overlay(PineTheme.divider).padding(.leading, 50)
+            youtubeListRow(
+                title: "Video đã thích",
+                icon: "hand.thumbsup.fill",
+                tint: PineTheme.lavenderButton,
+                urlString: "https://m.youtube.com/playlist?list=LL"
+            )
+            Divider().overlay(PineTheme.divider).padding(.leading, 50)
+            youtubeListRow(
+                title: "Danh sách phát",
+                icon: "music.note.list",
+                tint: .orange,
+                urlString: "https://m.youtube.com/feed/playlists"
+            )
+            Divider().overlay(PineTheme.divider).padding(.leading, 50)
+            youtubeListRow(
+                title: "Trang cá nhân",
+                icon: "person.crop.circle.fill",
+                tint: PineTheme.emerald,
+                urlString: "https://m.youtube.com/feed/you"
+            )
         }
+        .background(PineTheme.surface, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(Color.white.opacity(0.08), lineWidth: 0.7)
+        )
+        .padding(.horizontal, 14)
     }
 
-    private func youtubeShortcutCard(
+    private func youtubeListRow(
         title: String,
         icon: String,
         tint: Color,
@@ -1051,286 +651,84 @@ struct UnifiedLibraryView: View {
             PineHaptics.light()
             onOpenYouTubeWebPath?(urlString)
         } label: {
-            HStack(spacing: 10) {
+            HStack(spacing: 14) {
                 Image(systemName: icon)
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(tint)
                     .frame(width: 24)
                 Text(title)
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(.white)
-                    .lineLimit(1)
-                Spacer(minLength: 0)
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(PineTheme.subtleText)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 12)
-            .background(PineTheme.surface)
-            .clipShape(RoundedRectangle(cornerRadius: 12))
-            .overlay(
-                RoundedRectangle(cornerRadius: 12)
-                    .stroke(Color.white.opacity(0.08), lineWidth: 0.7)
-            )
+            .padding(.horizontal, 14)
+            .padding(.vertical, 13)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
 
-    private var historyCarouselSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Button {
-                    libraryDetail = .history
-                } label: {
-                    HStack(spacing: 5) {
-                        Text("Video đã xem")
-                            .font(.system(size: 18, weight: .bold))
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 14, weight: .bold))
-                    }
-                    .foregroundStyle(.white)
-                }
-                Spacer()
-                if !youtube.history.isEmpty {
-                    Button("Xem tất cả") {
-                        libraryDetail = .history
-                    }
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(PineTheme.subtleText)
-                }
-            }
-            .padding(.horizontal, 14)
-
-            if youtube.history.isEmpty {
-                Text("Video YouTube bạn đã xem sẽ xuất hiện gọn gàng tại đây.")
-                    .font(.system(size: 13))
-                    .foregroundStyle(PineTheme.subtleText)
-                    .padding(.horizontal, 14)
-            } else {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(alignment: .top, spacing: 12) {
-                        ForEach(youtube.history.prefix(12)) { item in
-                            VStack(alignment: .leading, spacing: 6) {
-                                ZStack(alignment: .bottomTrailing) {
-                                    RoundedRectangle(cornerRadius: 10)
-                                        .fill(PineTheme.surface)
-                                        .frame(width: 156, height: 88)
-                                        .overlay {
-                                            AsyncImage(url: URL(string: item.thumbnailURL)) { phase in
-                                                switch phase {
-                                                case .success(let image):
-                                                    image.resizable().scaledToFill()
-                                                default:
-                                                    PineTheme.surface
-                                                }
-                                            }
-                                        }
-                                        .clipShape(RoundedRectangle(cornerRadius: 10))
-
-                                    if let dur = item.durationText, !dur.isEmpty {
-                                        Text(dur)
-                                            .font(.system(size: 10, weight: .bold).monospacedDigit())
-                                            .foregroundStyle(.white)
-                                            .padding(.horizontal, 5)
-                                            .padding(.vertical, 2)
-                                            .background(Color.black.opacity(0.8))
-                                            .clipShape(RoundedRectangle(cornerRadius: 4))
-                                            .padding(5)
-                                    }
-                                }
-
-                                HStack(alignment: .top, spacing: 4) {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(item.title)
-                                            .font(.system(size: 13, weight: .medium))
-                                            .foregroundStyle(.white)
-                                            .lineLimit(2)
-                                            .multilineTextAlignment(.leading)
-
-                                        Text(item.channelTitle)
-                                            .font(.system(size: 11.5))
-                                            .foregroundStyle(PineTheme.subtleText)
-                                            .lineLimit(1)
-                                    }
-                                    Spacer(minLength: 0)
-
-                                    Menu {
-                                        Button("Phát tiếp theo") { youtube.playNextInQueue(item) }
-                                        Button("Thêm vào Xem sau") { youtube.enqueue(item) }
-                                        Button("Lưu vào Playlist") { videoToAddToPlaylist = item }
-                                    } label: {
-                                        Image(systemName: "ellipsis")
-                                            .font(.caption)
-                                            .foregroundStyle(PineTheme.subtleText)
-                                            .rotationEffect(.degrees(90))
-                                            .frame(width: 20, height: 24)
-                                    }
-                                }
-                            }
-                            .frame(width: 156)
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                onOpenYouTube(item)
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                }
-            }
-        }
-    }
-
-    private var libraryPlaylistsSection: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("Thư viện")
-                    .font(.system(size: 18, weight: .bold))
-                    .foregroundStyle(.white)
-                Spacer()
-                Button {
-                    showNewPlaylistAlert = true
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 32, height: 32)
-                        .background(PineTheme.pill)
-                        .clipShape(Circle())
-                }
-                .accessibilityLabel("Tạo Playlist mới")
-            }
-            .padding(.horizontal, 14)
-
-            StackedLibraryCardRow(
-                title: "Video đã thích",
-                subtitle: "Riêng tư · \(youtube.favorites.count) video",
-                thumbnailURL: youtube.favorites.first?.thumbnailURL,
-                fallbackIcon: "hand.thumbsup.fill",
-                lightCardStyle: false
-            ) {
-                libraryDetail = .favorites
-            }
-
-            StackedLibraryCardRow(
-                title: "Xem sau & Hàng đợi",
-                subtitle: "Riêng tư · \(youtube.watchQueue.count + playback.queue.count) mục",
-                thumbnailURL: nil,
-                fallbackIcon: "clock.fill",
-                lightCardStyle: true
-            ) {
-                libraryDetail = .queue
-            }
-
-            StackedLibraryCardRow(
-                title: "Video đã tải Offline",
-                subtitle: "\(offlineStore.offlineVideos.count) video · \(VaultService.formatBytes(offlineStore.totalOfflineBytes))",
-                thumbnailURL: nil,
-                fallbackIcon: "arrow.down.circle.fill",
-                lightCardStyle: false,
-                tint: Color(red: 0.10, green: 0.28, blue: 0.20)
-            ) {
-                libraryDetail = .offline
-            }
-
-            ForEach(youtube.playlists) { playlist in
-                let displayCount = max(playlist.items.count, playlist.itemCountHint ?? 0)
-                let thumb = playlist.items.first?.thumbnailURL ?? playlist.thumbnailURL
-                StackedLibraryCardRow(
-                    title: playlist.name,
-                    subtitle: playlist.isYouTubeRemote == true
-                        ? "YouTube · \(displayCount) video"
-                        : "Playlist · \(displayCount) video",
-                    thumbnailURL: thumb,
-                    fallbackIcon: "music.note.list",
-                    lightCardStyle: false
-                ) {
-                    libraryDetail = .playlist(playlist.id)
-                }
-            }
-
-            Text("Video đã tải Offline, Video đã thích và Lịch sử đồng bộ PC ↔ iPhone; các lối tắt phía trên mở trực tiếp phiên YouTube đã đăng nhập của bạn.")
-                .font(.caption2)
+    private var offlineStorageSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Video đã tải Offline")
+                .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(PineTheme.subtleText)
+                .padding(.horizontal, 18)
+
+            Button {
+                PineHaptics.light()
+                libraryDetail = .offline
+            } label: {
+                HStack(spacing: 14) {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.system(size: 20))
+                        .foregroundStyle(PineTheme.emerald)
+                        .frame(width: 24)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Video đã tải về máy")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white)
+                        Text("\(offlineStore.offlineVideos.count) video · \(VaultService.formatBytes(offlineStore.totalOfflineBytes))")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(PineTheme.subtleText)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(PineTheme.subtleText)
+                }
                 .padding(.horizontal, 14)
-                .padding(.top, 2)
+                .padding(.vertical, 13)
+                .background(PineTheme.surface, in: RoundedRectangle(cornerRadius: 16))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16)
+                        .stroke(Color.white.opacity(0.08), lineWidth: 0.7)
+                )
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, 14)
         }
     }
-}
 
-private struct StackedLibraryCardRow: View {
-    let title: String
-    let subtitle: String
-    let thumbnailURL: String?
-    let fallbackIcon: String
-    let lightCardStyle: Bool
-    var tint: Color = PineTheme.surface
-    let onTap: () -> Void
-
-    var body: some View {
-        Button(action: onTap) {
-            HStack(spacing: 14) {
-                ZStack(alignment: .top) {
-                    RoundedRectangle(cornerRadius: 8)
-                        .fill(Color.white.opacity(0.18))
-                        .frame(width: 112, height: 10)
-                        .offset(y: -4)
-
-                    Group {
-                        if lightCardStyle {
-                            RoundedRectangle(cornerRadius: 10)
-                                .fill(Color(white: 0.94))
-                                .overlay {
-                                    Image(systemName: fallbackIcon)
-                                        .font(.system(size: 24))
-                                        .foregroundStyle(.black)
-                                }
-                        } else if let thumbnailURL, let url = URL(string: thumbnailURL) {
-                            RoundedRectangle(cornerRadius: 10)
-                                .fill(PineTheme.surface)
-                                .overlay {
-                                    AsyncImage(url: url) { phase in
-                                        switch phase {
-                                        case .success(let img):
-                                            img.resizable().scaledToFill()
-                                        default:
-                                            Image(systemName: fallbackIcon)
-                                                .font(.system(size: 22))
-                                                .foregroundStyle(.white)
-                                        }
-                                    }
-                                }
-                                .clipped()
-                        } else {
-                            RoundedRectangle(cornerRadius: 10)
-                                .fill(tint)
-                                .overlay {
-                                    Image(systemName: fallbackIcon)
-                                        .font(.system(size: 22))
-                                        .foregroundStyle(.white)
-                                }
-                        }
-                    }
-                    .frame(width: 126, height: 72)
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
-                }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(title)
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                    Text(subtitle)
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(PineTheme.subtleText)
-                        .lineLimit(1)
-                }
-
-                Spacer()
-
-                Image(systemName: "chevron.right")
-                    .font(.caption)
+    private var localHistoryRow: some View {
+        Button {
+            PineHaptics.light()
+            libraryDetail = .history
+        } label: {
+            HStack(spacing: 12) {
+                Text("Lịch sử trên máy này")
+                    .font(.system(size: 13.5, weight: .medium))
                     .foregroundStyle(PineTheme.subtleText)
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(PineTheme.subtleText.opacity(0.75))
             }
-            .padding(.horizontal, 14)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 6)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -1531,19 +929,7 @@ private struct LibraryDetailSheet: View {
                 }
             }
 
-            if playlist.items.isEmpty && playlist.isYouTubeRemote == true {
-                Section {
-                    HStack(spacing: 10) {
-                        ProgressView()
-                        Text("Đang tải video trong playlist từ YouTube...")
-                            .font(.subheadline)
-                            .foregroundStyle(PineTheme.subtleText)
-                    }
-                    .task {
-                        await vault.loadRemotePlaylistItems(playlistID: playlist.id, youtube: youtube)
-                    }
-                }
-            } else if playlist.items.isEmpty {
+            if playlist.items.isEmpty {
                 Section {
                     Text("Playlist đang trống.")
                         .foregroundStyle(PineTheme.subtleText)
@@ -1598,12 +984,12 @@ private struct VaultDetailRow: View {
         HStack {
             Button {
                 let entries = queueSource.map {
-                    VaultQueueEntry(video: $0, remoteURL: vault.streamURL(for: $0))
+                    VaultQueueEntry(video: $0, remoteURL: nil)
                 }
                 onPlayStart()
                 playback.play(
                     video: video,
-                    remoteURL: vault.streamURL(for: video),
+                    remoteURL: nil,
                     inList: entries,
                     presentSheet: false
                 )
@@ -1634,19 +1020,11 @@ private struct VaultDetailRow: View {
 
             if isDownloading {
                 ProgressView()
-            } else if !isDownloaded, let url = vault.streamURL(for: video) {
-                Button {
-                    Task { await offlineStore.download(video: video, from: url) }
-                } label: {
-                    Image(systemName: "arrow.down.circle")
-                        .foregroundStyle(PineTheme.emerald)
-                }
-                .buttonStyle(.borderless)
             }
         }
         .swipeActions(edge: .leading) {
             Button("Phát tiếp") {
-                playback.playNext(video: video, remoteURL: vault.streamURL(for: video))
+                playback.playNext(video: video, remoteURL: nil)
             }
             .tint(.indigo)
         }
@@ -1774,13 +1152,21 @@ private struct UnifiedSearchOverlay: View {
                         }
 
                         if !localVaultMatches.isEmpty {
-                            Text("Trong Kho 10 GB & Offline")
+                            Text("Video đã tải Offline")
                                 .font(.subheadline.bold())
                                 .foregroundStyle(PineTheme.emerald)
                                 .padding(.horizontal, 14)
 
                             ForEach(localVaultMatches) { video in
-                                VaultFeedCard(video: video, queueSource: localVaultMatches, vault: vault)
+                                VaultDetailRow(
+                                    video: video,
+                                    queueSource: localVaultMatches,
+                                    vault: vault,
+                                    copiedVideoID: .constant(nil)
+                                ) {
+                                    dismiss()
+                                }
+                                .padding(.horizontal, 14)
                             }
                         }
 

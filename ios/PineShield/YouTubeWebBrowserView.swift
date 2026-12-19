@@ -4,39 +4,6 @@ import SwiftUI
 import UIKit
 import WebKit
 
-private enum YouTubeWebContentRules {
-    static let identifier = "PinePlayYouTubeWebAdRules"
-
-    static let json = """
-    [
-      {
-        "trigger": { "url-filter": ".*doubleclick\\\\.net.*" },
-        "action": { "type": "block" }
-      },
-      {
-        "trigger": { "url-filter": ".*googlesyndication\\\\.com.*" },
-        "action": { "type": "block" }
-      },
-      {
-        "trigger": { "url-filter": ".*googleadservices\\\\.com.*" },
-        "action": { "type": "block" }
-      },
-      {
-        "trigger": { "url-filter": ".*youtube\\\\.com/api/stats/ads.*" },
-        "action": { "type": "block" }
-      },
-      {
-        "trigger": { "url-filter": ".*youtube\\\\.com/pagead/.*" },
-        "action": { "type": "block" }
-      },
-      {
-        "trigger": { "url-filter": ".*youtube\\\\.com/ptracking.*" },
-        "action": { "type": "block" }
-      }
-    ]
-    """
-}
-
 private final class YouTubeWebWeakHandler: NSObject, WKScriptMessageHandler {
     weak var delegate: WKScriptMessageHandler?
 
@@ -63,6 +30,7 @@ private final class YouTubeWebLifecycleBag: @unchecked Sendable {
 @MainActor
 final class YouTubeWebSessionController: ObservableObject {
     static let homeURL = URL(string: "https://m.youtube.com/")!
+    static let shortsURL = URL(string: "https://m.youtube.com/shorts")!
     static let signInURL = URL(
         string: "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fm.youtube.com%2F"
     )!
@@ -71,6 +39,19 @@ final class YouTubeWebSessionController: ObservableObject {
     )!
     nonisolated static let mobileSafariUserAgent =
         "Mozilla/5.0 (iPhone; CPU iPhone OS 18_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Mobile/15E148 Safari/604.1"
+
+    private enum Keys {
+        static let accountName = "pineplay.ytweb.accountName"
+        static let accountHandle = "pineplay.ytweb.accountHandle"
+        static let accountAvatar = "pineplay.ytweb.accountAvatar"
+        static let preferVietnamese = "pineplay.ytweb.preferVietnamese"
+        static let playbackRate = "pineplay.ytweb.playbackRate"
+        static let resumeURL = "pineplay.ytweb.resumeURL"
+        static let resumeTitle = "pineplay.ytweb.resumeTitle"
+        static let resumeSeconds = "pineplay.ytweb.resumeSeconds"
+    }
+
+    static let supportedPlaybackRates: [Double] = [1.0, 1.25, 1.5, 2.0]
 
     weak var mainWebView: WKWebView?
     weak var refreshControl: UIRefreshControl?
@@ -86,7 +67,9 @@ final class YouTubeWebSessionController: ObservableObject {
     @Published var loadErrorMessage: String? = nil
 
     @Published var isYouTubeSignedIn: Bool = false
-    @Published var youtubeAccountLabel: String? = nil
+    @Published var youtubeAccountName: String? = nil
+    @Published var youtubeAccountHandle: String? = nil
+    @Published var youtubeAccountAvatarURL: String? = nil
 
     @Published var isPlaying: Bool = false
     @Published var isPiPActive: Bool = false
@@ -95,17 +78,58 @@ final class YouTubeWebSessionController: ObservableObject {
 
     @Published var currentVideoTitle: String = ""
     @Published var currentChannelName: String = ""
-    @Published var currentTime: Double = 0
-    @Published var duration: Double = 0
     @Published var playbackRate: Double = 1.0
+    @Published var preferVietnameseYouTube: Bool = true
+    @Published var sleepTimerLabel: String? = nil
+    @Published var savedResumeTitle: String? = nil
+    @Published var savedResumeSeconds: Double = 0
     @Published var oauthPopupWebView: WKWebView? = nil
+
+    // Non-@Published so frequent time updates do not trigger full SwiftUI root re-renders.
+    var currentTime: Double = 0
+    var duration: Double = 0
 
     var canGoNext: Bool = false
     var canGoPrevious: Bool = false
 
+    var youtubeAccountLabel: String? {
+        let cleanName = Self.sanitizeAccountCandidate(youtubeAccountName)
+        let cleanHandle = Self.sanitizeAccountCandidate(youtubeAccountHandle)
+        if let cleanName, let cleanHandle {
+            if cleanName.lowercased().contains(cleanHandle.lowercased()) {
+                return cleanName
+            }
+            return "\(cleanName) · \(cleanHandle)"
+        }
+        return cleanName ?? cleanHandle
+    }
+
+    var isHomeFeedPage: Bool {
+        !isShortsPage && Self.isMainFeedURL(currentURL)
+    }
+
+    var hasResumeCandidate: Bool {
+        guard let urlStr = UserDefaults.standard.string(forKey: Keys.resumeURL),
+              !urlStr.isEmpty,
+              savedResumeSeconds >= 5 else {
+            return false
+        }
+        return true
+    }
+
+    var formattedPlaybackRate: String {
+        if abs(playbackRate - Double(Int(playbackRate))) < 0.01 {
+            return String(format: "%.0fx", playbackRate)
+        }
+        return String(format: "%.2gx", playbackRate)
+    }
+
     fileprivate var userRequestedPause = false
     fileprivate var backgroundKeepAliveUntil: TimeInterval = 0
     fileprivate var didLastNavigationFail = false
+    fileprivate var pendingRestoreSeekSeconds: Double? = nil
+    fileprivate var webContentRetryTimestamps: [TimeInterval] = []
+    fileprivate var sleepAtEndOfCurrentVideo = false
 
     private let lifecycleBag = YouTubeWebLifecycleBag()
     private var audioSessionConfigured = false
@@ -114,34 +138,158 @@ final class YouTubeWebSessionController: ObservableObject {
     private var artworkTask: Task<Void, Never>?
     private var pipHintDismissTask: Task<Void, Never>?
     private var refreshTimeoutTask: Task<Void, Never>?
+    private var sleepTimerTask: Task<Void, Never>?
     private var lastNowPlayingSync: TimeInterval = 0
+    private var lastResumePersist: TimeInterval = 0
     private var webBackgroundedWithoutPiP = false
     private var didShowAutoPiPHintForURL = ""
     private var wasPlayingBeforeInterruption = false
 
     init() {
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: Keys.preferVietnamese) != nil {
+            self.preferVietnameseYouTube = defaults.bool(forKey: Keys.preferVietnamese)
+        } else {
+            self.preferVietnameseYouTube = true
+        }
+        let savedRate = defaults.double(forKey: Keys.playbackRate)
+        if Self.supportedPlaybackRates.contains(savedRate) {
+            self.playbackRate = savedRate
+        }
+        self.youtubeAccountName = Self.sanitizeAccountCandidate(defaults.string(forKey: Keys.accountName))
+        self.youtubeAccountHandle = Self.sanitizeAccountCandidate(defaults.string(forKey: Keys.accountHandle))
+        self.youtubeAccountAvatarURL = Self.sanitizeAvatarURL(defaults.string(forKey: Keys.accountAvatar))
+        if let savedTitle = defaults.string(forKey: Keys.resumeTitle), !savedTitle.isEmpty {
+            self.savedResumeTitle = savedTitle
+            self.savedResumeSeconds = defaults.double(forKey: Keys.resumeSeconds)
+        }
+
         VaultPlaybackManager.shared.activeYouTubeWebController = self
         installLifecycleObservers()
         refreshYouTubeAuthCookies()
     }
 
+    // MARK: - Language & Account Sanitizers
+
+    nonisolated static func sanitizeAccountCandidate(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let cleaned = raw
+            .replacingOccurrences(of: "\u{00A0}", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty, cleaned.count <= 80 else { return nil }
+        let lower = cleaned.lowercased()
+        let forbiddenPrefixes = [
+            "subscribe",
+            "unsubscribe",
+            "subscribed",
+            "đăng ký",
+            "đã đăng ký",
+            "hủy đăng ký",
+            "theo dõi",
+            "đang theo dõi",
+            "bỏ theo dõi",
+        ]
+        for prefix in forbiddenPrefixes where lower.hasPrefix(prefix) {
+            return nil
+        }
+        if lower.contains("subscribe to ") || lower.contains("đăng ký kênh ") {
+            return nil
+        }
+        return cleaned
+    }
+
+    nonisolated static func sanitizeAvatarURL(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http" else {
+            return nil
+        }
+        return trimmed
+    }
+
+    func applyVerifiedAccount(name: String?, handle: String?, avatarURL: String?) {
+        let cleanName = Self.sanitizeAccountCandidate(name)
+        let cleanHandle = Self.sanitizeAccountCandidate(handle)
+        let cleanAvatar = Self.sanitizeAvatarURL(avatarURL)
+        let defaults = UserDefaults.standard
+
+        if let cleanName, cleanName != youtubeAccountName {
+            youtubeAccountName = cleanName
+            defaults.set(cleanName, forKey: Keys.accountName)
+        }
+        if let cleanHandle, cleanHandle != youtubeAccountHandle {
+            youtubeAccountHandle = cleanHandle
+            defaults.set(cleanHandle, forKey: Keys.accountHandle)
+        }
+        if let cleanAvatar, cleanAvatar != youtubeAccountAvatarURL {
+            youtubeAccountAvatarURL = cleanAvatar
+            defaults.set(cleanAvatar, forKey: Keys.accountAvatar)
+        }
+    }
+
+    func localizedYouTubeURL(_ url: URL) -> URL {
+        guard preferVietnameseYouTube,
+              var comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let host = comps.host?.lowercased(),
+              host == "m.youtube.com" || host == "www.youtube.com" || host == "youtube.com" else {
+            return url
+        }
+        var items = comps.queryItems ?? []
+        if !items.contains(where: { $0.name == "hl" }) {
+            items.append(URLQueryItem(name: "hl", value: "vi"))
+            comps.queryItems = items
+        }
+        return comps.url ?? url
+    }
+
+    func setPreferVietnameseYouTube(_ enabled: Bool) {
+        guard preferVietnameseYouTube != enabled else { return }
+        preferVietnameseYouTube = enabled
+        UserDefaults.standard.set(enabled, forKey: Keys.preferVietnamese)
+
+        guard let webView = mainWebView,
+              let active = webView.url,
+              var comps = URLComponents(url: active, resolvingAgainstBaseURL: false),
+              let host = comps.host?.lowercased(),
+              host == "m.youtube.com" || host == "www.youtube.com" || host == "youtube.com" else {
+            return
+        }
+        var items = (comps.queryItems ?? []).filter { $0.name != "hl" }
+        if enabled {
+            items.append(URLQueryItem(name: "hl", value: "vi"))
+        }
+        comps.queryItems = items.isEmpty ? nil : items
+        if let target = comps.url {
+            load(url: target)
+        }
+    }
+
     // MARK: - Navigation & Reload
 
-    func load(url: URL) {
+    func load(url: URL, applyLanguage: Bool = true) {
+        let finalURL = applyLanguage ? localizedYouTubeURL(url) : url
         loadErrorMessage = nil
         didLastNavigationFail = false
-        if let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" {
-            lastValidURL = url
-            currentURL = url
+        if let scheme = finalURL.scheme?.lowercased(), scheme == "https" || scheme == "http" {
+            lastValidURL = finalURL
+            currentURL = finalURL
         }
-        updateShortsRefreshMode(for: url)
-        mainWebView?.load(URLRequest(url: url))
+        updateShortsRefreshMode(for: finalURL)
+        mainWebView?.load(URLRequest(url: finalURL))
     }
 
     func goBack() {
         PineHaptics.light()
         loadErrorMessage = nil
-        mainWebView?.goBack()
+        if mainWebView?.canGoBack == true {
+            mainWebView?.goBack()
+        } else if isShortsPage {
+            load(url: Self.homeURL)
+        }
     }
 
     func goForward() {
@@ -155,10 +303,18 @@ final class YouTubeWebSessionController: ObservableObject {
         load(url: Self.homeURL)
     }
 
+    func openShorts() {
+        PineHaptics.light()
+        if Self.isShortsURL(mainWebView?.url ?? currentURL) {
+            return
+        }
+        load(url: Self.shortsURL)
+    }
+
     func openYouTubeSignInOrSwitcher() {
         PineHaptics.light()
         loadErrorMessage = nil
-        load(url: isYouTubeSignedIn ? Self.accountSwitcherURL : Self.signInURL)
+        load(url: isYouTubeSignedIn ? Self.accountSwitcherURL : Self.signInURL, applyLanguage: false)
     }
 
     func openYouTubePath(_ urlString: String) {
@@ -167,8 +323,16 @@ final class YouTubeWebSessionController: ObservableObject {
         load(url: target)
     }
 
-    func reloadCurrentPage() {
+    func reloadCurrentPage(fromPullToRefresh: Bool = false) {
         guard let webView = mainWebView else { return }
+        // Guard against SPA transitions into /shorts right before reloading.
+        let liveURL = webView.url ?? currentURL
+        if fromPullToRefresh && Self.isShortsURL(liveURL) {
+            updateShortsRefreshMode(for: liveURL)
+            finishRefreshing()
+            return
+        }
+
         loadErrorMessage = nil
         isRefreshing = true
         refreshTimeoutTask?.cancel()
@@ -181,7 +345,7 @@ final class YouTubeWebSessionController: ObservableObject {
         let currentAbs = webView.url?.absoluteString ?? ""
         if didLastNavigationFail || webView.url == nil || currentAbs == "about:blank" {
             didLastNavigationFail = false
-            webView.load(URLRequest(url: lastValidURL))
+            webView.load(URLRequest(url: localizedYouTubeURL(lastValidURL)))
             return
         }
 
@@ -202,7 +366,7 @@ final class YouTubeWebSessionController: ObservableObject {
     func handleHomeTabRetapped() {
         PineHaptics.light()
         let activeURL = mainWebView?.url ?? currentURL
-        if Self.isMainFeedURL(activeURL) {
+        if !Self.isShortsURL(activeURL) && Self.isMainFeedURL(activeURL) {
             mainWebView?.evaluateJavaScript("window.__pineYT && window.__pineYT.scrollToTop && window.__pineYT.scrollToTop();")
             mainWebView?.scrollView.setContentOffset(.zero, animated: true)
             reloadCurrentPage()
@@ -216,6 +380,10 @@ final class YouTubeWebSessionController: ObservableObject {
         if isShortsPage != isShorts {
             isShortsPage = isShorts
         }
+        mainWebView?.evaluateJavaScript(
+            "document.documentElement.classList.toggle('pine-shorts-page', \(isShorts ? "true" : "false"));",
+            completionHandler: nil
+        )
         guard let scrollView = mainWebView?.scrollView else { return }
         if isShorts {
             finishRefreshing()
@@ -223,6 +391,7 @@ final class YouTubeWebSessionController: ObservableObject {
                 scrollView.refreshControl = nil
             }
             scrollView.alwaysBounceVertical = false
+            scrollView.bounces = false
         } else {
             if let rc = refreshControl, scrollView.refreshControl !== rc {
                 scrollView.refreshControl = rc
@@ -247,7 +416,145 @@ final class YouTubeWebSessionController: ObservableObject {
 
     nonisolated static func isShortsURL(_ url: URL?) -> Bool {
         guard let url else { return false }
-        return url.path.lowercased().hasPrefix("/shorts")
+        let path = url.path.lowercased()
+        return path == "/shorts" || path.hasPrefix("/shorts/")
+    }
+
+    nonisolated static func isWatchURL(_ url: URL?) -> Bool {
+        guard let url else { return false }
+        let path = url.path.lowercased()
+        return path == "/watch" && (url.query?.lowercased().contains("v=") == true)
+    }
+
+    // MARK: - Playback Speed, Sleep Timer & Resume Watch
+
+    func setPlaybackRate(_ rate: Double) {
+        let clamped = Self.supportedPlaybackRates.contains(rate) ? rate : 1.0
+        playbackRate = clamped
+        UserDefaults.standard.set(clamped, forKey: Keys.playbackRate)
+        mainWebView?.evaluateJavaScript(
+            "window.__pineYT && window.__pineYT.setPlaybackRate && window.__pineYT.setPlaybackRate(\(clamped));",
+            completionHandler: nil
+        )
+        PineHaptics.light()
+        showPiPHint("Tốc độ phát: \(formattedPlaybackRate)")
+        updateNowPlayingInfo(force: true)
+    }
+
+    func setSleepTimerMinutes(_ minutes: Int) {
+        sleepTimerTask?.cancel()
+        sleepTimerTask = nil
+        sleepAtEndOfCurrentVideo = false
+
+        guard minutes > 0 else {
+            sleepTimerLabel = nil
+            showPiPHint("Đã tắt hẹn giờ ngủ")
+            return
+        }
+
+        PineHaptics.light()
+        sleepTimerLabel = "\(minutes)p"
+        showPiPHint("Sẽ tạm dừng sau \(minutes) phút")
+        sleepTimerTask = Task { @MainActor [weak self] in
+            var remaining = minutes * 60
+            while !Task.isCancelled && remaining > 0 {
+                let step = min(15, remaining)
+                try? await Task.sleep(nanoseconds: UInt64(step) * 1_000_000_000)
+                if Task.isCancelled { return }
+                remaining -= step
+                if remaining > 0 {
+                    let minsLeft = max(1, Int(ceil(Double(remaining) / 60.0)))
+                    self?.sleepTimerLabel = "\(minsLeft)p"
+                }
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.sleepTimerLabel = nil
+            self.pause()
+            self.showPiPHint("Đã tạm dừng theo hẹn giờ tắt ngủ.")
+        }
+    }
+
+    func setSleepAtEndOfVideo() {
+        sleepTimerTask?.cancel()
+        sleepTimerTask = nil
+        sleepAtEndOfCurrentVideo = true
+        sleepTimerLabel = "Hết video"
+        PineHaptics.light()
+        showPiPHint("Sẽ tạm dừng khi hết video hiện tại")
+    }
+
+    func cancelSleepTimer() {
+        sleepTimerTask?.cancel()
+        sleepTimerTask = nil
+        sleepAtEndOfCurrentVideo = false
+        sleepTimerLabel = nil
+    }
+
+    fileprivate func persistResumePointIfNeeded(force: Bool = false) {
+        guard Self.isWatchURL(currentURL), currentTime >= 5 else { return }
+        if duration > 0 && currentTime >= duration - 10 {
+            clearSavedResume()
+            return
+        }
+        let now = Date().timeIntervalSinceReferenceDate
+        if !force && now - lastResumePersist < 5.0 { return }
+        lastResumePersist = now
+
+        let defaults = UserDefaults.standard
+        defaults.set(currentURL.absoluteString, forKey: Keys.resumeURL)
+        let title = currentVideoTitle.isEmpty ? pageTitle : currentVideoTitle
+        defaults.set(title, forKey: Keys.resumeTitle)
+        defaults.set(currentTime, forKey: Keys.resumeSeconds)
+        if savedResumeTitle != title { savedResumeTitle = title }
+        savedResumeSeconds = currentTime
+    }
+
+    func resumeLastWatch() {
+        guard let urlStr = UserDefaults.standard.string(forKey: Keys.resumeURL),
+              let url = URL(string: urlStr) else {
+            return
+        }
+        PineHaptics.light()
+        pendingRestoreSeekSeconds = savedResumeSeconds >= 5 ? savedResumeSeconds : nil
+        load(url: url)
+    }
+
+    func dismissResumeCandidate() {
+        clearSavedResume()
+    }
+
+    private func clearSavedResume() {
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: Keys.resumeURL)
+        defaults.removeObject(forKey: Keys.resumeTitle)
+        defaults.removeObject(forKey: Keys.resumeSeconds)
+        savedResumeTitle = nil
+        savedResumeSeconds = 0
+    }
+
+    fileprivate func handleVideoEnded() {
+        persistResumePointIfNeeded(force: true)
+        if sleepAtEndOfCurrentVideo {
+            sleepAtEndOfCurrentVideo = false
+            sleepTimerLabel = nil
+            pause()
+            showPiPHint("Đã tạm dừng khi kết thúc video.")
+        }
+    }
+
+    fileprivate func applyPendingSeekAndRateIfNeeded() {
+        mainWebView?.evaluateJavaScript(
+            "window.__pineYT && window.__pineYT.setPlaybackRate && window.__pineYT.setPlaybackRate(\(playbackRate));",
+            completionHandler: nil
+        )
+        if let seekSec = pendingRestoreSeekSeconds, seekSec >= 1 {
+            pendingRestoreSeekSeconds = nil
+            let clamped = max(0, seekSec)
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 650_000_000)
+                self?.seekTo(clamped)
+            }
+        }
     }
 
     // MARK: - Media, Background Audio & PiP
@@ -284,6 +591,7 @@ final class YouTubeWebSessionController: ObservableObject {
 
     func pause() {
         userRequestedPause = true
+        persistResumePointIfNeeded(force: true)
         mainWebView?.evaluateJavaScript("window.__pineYT && window.__pineYT.pause && window.__pineYT.pause();")
         isPlaying = false
         updateNowPlayingInfo(force: true)
@@ -315,7 +623,7 @@ final class YouTubeWebSessionController: ObservableObject {
         pipHintDismissTask?.cancel()
         pipHintMessage = message
         pipHintDismissTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 4_500_000_000)
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
             guard !Task.isCancelled, let self else { return }
             self.pipHintMessage = nil
         }
@@ -378,7 +686,7 @@ final class YouTubeWebSessionController: ObservableObject {
         }
     }
 
-    // MARK: - Auth Cookie Detection & Selective Sign Out
+    // MARK: - Auth Cookie Detection & Sign Out
 
     func refreshYouTubeAuthCookies() {
         WKWebsiteDataStore.default().httpCookieStore.getAllCookies { [weak self] cookies in
@@ -399,13 +707,20 @@ final class YouTubeWebSessionController: ObservableObject {
                 guard let self else { return }
                 self.isYouTubeSignedIn = signedIn
                 if !signedIn {
-                    self.youtubeAccountLabel = nil
+                    self.youtubeAccountName = nil
+                    self.youtubeAccountHandle = nil
+                    self.youtubeAccountAvatarURL = nil
+                    let defaults = UserDefaults.standard
+                    defaults.removeObject(forKey: Keys.accountName)
+                    defaults.removeObject(forKey: Keys.accountHandle)
+                    defaults.removeObject(forKey: Keys.accountAvatar)
                 }
             }
         }
     }
 
     func signOutYouTubeWeb() async {
+        // Note: clears shared google.com / youtube.com web cookies inside WKWebsiteDataStore.default().
         let store = WKWebsiteDataStore.default()
         let cookies = await withCheckedContinuation { continuation in
             store.httpCookieStore.getAllCookies { all in
@@ -442,11 +757,17 @@ final class YouTubeWebSessionController: ObservableObject {
         }
 
         isYouTubeSignedIn = false
-        youtubeAccountLabel = nil
+        youtubeAccountName = nil
+        youtubeAccountHandle = nil
+        youtubeAccountAvatarURL = nil
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: Keys.accountName)
+        defaults.removeObject(forKey: Keys.accountHandle)
+        defaults.removeObject(forKey: Keys.accountAvatar)
         load(url: Self.homeURL)
     }
 
-    // MARK: - App Lifecycle & Interruption Handlers
+    // MARK: - App Lifecycle, Interruption & Audio Route Handlers
 
     private func installLifecycleObservers() {
         let nc = NotificationCenter.default
@@ -483,10 +804,22 @@ final class YouTubeWebSessionController: ObservableObject {
             }
         }
 
-        lifecycleBag.observers = [bgToken, fgToken, intToken]
+        let routeToken = nc.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let reasonRaw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            Task { @MainActor [weak self] in
+                self?.handleAudioRouteChange(reasonRaw: reasonRaw)
+            }
+        }
+
+        lifecycleBag.observers = [bgToken, fgToken, intToken, routeToken]
     }
 
     private func handleDidEnterBackground() {
+        persistResumePointIfNeeded(force: true)
         guard isPlaying && !userRequestedPause else { return }
         if !isPiPActive {
             webBackgroundedWithoutPiP = true
@@ -541,6 +874,17 @@ final class YouTubeWebSessionController: ObservableObject {
             break
         }
     }
+
+    private func handleAudioRouteChange(reasonRaw: UInt?) {
+        guard let reasonRaw,
+              let reason = AVAudioSession.RouteChangeReason(rawValue: reasonRaw) else {
+            return
+        }
+        if reason == .oldDeviceUnavailable && isPlaying {
+            pause()
+            showPiPHint("Đã tạm dừng khi ngắt kết nối tai nghe.")
+        }
+    }
 }
 
 struct YouTubeWebViewRepresentable: UIViewRepresentable {
@@ -564,12 +908,14 @@ struct YouTubeWebViewRepresentable: UIViewRepresentable {
                     sender.endRefreshing()
                     return
                 }
-                if ctrl.isShortsPage {
+                let liveURL = self.webView?.url ?? ctrl.currentURL
+                if YouTubeWebSessionController.isShortsURL(liveURL) || ctrl.isShortsPage {
+                    ctrl.updateShortsRefreshMode(for: liveURL)
                     ctrl.finishRefreshing()
                     return
                 }
                 PineHaptics.light()
-                ctrl.reloadCurrentPage()
+                ctrl.reloadCurrentPage(fromPullToRefresh: true)
             }
         }
 
@@ -636,7 +982,6 @@ struct YouTubeWebViewRepresentable: UIViewRepresentable {
                     let pipSupported = (payload["pipSupported"] as? NSNumber)?.boolValue ?? false
                     let title = (payload["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                     let channel = (payload["channel"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    let accountHint = (payload["accountLabel"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
                     let now = Date().timeIntervalSinceReferenceDate
                     if !playing && !ctrl.userRequestedPause && now < ctrl.backgroundKeepAliveUntil {
@@ -645,7 +990,7 @@ struct YouTubeWebViewRepresentable: UIViewRepresentable {
                             "window.__pineYT && window.__pineYT.keepAlive && window.__pineYT.keepAlive();",
                             completionHandler: nil
                         )
-                    } else {
+                    } else if ctrl.isPlaying != playing {
                         ctrl.isPlaying = playing
                     }
                     if playing {
@@ -653,13 +998,20 @@ struct YouTubeWebViewRepresentable: UIViewRepresentable {
                     }
                     if cur.isFinite && cur >= 0 { ctrl.currentTime = cur }
                     if dur.isFinite && dur >= 0 { ctrl.duration = dur }
-                    if rate.isFinite && rate > 0 { ctrl.playbackRate = rate }
-                    ctrl.isPiPActive = pipActive
-                    if pipSupported { ctrl.canStartPiP = true }
-                    if !title.isEmpty { ctrl.currentVideoTitle = title }
-                    if !channel.isEmpty { ctrl.currentChannelName = channel }
-                    if !accountHint.isEmpty { ctrl.youtubeAccountLabel = accountHint }
+                    if rate.isFinite && rate > 0 && abs(ctrl.playbackRate - rate) > 0.01 {
+                        if YouTubeWebSessionController.supportedPlaybackRates.contains(rate) {
+                            ctrl.playbackRate = rate
+                        }
+                    }
+                    if ctrl.isPiPActive != pipActive { ctrl.isPiPActive = pipActive }
+                    if pipSupported && !ctrl.canStartPiP { ctrl.canStartPiP = true }
+                    if !title.isEmpty && ctrl.currentVideoTitle != title { ctrl.currentVideoTitle = title }
+                    if !channel.isEmpty && ctrl.currentChannelName != channel { ctrl.currentChannelName = channel }
+                    ctrl.persistResumePointIfNeeded(force: false)
                     ctrl.updateNowPlayingInfo(force: false)
+
+                case "videoEnded":
+                    ctrl.handleVideoEnded()
 
                 case "pipState":
                     let active = (payload["active"] as? NSNumber)?.boolValue ?? false
@@ -680,11 +1032,11 @@ struct YouTubeWebViewRepresentable: UIViewRepresentable {
                     }
                     ctrl.refreshYouTubeAuthCookies()
 
-                case "accountHint":
-                    if let label = (payload["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                       !label.isEmpty {
-                        ctrl.youtubeAccountLabel = label
-                    }
+                case "verifiedAccount":
+                    let name = payload["name"] as? String
+                    let handle = payload["handle"] as? String
+                    let avatarURL = payload["avatarURL"] as? String
+                    ctrl.applyVerifiedAccount(name: name, handle: handle, avatarURL: avatarURL)
 
                 default:
                     break
@@ -713,6 +1065,7 @@ struct YouTubeWebViewRepresentable: UIViewRepresentable {
                         ctrl.lastValidURL = url
                         ctrl.updateShortsRefreshMode(for: url)
                         ctrl.refreshArtworkIfNeeded(for: url.absoluteString)
+                        ctrl.applyPendingSeekAndRateIfNeeded()
                     }
                 }
                 ctrl.refreshYouTubeAuthCookies()
@@ -725,6 +1078,25 @@ struct YouTubeWebViewRepresentable: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
             handleNavigationFailure(for: webView, error: error)
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            guard webView === self.webView else { return }
+            Task { @MainActor [weak self] in
+                guard let self, let ctrl = self.controller else { return }
+                let now = Date().timeIntervalSinceReferenceDate
+                ctrl.webContentRetryTimestamps.removeAll { now - $0 > 30.0 }
+                guard ctrl.webContentRetryTimestamps.count < 2 else {
+                    ctrl.loadErrorMessage = "Trình phát vừa bị hệ thống tạm đóng. Chạm Tải lại để tiếp tục."
+                    return
+                }
+                ctrl.webContentRetryTimestamps.append(now)
+                if ctrl.currentTime >= 3 {
+                    ctrl.pendingRestoreSeekSeconds = ctrl.currentTime
+                }
+                let recoveryURL = ctrl.lastValidURL
+                ctrl.load(url: recoveryURL, applyLanguage: false)
+            }
         }
 
         private func handleNavigationFailure(for webView: WKWebView, error: Error) {
@@ -846,11 +1218,68 @@ struct YouTubeWebViewRepresentable: UIViewRepresentable {
         }
     }
 
+    // Core OLED dark + native YouTube mobile chrome hiding + static ad removal + Shorts callout lock.
+    // Injected idempotently atDocumentStart to reduce flashes and double-bar artifacts.
+    private static let coreStartCSSScript = """
+    (function () {
+      try {
+        var styleId = 'pine-yt-core-css';
+        if (document.getElementById(styleId)) return;
+
+        var css = [
+          'html, body, ytm-app { background: #000000 !important; color-scheme: dark !important; }',
+          'ytm-mobile-topbar-renderer, ytm-pivot-bar-renderer,',
+          'ytm-app-banner-renderer, ytm-mealbar-promo-renderer, ytm-promo-renderer,',
+          'ytm-statement-banner-renderer, ytm-promoted-sparkles-web-renderer,',
+          'ytm-promoted-video-renderer, ytm-in-feed-ad-layout-renderer,',
+          'ytm-ad-slot-renderer, ad-slot-renderer, ytm-companion-slot,',
+          '.ytp-ad-overlay-container, .ytp-ad-text-overlay,',
+          'a[href^="vnd.youtube:"], a[href^="youtube:"], a[href*="apps.apple.com"],',
+          '[data-e2e="open-app-button"] {',
+          '  display: none !important;',
+          '  opacity: 0 !important;',
+          '  pointer-events: none !important;',
+          '  max-height: 0 !important;',
+          '  overflow: hidden !important;',
+          '}',
+          'html:not(.pine-shorts-page) ytm-app { padding-bottom: 84px !important; }',
+          'ytm-reel-player-header-renderer, ytm-reel-player-overlay-renderer,',
+          '.reel-player-overlay-main-content, .reel-player-header-renderer,',
+          '.ytmReelPlayerOverlayRendererTitle, .ytShortsVideoTitleViewHost {',
+          '  user-select: none !important;',
+          '  -webkit-user-select: none !important;',
+          '  -webkit-touch-callout: none !important;',
+          '}'
+        ].join('\\n');
+
+        var attach = function () {
+          if (document.getElementById(styleId)) return;
+          var s = document.createElement('style');
+          s.id = styleId;
+          s.textContent = css;
+          (document.head || document.documentElement).appendChild(s);
+        };
+        attach();
+        if (!document.head && document.addEventListener) {
+          var orig = window.__pineOrigDocAddEventListener || document.addEventListener;
+          orig.call(document, 'DOMContentLoaded', attach, { once: true });
+        }
+        var p = String(location.pathname || '').toLowerCase();
+        if (p === '/shorts' || p.indexOf('/shorts/') === 0) {
+          document.documentElement.classList.add('pine-shorts-page');
+        }
+      } catch (e) {}
+    })();
+    """
+
     private static let mediaAndAdBlockScript = """
     (function () {
       try {
         if (window.__pineYTWebInstalled) return;
         window.__pineYTWebInstalled = true;
+
+        var origWinAdd = window.__pineOrigWinAddEventListener || window.addEventListener;
+        var origDocAdd = window.__pineOrigDocAddEventListener || document.addEventListener;
 
         function notify(payload) {
           try {
@@ -860,44 +1289,22 @@ struct YouTubeWebViewRepresentable: UIViewRepresentable {
           } catch (e) {}
         }
 
-        // Keep background audio playing when switching apps or locking screen.
-        var defineFalse = function (obj, prop) {
-          try { Object.defineProperty(obj, prop, { get: function () { return false; }, configurable: true }); } catch (e) {}
-        };
-        var defineVisible = function (obj, prop) {
-          try { Object.defineProperty(obj, prop, { get: function () { return 'visible'; }, configurable: true }); } catch (e) {}
-        };
-        defineFalse(document, 'hidden');
-        defineFalse(document, 'webkitHidden');
-        defineVisible(document, 'visibilityState');
-        defineVisible(document, 'webkitVisibilityState');
-        if (typeof Document !== 'undefined' && Document.prototype) {
-          defineFalse(Document.prototype, 'hidden');
-          defineFalse(Document.prototype, 'webkitHidden');
-          defineVisible(Document.prototype, 'visibilityState');
-          defineVisible(Document.prototype, 'webkitVisibilityState');
+        function isShortsPath(pathname) {
+          var p = String(pathname || '').toLowerCase();
+          return p === '/shorts' || p.indexOf('/shorts/') === 0;
         }
-        var blockedEvents = { visibilitychange: true, webkitvisibilitychange: true, pagehide: true, blur: true };
-        var origWinAdd = window.addEventListener;
-        var origDocAdd = document.addEventListener;
-        window.addEventListener = function (type, listener, options) {
-          if (blockedEvents[String(type || '').toLowerCase()]) return;
-          return origWinAdd.apply(this, arguments);
-        };
-        document.addEventListener = function (type, listener, options) {
-          if (blockedEvents[String(type || '').toLowerCase()]) return;
-          return origDocAdd.apply(this, arguments);
-        };
-        ['visibilitychange', 'webkitvisibilitychange', 'pagehide', 'blur'].forEach(function (name) {
-          try {
-            origWinAdd.call(window, name, function (evt) {
-              if (evt && evt.stopImmediatePropagation) evt.stopImmediatePropagation();
-            }, true);
-            origDocAdd.call(document, name, function (evt) {
-              if (evt && evt.stopImmediatePropagation) evt.stopImmediatePropagation();
-            }, true);
-          } catch (err) {}
-        });
+
+        function isValidAccountText(raw) {
+          var t = String(raw || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim();
+          if (!t || t.length > 80) return '';
+          var low = t.toLowerCase();
+          var bad = ['subscribe', 'unsubscribe', 'subscribed', 'đăng ký', 'đã đăng ký', 'hủy đăng ký', 'theo dõi', 'đang theo dõi', 'bỏ theo dõi'];
+          for (var i = 0; i < bad.length; i++) {
+            if (low.indexOf(bad[i]) === 0) return '';
+          }
+          if (low.indexOf('subscribe to ') !== -1 || low.indexOf('đăng ký kênh ') !== -1) return '';
+          return t;
+        }
 
         // Prevent native app deep-link hijacks.
         origDocAdd.call(document, 'click', function (evt) {
@@ -918,6 +1325,10 @@ struct YouTubeWebViewRepresentable: UIViewRepresentable {
 
         var pineAdGuardMutedByUs = false;
         var pineLastMutedState = null;
+        var pinePreferredRate = 1.0;
+        var pineLastTimeEmit = 0;
+        var pineAdTimer = null;
+        var pineLastAcctKey = '';
 
         function findActiveVideo() {
           var videos = Array.prototype.slice.call(document.querySelectorAll('video'));
@@ -931,18 +1342,98 @@ struct YouTubeWebViewRepresentable: UIViewRepresentable {
           return videos[0];
         }
 
-        function readMeta() {
+        function readPlaybackMeta() {
           var titleEl = document.querySelector('h2.slim-video-information-title, .slim-video-information-title, ytm-slim-video-metadata-section-renderer h2, #title h1');
           var chanEl = document.querySelector('.slim-owner-channel-name, ytm-slim-owner-renderer .YtmSlimOwnerChannelName, #channel-name');
           var rawTitle = titleEl ? (titleEl.innerText || titleEl.textContent || '') : (document.title || '');
           rawTitle = rawTitle.replace(/\\s*-\\s*YouTube$/i, '').trim();
           var rawChan = chanEl ? (chanEl.innerText || chanEl.textContent || '').trim() : '';
-          var avatarBtn = document.querySelector('button[aria-label*="@"], a[aria-label*="@"], .profile-icon-img[alt], img[alt*="Avatar"]');
-          var acctLabel = '';
-          if (avatarBtn) {
-            acctLabel = (avatarBtn.getAttribute('aria-label') || avatarBtn.getAttribute('alt') || '').trim();
+          return { title: rawTitle, channel: rawChan };
+        }
+
+        function findActiveAccountHeaderInObject(root, depth, state) {
+          if (!root || typeof root !== 'object' || depth > 8 || state.visited > 260) return null;
+          state.visited += 1;
+          if (root.activeAccountHeaderRenderer && typeof root.activeAccountHeaderRenderer === 'object') {
+            return root.activeAccountHeaderRenderer;
           }
-          return { title: rawTitle, channel: rawChan, accountLabel: acctLabel };
+          var keys = Array.isArray(root) ? null : Object.keys(root);
+          var len = keys ? keys.length : root.length;
+          for (var i = 0; i < len && i < 40; i++) {
+            var val = keys ? root[keys[i]] : root[i];
+            if (val && typeof val === 'object') {
+              var found = findActiveAccountHeaderInObject(val, depth + 1, state);
+              if (found) return found;
+            }
+          }
+          return null;
+        }
+
+        function textOfRun(node) {
+          if (!node) return '';
+          if (typeof node.simpleText === 'string') return node.simpleText;
+          if (Array.isArray(node.runs) && node.runs.length && typeof node.runs[0].text === 'string') return node.runs[0].text;
+          return '';
+        }
+
+        function emitVerifiedAccount(name, handle, avatarURL) {
+          var cleanName = isValidAccountText(name);
+          var cleanHandle = isValidAccountText(handle);
+          var cleanAvatar = (avatarURL && /^https?:\\/\\//i.test(avatarURL)) ? avatarURL : '';
+          if (!cleanName && !cleanHandle && !cleanAvatar) return;
+          var key = cleanName + '|' + cleanHandle + '|' + cleanAvatar;
+          if (key === pineLastAcctKey) return;
+          pineLastAcctKey = key;
+          notify({
+            event: 'verifiedAccount',
+            name: cleanName,
+            handle: cleanHandle,
+            avatarURL: cleanAvatar
+          });
+        }
+
+        function extractSignedInAccount() {
+          try {
+            // 1. Verified account header from ytInitialData only (never Subscribe/owner nodes).
+            if (window.ytInitialData && typeof window.ytInitialData === 'object') {
+              var hdr = findActiveAccountHeaderInObject(window.ytInitialData, 0, { visited: 0 });
+              if (hdr) {
+                var thumbs = hdr.accountPhoto && Array.isArray(hdr.accountPhoto.thumbnails) ? hdr.accountPhoto.thumbnails : [];
+                var bestThumb = thumbs.length ? (thumbs[thumbs.length - 1].url || '') : '';
+                emitVerifiedAccount(textOfRun(hdr.accountName), textOfRun(hdr.channelHandle), bestThumb);
+                return;
+              }
+            }
+
+            // 2. Verified account-menu or /feed/you profile header containers only.
+            var acctRoot = document.querySelector(
+              'ytm-active-account-header-renderer, ytd-active-account-header-renderer, ytm-account-item-renderer[is-selected], ytm-profile-page-header-renderer'
+            );
+            if (!acctRoot) {
+              var path = String(location.pathname || '').toLowerCase();
+              if (path === '/feed/you' || path === '/feed/library') {
+                acctRoot = document.querySelector('ytm-page-header-renderer, .page-header-view-model-wiz');
+              }
+            }
+            if (!acctRoot) return;
+            if (acctRoot.closest && acctRoot.closest('ytm-subscribe-button-renderer, ytm-reel-player-header-renderer, ytm-slim-owner-renderer')) {
+              return;
+            }
+            var nameEl = acctRoot.querySelector('#account-name, .account-name, h1, .profile-title, [role="heading"]');
+            var handleEl = acctRoot.querySelector('#channel-handle, .channel-handle, .account-handle, [href^="/@"]');
+            var imgEl = acctRoot.querySelector('img[src*="yt3."], img[src*="googleusercontent.com"], img.profile-icon-img');
+            var rawName = nameEl ? (nameEl.innerText || nameEl.textContent || '') : '';
+            var rawHandle = handleEl ? (handleEl.innerText || handleEl.textContent || '') : '';
+            var avatarSrc = imgEl ? (imgEl.getAttribute('src') || '') : '';
+            emitVerifiedAccount(rawName, rawHandle, avatarSrc);
+          } catch (e) {}
+        }
+
+        function stopAdTimer() {
+          if (pineAdTimer) {
+            clearInterval(pineAdTimer);
+            pineAdTimer = null;
+          }
         }
 
         function trySkipVideoAds() {
@@ -955,8 +1446,7 @@ struct YouTubeWebViewRepresentable: UIViewRepresentable {
                 '.ytp-ad-skip-button',
                 '.ytp-ad-skip-button-modern',
                 '.ytp-skip-ad-button',
-                '.ytp-ad-skip-button-container button',
-                'button[class*="skip"]'
+                '.ytp-ad-skip-button-container button'
               ];
               for (var s = 0; s < skipSelectors.length; s++) {
                 var btn = document.querySelector(skipSelectors[s]);
@@ -964,7 +1454,7 @@ struct YouTubeWebViewRepresentable: UIViewRepresentable {
                   btn.click();
                 }
               }
-              if (v && isFinite(v.duration) && v.duration > 0 && v.duration < 180) {
+              if (v && isFinite(v.duration) && v.duration > 0.3 && v.duration < 180 && v.readyState >= 2) {
                 if (pineLastMutedState === null) pineLastMutedState = v.muted;
                 v.muted = true;
                 pineAdGuardMutedByUs = true;
@@ -972,17 +1462,25 @@ struct YouTubeWebViewRepresentable: UIViewRepresentable {
                   v.currentTime = Math.max(0, v.duration - 0.12);
                 }
               }
-            } else if (pineAdGuardMutedByUs && v) {
-              v.muted = Boolean(pineLastMutedState);
-              pineAdGuardMutedByUs = false;
-              pineLastMutedState = null;
+              if (!pineAdTimer) {
+                pineAdTimer = setInterval(trySkipVideoAds, 450);
+              }
+            } else {
+              if (pineAdGuardMutedByUs && v) {
+                v.muted = Boolean(pineLastMutedState);
+                pineAdGuardMutedByUs = false;
+                pineLastMutedState = null;
+              }
+              stopAdTimer();
             }
-          } catch (e) {}
+          } catch (e) {
+            stopAdTimer();
+          }
         }
 
         function emitMediaState(v) {
           if (!v) return;
-          var meta = readMeta();
+          var meta = readPlaybackMeta();
           notify({
             event: 'mediaState',
             playing: !v.paused && !v.ended,
@@ -992,8 +1490,7 @@ struct YouTubeWebViewRepresentable: UIViewRepresentable {
             pipActive: v.webkitPresentationMode === 'picture-in-picture',
             pipSupported: typeof v.webkitSetPresentationMode === 'function',
             title: meta.title,
-            channel: meta.channel,
-            accountLabel: meta.accountLabel
+            channel: meta.channel
           });
         }
 
@@ -1016,9 +1513,29 @@ struct YouTubeWebViewRepresentable: UIViewRepresentable {
                 });
                 emitMediaState(v);
               }, false);
-              ['play', 'pause', 'ended', 'loadedmetadata', 'ratechange'].forEach(function (evName) {
-                v.addEventListener(evName, function () { emitMediaState(v); }, false);
+              v.addEventListener('loadedmetadata', function () {
+                if (pinePreferredRate && Math.abs(Number(v.playbackRate || 1) - pinePreferredRate) > 0.01) {
+                  try { v.playbackRate = pinePreferredRate; } catch (e) {}
+                }
+                emitMediaState(v);
+              }, false);
+              ['play', 'pause', 'durationchange', 'ratechange'].forEach(function (evName) {
+                v.addEventListener(evName, function () {
+                  if (evName === 'play') trySkipVideoAds();
+                  emitMediaState(v);
+                }, false);
               });
+              v.addEventListener('ended', function () {
+                emitMediaState(v);
+                notify({ event: 'videoEnded' });
+              }, false);
+              v.addEventListener('timeupdate', function () {
+                var now = Date.now();
+                if (now - pineLastTimeEmit < 750) return;
+                pineLastTimeEmit = now;
+                trySkipVideoAds();
+                emitMediaState(v);
+              }, false);
             }
           } catch (err) {}
           return v;
@@ -1033,26 +1550,106 @@ struct YouTubeWebViewRepresentable: UIViewRepresentable {
         origDocAdd.call(document, 'play', function (e) {
           if (e && e.target && e.target.tagName === 'VIDEO') {
             hookVideo(e.target);
+            trySkipVideoAds();
             emitMediaState(e.target);
           }
         }, true);
 
-        setInterval(function () {
-          scanMedia();
-          var v = findActiveVideo();
-          if (v && (!v.paused || v.webkitPresentationMode === 'picture-in-picture')) {
-            emitMediaState(v);
+        // Scoped MutationObserver: inspects only addedNodes with ~200ms debounce and cleans up on pagehide.
+        function hidePromoInsideNode(root) {
+          if (!root || root.nodeType !== 1) return;
+          var tag = (root.tagName || '').toLowerCase();
+          if (tag === 'ytm-mealbar-promo-renderer' || tag === 'ytm-app-banner-renderer') {
+            root.style.setProperty('display', 'none', 'important');
+            return;
           }
-        }, 1000);
+          if (tag === 'ytm-active-account-header-renderer' || tag === 'ytd-active-account-header-renderer' || tag === 'ytm-profile-page-header-renderer') {
+            extractSignedInAccount();
+          }
+          if (root.matches && root.matches('a, button')) {
+            var selfTxt = (root.innerText || '').trim().toLowerCase();
+            if (selfTxt === 'mở ứng dụng' || selfTxt === 'open app' || selfTxt === 'dùng ứng dụng' || selfTxt === 'mở trong youtube' || selfTxt === 'dùng thử miễn phí') {
+              var boxSelf = root.closest('ytm-mealbar-promo-renderer, ytm-app-banner-renderer, [class*="banner"], [class*="promo"]') || root;
+              boxSelf.style.setProperty('display', 'none', 'important');
+            }
+          }
+          if (root.querySelectorAll) {
+            var promos = root.querySelectorAll('ytm-mealbar-promo-renderer, ytm-app-banner-renderer');
+            for (var p = 0; p < promos.length; p++) {
+              promos[p].style.setProperty('display', 'none', 'important');
+            }
+          }
+          if (tag === 'video') {
+            hookVideo(root);
+          } else if (root.querySelector) {
+            var vid = root.querySelector('video');
+            if (vid) hookVideo(vid);
+          }
+        }
+
+        var pendingNodes = [];
+        var flushTimer = null;
+        var flushAddedNodes = function () {
+          flushTimer = null;
+          var batch = pendingNodes.splice(0, 60);
+          for (var i = 0; i < batch.length; i++) {
+            hidePromoInsideNode(batch[i]);
+          }
+          if (pendingNodes.length > 0) {
+            flushTimer = setTimeout(flushAddedNodes, 200);
+          }
+        };
+
+        var domObserver = null;
+        var startObserver = function () {
+          if (domObserver || typeof MutationObserver === 'undefined' || !document.documentElement) return;
+          domObserver = new MutationObserver(function (mutations) {
+            for (var m = 0; m < mutations.length; m++) {
+              var added = mutations[m].addedNodes;
+              if (!added || !added.length) continue;
+              for (var n = 0; n < added.length; n++) {
+                if (added[n] && added[n].nodeType === 1) {
+                  pendingNodes.push(added[n]);
+                }
+              }
+            }
+            if (pendingNodes.length && !flushTimer) {
+              flushTimer = setTimeout(flushAddedNodes, 200);
+            }
+          });
+          domObserver.observe(document.documentElement, { childList: true, subtree: true });
+        };
+        startObserver();
+
+        origWinAdd.call(window, 'pagehide', function () {
+          stopAdTimer();
+          if (flushTimer) {
+            clearTimeout(flushTimer);
+            flushTimer = null;
+          }
+          if (domObserver) {
+            domObserver.disconnect();
+            domObserver = null;
+          }
+        }, false);
+
+        origDocAdd.call(document, 'DOMContentLoaded', function () {
+          startObserver();
+          scanMedia();
+          extractSignedInAccount();
+        }, { once: true });
 
         if (!window.__pineHistoryPatched) {
           window.__pineHistoryPatched = true;
           var notifyUrlChange = function () {
+            var shorts = isShortsPath(location.pathname);
+            document.documentElement.classList.toggle('pine-shorts-page', shorts);
             notify({
               event: 'urlChange',
               url: String(location.href || ''),
-              isShorts: String(location.pathname || '').toLowerCase().indexOf('/shorts') === 0
+              isShorts: shorts
             });
+            setTimeout(extractSignedInAccount, 350);
           };
           var origPush = history.pushState;
           var origReplace = history.replaceState;
@@ -1070,11 +1667,11 @@ struct YouTubeWebViewRepresentable: UIViewRepresentable {
           origWinAdd.call(window, 'hashchange', notifyUrlChange, false);
           origWinAdd.call(window, 'yt-navigate-finish', function () {
             notifyUrlChange();
-            setTimeout(scanMedia, 300);
+            setTimeout(scanMedia, 250);
           }, false);
         }
 
-        window.addEventListener('message', function (evt) {
+        origWinAdd.call(window, 'message', function (evt) {
           var d = evt && evt.data;
           if (!d || typeof d !== 'object') return;
           if (d.type === 'pineYT:togglePiP') {
@@ -1133,6 +1730,15 @@ struct YouTubeWebViewRepresentable: UIViewRepresentable {
             var v = findActiveVideo();
             if (v) v.currentTime = Math.max(0, Number(sec || 0));
           },
+          setPlaybackRate: function (rate) {
+            var num = Number(rate || 1);
+            if (!isFinite(num) || num <= 0) return;
+            pinePreferredRate = num;
+            var v = findActiveVideo();
+            if (v) {
+              try { v.playbackRate = num; } catch (e) {}
+            }
+          },
           keepAlive: function () {
             var v = findActiveVideo();
             if (v && v.paused) {
@@ -1149,76 +1755,9 @@ struct YouTubeWebViewRepresentable: UIViewRepresentable {
           resetPlaybackGuard: function () {
             pineAdGuardMutedByUs = false;
             pineLastMutedState = null;
+            stopAdTimer();
           }
         };
-      } catch (e) {}
-    })();
-    """
-
-    private static let cleanUIScript = """
-    (function () {
-      try {
-        if (window.__pineYTCleanInstalled) return;
-        window.__pineYTCleanInstalled = true;
-
-        var styleId = 'pineplay-yt-clean-style';
-        if (!document.getElementById(styleId)) {
-          var style = document.createElement('style');
-          style.id = styleId;
-          style.textContent = [
-            'ytm-app-banner-renderer, ytm-mealbar-promo-renderer, ytm-promo-renderer,',
-            'ytm-statement-banner-renderer, ytm-promoted-sparkles-web-renderer,',
-            'ytm-promoted-video-renderer, ytm-in-feed-ad-layout-renderer,',
-            'ytm-ad-slot-renderer, ad-slot-renderer, ytm-companion-slot,',
-            '.ytp-ad-overlay-container, .ytp-ad-text-overlay,',
-            'a[href^="vnd.youtube:"], a[href^="youtube:"], a[href*="apps.apple.com"],',
-            '[data-e2e="open-app-button"] {',
-            '  display: none !important;',
-            '  opacity: 0 !important;',
-            '  pointer-events: none !important;',
-            '  max-height: 0 !important;',
-            '  overflow: hidden !important;',
-            '}'
-          ].join('\\n');
-          (document.head || document.documentElement).appendChild(style);
-        }
-
-        function hidePromoBanners() {
-          try {
-            var candidates = document.querySelectorAll('ytm-mealbar-promo-renderer, ytm-app-banner-renderer, a, button');
-            for (var i = 0; i < candidates.length; i++) {
-              var el = candidates[i];
-              if (!el || el.dataset.pineBannerChecked) continue;
-              el.dataset.pineBannerChecked = '1';
-              var tag = (el.tagName || '').toLowerCase();
-              if (tag === 'ytm-mealbar-promo-renderer' || tag === 'ytm-app-banner-renderer') {
-                el.style.setProperty('display', 'none', 'important');
-                continue;
-              }
-              var txt = (el.innerText || '').trim().toLowerCase();
-              if (!txt || txt.length > 48) continue;
-              if (txt === 'mở ứng dụng' || txt === 'open app' || txt === 'dùng ứng dụng' || txt === 'mở trong youtube' || txt === 'dùng thử miễn phí') {
-                var box = el.closest('ytm-mealbar-promo-renderer, ytm-app-banner-renderer, [class*="banner"], [class*="promo"]') || el;
-                box.style.setProperty('display', 'none', 'important');
-              }
-            }
-          } catch (err) {}
-        }
-
-        hidePromoBanners();
-        var cleanTimer = null;
-        if (typeof MutationObserver !== 'undefined') {
-          var obs = new MutationObserver(function () {
-            if (cleanTimer) return;
-            cleanTimer = setTimeout(function () {
-              cleanTimer = null;
-              hidePromoBanners();
-            }, 450);
-          });
-          if (document.body || document.documentElement) {
-            obs.observe(document.body || document.documentElement, { childList: true, subtree: true });
-          }
-        }
       } catch (e) {}
     })();
     """
@@ -1238,18 +1777,24 @@ struct YouTubeWebViewRepresentable: UIViewRepresentable {
         config.defaultWebpagePreferences.preferredContentMode = .mobile
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
 
+        let bgScript = WKUserScript(
+            source: YouTubeSharedWebScripts.backgroundAudioUnblockJS,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false
+        )
+        let cssScript = WKUserScript(
+            source: Self.coreStartCSSScript,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        )
         let mediaScript = WKUserScript(
             source: Self.mediaAndAdBlockScript,
             injectionTime: .atDocumentStart,
             forMainFrameOnly: false
         )
-        let cleanScript = WKUserScript(
-            source: Self.cleanUIScript,
-            injectionTime: .atDocumentEnd,
-            forMainFrameOnly: true
-        )
+        config.userContentController.addUserScript(bgScript)
+        config.userContentController.addUserScript(cssScript)
         config.userContentController.addUserScript(mediaScript)
-        config.userContentController.addUserScript(cleanScript)
         config.userContentController.add(YouTubeWebWeakHandler(delegate: context.coordinator), name: "pineYTWeb")
 
         let webView = WKWebView(frame: .zero, configuration: config)
@@ -1277,9 +1822,10 @@ struct YouTubeWebViewRepresentable: UIViewRepresentable {
         controller.refreshControl = refreshControl
         controller.activatePlaybackSession()
 
+        let initialURL = controller.localizedYouTubeURL(YouTubeWebSessionController.homeURL)
         WKContentRuleListStore.default().compileContentRuleList(
-            forIdentifier: YouTubeWebContentRules.identifier,
-            encodedContentRuleList: YouTubeWebContentRules.json
+            forIdentifier: YouTubeSharedWebScripts.adBlockRuleIdentifier,
+            encodedContentRuleList: YouTubeSharedWebScripts.adBlockContentRulesJSON
         ) { ruleList, _ in
             DispatchQueue.main.async {
                 if let ruleList {
@@ -1287,7 +1833,7 @@ struct YouTubeWebViewRepresentable: UIViewRepresentable {
                 }
                 if !context.coordinator.hasLoadedInitialURL {
                     context.coordinator.hasLoadedInitialURL = true
-                    webView.load(URLRequest(url: YouTubeWebSessionController.homeURL))
+                    webView.load(URLRequest(url: initialURL))
                 }
             }
         }
@@ -1321,68 +1867,79 @@ private struct YouTubeOAuthPopupRepresentable: UIViewRepresentable {
 
 struct YouTubeWebHomeView: View {
     @ObservedObject var webController: YouTubeWebSessionController
+    @Binding var showSearchOverlay: Bool
     @Binding var showSettingsSheet: Bool
     @Binding var showAssistantSheet: Bool
 
     var body: some View {
-        VStack(spacing: 0) {
-            topBrowserToolbar
-            Divider().overlay(PineTheme.divider)
+        ZStack(alignment: .top) {
+            Color.black.ignoresSafeArea(edges: .bottom)
 
-            ZStack {
-                Color.black
+            VStack(spacing: 0) {
+                if !webController.isShortsPage {
+                    contextualTopBar
+                    Divider().overlay(PineTheme.divider)
+                }
 
-                YouTubeWebViewRepresentable(controller: webController)
+                ZStack {
+                    Color.black
 
-                if let errorMsg = webController.loadErrorMessage {
-                    VStack(spacing: 12) {
-                        Image(systemName: "wifi.exclamationmark")
-                            .font(.system(size: 32))
-                            .foregroundStyle(.orange)
-                        Text(errorMsg)
-                            .font(.subheadline)
-                            .foregroundStyle(.white)
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 24)
-                        Button {
-                            PineHaptics.light()
-                            webController.reloadCurrentPage()
-                        } label: {
-                            Label("Tải lại", systemImage: "arrow.clockwise")
-                                .font(.system(size: 14, weight: .bold))
-                                .foregroundStyle(.black)
-                                .padding(.horizontal, 20)
-                                .padding(.vertical, 10)
-                                .background(PineTheme.lavenderButton)
-                                .clipShape(Capsule())
+                    YouTubeWebViewRepresentable(controller: webController)
+
+                    if let errorMsg = webController.loadErrorMessage {
+                        VStack(spacing: 12) {
+                            Image(systemName: "wifi.exclamationmark")
+                                .font(.system(size: 32))
+                                .foregroundStyle(.orange)
+                            Text(errorMsg)
+                                .font(.subheadline)
+                                .foregroundStyle(.white)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 24)
+                            Button {
+                                PineHaptics.light()
+                                webController.reloadCurrentPage()
+                            } label: {
+                                Label("Tải lại", systemImage: "arrow.clockwise")
+                                    .font(.system(size: 14, weight: .bold))
+                                    .foregroundStyle(.black)
+                                    .padding(.horizontal, 20)
+                                    .padding(.vertical, 10)
+                                    .background(PineTheme.lavenderButton)
+                                    .clipShape(Capsule())
+                            }
                         }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(PineTheme.bg.opacity(0.95))
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(PineTheme.bg.opacity(0.95))
-                }
 
-                if let pipHint = webController.pipHintMessage, !pipHint.isEmpty {
-                    VStack {
-                        Spacer()
-                        Text(pipHint)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(Color.black.opacity(0.84), in: Capsule())
-                            .overlay(
-                                Capsule()
-                                    .stroke(Color.white.opacity(0.18), lineWidth: 0.7)
-                            )
-                            .padding(.horizontal, 18)
-                            .padding(.bottom, 16)
+                    if let pipHint = webController.pipHintMessage, !pipHint.isEmpty {
+                        VStack {
+                            Spacer()
+                            Text(pipHint)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(Color.black.opacity(0.84), in: Capsule())
+                                .overlay(
+                                    Capsule()
+                                        .stroke(Color.white.opacity(0.18), lineWidth: 0.7)
+                                )
+                                .padding(.horizontal, 18)
+                                .padding(.bottom, 16)
+                        }
+                        .allowsHitTesting(false)
+                        .transition(.opacity)
                     }
-                    .allowsHitTesting(false)
-                    .transition(.opacity)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if webController.isShortsPage {
+                shortsFloatingOverlayBar
+            }
         }
         .background(PineTheme.bg)
         .sheet(
@@ -1416,40 +1973,114 @@ struct YouTubeWebHomeView: View {
         }
     }
 
-    private var topBrowserToolbar: some View {
-        HStack(spacing: 6) {
+    @ViewBuilder
+    private var contextualTopBar: some View {
+        if webController.isHomeFeedPage {
+            homeTopBar
+        } else {
+            subpageTopBar
+        }
+    }
+
+    private var homeTopBar: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 7) {
+                Image(systemName: "play.circle.fill")
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundStyle(PineTheme.crimson)
+                Text("PinePlay")
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundStyle(.white)
+            }
+
+            Spacer(minLength: 8)
+
             HStack(spacing: 4) {
                 Button {
-                    webController.goBack()
+                    PineHaptics.light()
+                    showSearchOverlay = true
                 } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(webController.canGoBack ? .white : PineTheme.subtleText.opacity(0.45))
-                        .frame(width: 34, height: 34)
-                }
-                .disabled(!webController.canGoBack)
-                .accessibilityLabel("Quay lại")
-
-                Button {
-                    webController.goForward()
-                } label: {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(webController.canGoForward ? .white : PineTheme.subtleText.opacity(0.45))
-                        .frame(width: 34, height: 34)
-                }
-                .disabled(!webController.canGoForward)
-                .accessibilityLabel("Tiến tới")
-
-                Button {
-                    webController.goHome()
-                } label: {
-                    Image(systemName: "house")
-                        .font(.system(size: 16, weight: .semibold))
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(.white)
                         .frame(width: 34, height: 34)
                 }
-                .accessibilityLabel("Trang chủ YouTube")
+                .accessibilityLabel("Tìm kiếm")
+
+                Button {
+                    PineHaptics.light()
+                    showAssistantSheet = true
+                } label: {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 34, height: 34)
+                }
+                .accessibilityLabel("Trợ lý")
+
+                shieldQuickMenu
+            }
+            .fixedSize()
+            .layoutPriority(1)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(PineTheme.bg)
+    }
+
+    private var subpageTopBar: some View {
+        HStack(spacing: 6) {
+            Button {
+                webController.goBack()
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 32, height: 34)
+            }
+            .accessibilityLabel("Quay lại")
+
+            Menu {
+                playbackSpeedMenuSection
+                sleepTimerMenuSection
+                Divider()
+                Button {
+                    showSettingsSheet = true
+                } label: {
+                    Label("Chặn quảng cáo & Cài đặt", systemImage: "checkmark.shield")
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Text(webController.pageTitle.isEmpty ? "YouTube" : webController.pageTitle)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if let sleep = webController.sleepTimerLabel {
+                        Text(sleep)
+                            .font(.caption2.bold())
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(PineTheme.lavenderButton, in: Capsule())
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.trailing, 8)
+            }
+            .layoutPriority(0)
+
+            HStack(spacing: 2) {
+                Button {
+                    PineHaptics.light()
+                    webController.togglePictureInPicture()
+                } label: {
+                    Image(systemName: webController.isPiPActive ? "pip.exit" : "pip.enter")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(webController.isPiPActive ? PineTheme.lavenderButton : .white)
+                        .frame(width: 34, height: 34)
+                }
+                .accessibilityLabel("Cửa sổ nổi PiP")
 
                 Button {
                     PineHaptics.light()
@@ -1468,32 +2099,6 @@ struct YouTubeWebHomeView: View {
                     }
                 }
                 .accessibilityLabel("Tải lại")
-            }
-
-            Spacer(minLength: 4)
-
-            HStack(spacing: 4) {
-                Button {
-                    PineHaptics.light()
-                    webController.togglePictureInPicture()
-                } label: {
-                    Image(systemName: webController.isPiPActive ? "pip.exit" : "pip.enter")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(webController.isPiPActive ? PineTheme.lavenderButton : .white)
-                        .frame(width: 34, height: 34)
-                }
-                .accessibilityLabel("Cửa sổ nổi PiP")
-
-                Button {
-                    PineHaptics.light()
-                    showSettingsSheet = true
-                } label: {
-                    Image(systemName: "checkmark.shield")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(PineTheme.emerald)
-                        .frame(width: 34, height: 34)
-                }
-                .accessibilityLabel("Chặn quảng cáo")
 
                 Button {
                     PineHaptics.light()
@@ -1506,9 +2111,154 @@ struct YouTubeWebHomeView: View {
                 }
                 .accessibilityLabel("Trợ lý")
             }
+            .fixedSize()
+            .layoutPriority(1)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .background(PineTheme.bg)
+    }
+
+    private var shortsFloatingOverlayBar: some View {
+        HStack(spacing: 10) {
+            Button {
+                webController.goHome()
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 36, height: 36)
+                    .background(Color.black.opacity(0.45), in: Circle())
+            }
+            .accessibilityLabel("Thoát Shorts")
+
+            Spacer()
+
+            HStack(spacing: 8) {
+                Button {
+                    PineHaptics.light()
+                    showSearchOverlay = true
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 36, height: 36)
+                        .background(Color.black.opacity(0.45), in: Circle())
+                }
+                .accessibilityLabel("Tìm kiếm")
+
+                Button {
+                    PineHaptics.light()
+                    webController.togglePictureInPicture()
+                } label: {
+                    Image(systemName: webController.isPiPActive ? "pip.exit" : "pip.enter")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(webController.isPiPActive ? PineTheme.lavenderButton : .white)
+                        .frame(width: 36, height: 36)
+                        .background(Color.black.opacity(0.45), in: Circle())
+                }
+                .accessibilityLabel("Cửa sổ nổi PiP")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 8)
+    }
+
+    private var shieldQuickMenu: some View {
+        Menu {
+            Section("Chặn quảng cáo đang bật") {
+                Button {
+                    webController.reloadCurrentPage()
+                } label: {
+                    Label("Tải lại trang", systemImage: "arrow.clockwise")
+                }
+
+                Button {
+                    webController.togglePictureInPicture()
+                } label: {
+                    Label("Cửa sổ nổi (PiP)", systemImage: "pip.enter")
+                }
+            }
+
+            if webController.hasResumeCandidate {
+                Section("Xem tiếp") {
+                    Button {
+                        webController.resumeLastWatch()
+                    } label: {
+                        Label(
+                            "Tiếp tục: \(webController.savedResumeTitle ?? "Video gần nhất")",
+                            systemImage: "play.circle"
+                        )
+                    }
+                    Button("Bỏ qua", role: .destructive) {
+                        webController.dismissResumeCandidate()
+                    }
+                }
+            }
+
+            playbackSpeedMenuSection
+            sleepTimerMenuSection
+
+            Divider()
+
+            Button {
+                showSettingsSheet = true
+            } label: {
+                Label("Cài đặt chặn quảng cáo", systemImage: "shield.checkered")
+            }
+        } label: {
+            Image(systemName: "checkmark.shield")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(PineTheme.emerald)
+                .frame(width: 34, height: 34)
+        }
+        .accessibilityLabel("Chặn quảng cáo & Tiện ích")
+    }
+
+    private var playbackSpeedMenuSection: some View {
+        Menu {
+            ForEach(YouTubeWebSessionController.supportedPlaybackRates, id: \.self) { rate in
+                let label = rate == Double(Int(rate))
+                    ? String(format: "%.0fx", rate)
+                    : String(format: "%.2gx", rate)
+                Button {
+                    webController.setPlaybackRate(rate)
+                } label: {
+                    if abs(webController.playbackRate - rate) < 0.01 {
+                        Label(label, systemImage: "checkmark")
+                    } else {
+                        Text(label)
+                    }
+                }
+            }
+        } label: {
+            Label("Tốc độ phát (\(webController.formattedPlaybackRate))", systemImage: "gauge.with.dots.needle.67percent")
+        }
+    }
+
+    private var sleepTimerMenuSection: some View {
+        Menu {
+            Button("Tắt hẹn giờ") {
+                webController.setSleepTimerMinutes(0)
+            }
+            Button("15 phút") {
+                webController.setSleepTimerMinutes(15)
+            }
+            Button("30 phút") {
+                webController.setSleepTimerMinutes(30)
+            }
+            Button("60 phút") {
+                webController.setSleepTimerMinutes(60)
+            }
+            Button("Hết video hiện tại") {
+                webController.setSleepAtEndOfVideo()
+            }
+        } label: {
+            if let sleep = webController.sleepTimerLabel {
+                Label("Hẹn giờ tắt ngủ (\(sleep))", systemImage: "moon.zzz.fill")
+            } else {
+                Label("Hẹn giờ tắt ngủ", systemImage: "moon.zzz")
+            }
+        }
     }
 }

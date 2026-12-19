@@ -20,12 +20,8 @@ struct AccountSetupSheet: View {
                                 Task { await vault.switchAccount(to: account.id, youtube: youtube) }
                             } label: {
                                 HStack(spacing: 12) {
-                                    let displayTitle = account.youtubeChannel?.title.isEmpty == false
-                                        ? account.youtubeChannel!.title
-                                        : (account.name.isEmpty ? account.email : account.name)
-                                    let displayAvatar = (account.youtubeChannel?.avatarURL?.isEmpty == false
-                                        ? account.youtubeChannel?.avatarURL
-                                        : nil) ?? (account.picture.isEmpty ? nil : account.picture)
+                                    let displayTitle = account.name.isEmpty ? account.email : account.name
+                                    let displayAvatar = account.picture.isEmpty ? nil : account.picture
 
                                     ChannelAvatarView(
                                         name: displayTitle,
@@ -39,17 +35,10 @@ struct AccountSetupSheet: View {
                                             .foregroundStyle(.white)
                                             .lineLimit(1)
 
-                                        if let handle = account.youtubeChannel?.customUrl, !handle.isEmpty {
-                                            Text("\(handle) · \(account.email)")
-                                                .font(.caption)
-                                                .foregroundStyle(PineTheme.emerald)
-                                                .lineLimit(1)
-                                        } else {
-                                            Text(account.email)
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                                .lineLimit(1)
-                                        }
+                                        Text(account.email)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
                                     }
 
                                     Spacer()
@@ -268,44 +257,6 @@ struct PineAssistantSheet: View {
             let answer = await vault.askAssistant(prompt: trimmed, contextText: initialContext, mode: mode)
             replyText = answer
             isThinking = false
-        }
-    }
-}
-
-struct QuickUploadSheet: View {
-    @ObservedObject var vault: VaultService
-    let onRequestAuth: () -> Void
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        AccountSetupSheet(vault: vault) {
-            dismiss()
-            onRequestAuth()
-        }
-    }
-}
-
-struct VaultView: View {
-    @StateObject private var vault = VaultService()
-    @State private var showAccountSheet = false
-
-    var body: some View {
-        NavigationStack {
-            List {
-                Section("Tài khoản Google") {
-                    if let user = vault.currentUser {
-                        Text(user.email)
-                    } else {
-                        Button("Đăng nhập Google") {
-                            showAccountSheet = true
-                        }
-                    }
-                }
-            }
-            .navigationTitle("Tài khoản")
-            .sheet(isPresented: $showAccountSheet) {
-                AccountSetupSheet(vault: vault)
-            }
         }
     }
 }

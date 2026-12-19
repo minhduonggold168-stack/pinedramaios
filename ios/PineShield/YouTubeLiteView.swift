@@ -266,23 +266,6 @@ struct YouTubeFeedCard: View {
     }
 }
 
-struct YouTubePlayerSheet: View {
-    @Binding var activeVideo: YouTubeVideoItem?
-    @ObservedObject var service: YouTubeService
-    @ObservedObject var playerController: YouTubePlayerController
-    @State private var isMinimized = false
-
-    var body: some View {
-        YouTubeWatchOverlay(
-            activeVideo: $activeVideo,
-            isMinimized: $isMinimized,
-            service: service,
-            playerController: playerController,
-            bottomDockClearance: 16
-        )
-    }
-}
-
 struct AddToPlaylistSheet: View {
     let video: YouTubeVideoItem
     @ObservedObject var service: YouTubeService
@@ -343,55 +326,6 @@ struct AddToPlaylistSheet: View {
                     }
                 }
             }
-        }
-        .preferredColorScheme(.dark)
-    }
-}
-
-struct YouTubeLiteView: View {
-    @StateObject private var service = YouTubeService()
-    @StateObject private var playerController = YouTubePlayerController()
-    @State private var activeVideo: YouTubeVideoItem?
-    @State private var isMinimized = false
-    @State private var videoToSave: YouTubeVideoItem?
-
-    var body: some View {
-        ZStack {
-            NavigationStack {
-                ScrollView {
-                    LazyVStack(spacing: 18) {
-                        ForEach(service.homeFeed) { item in
-                            YouTubeFeedCard(
-                                item: item,
-                                service: service,
-                                onTap: {
-                                    VaultPlaybackManager.shared.pause()
-                                    isMinimized = false
-                                    service.recordPlay(item)
-                                    activeVideo = item
-                                },
-                                onSaveToPlaylist: { videoToSave = $0 }
-                            )
-                        }
-                    }
-                }
-                .background(PineTheme.bg)
-                .navigationTitle("YouTube Lite")
-                .sheet(item: $videoToSave) { video in
-                    AddToPlaylistSheet(video: video, service: service)
-                }
-                .task {
-                    await service.loadHomeFeed()
-                }
-            }
-
-            YouTubeWatchOverlay(
-                activeVideo: $activeVideo,
-                isMinimized: $isMinimized,
-                service: service,
-                playerController: playerController,
-                bottomDockClearance: 16
-            )
         }
         .preferredColorScheme(.dark)
     }
