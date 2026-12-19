@@ -502,7 +502,7 @@ final class VaultService: ObservableObject {
 
     var currentAppVersionString: String {
         let short = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.2.1"
-        let build = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "22"
+        let build = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "23"
         return "\(short) (\(build))"
     }
 

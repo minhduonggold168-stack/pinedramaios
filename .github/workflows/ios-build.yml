@@ -80,12 +80,12 @@ jobs:
 
       - name: Set CI build number
         run: |
-          export BUILD_NUM="${GITHUB_RUN_NUMBER:-22}"
+          export BUILD_NUM="${GITHUB_RUN_NUMBER:-23}"
           python3 - << 'PY'
           import os, pathlib, re
           yml_path = pathlib.Path("ios/project.yml")
           text = yml_path.read_text(encoding="utf-8")
-          build_num = str(max(22, int(os.environ.get("BUILD_NUM", "22") or "22")))
+          build_num = str(max(23, int(os.environ.get("BUILD_NUM", "23") or "23")))
           text = re.sub(
               r'CURRENT_PROJECT_VERSION:\s*"[^"]*"',
               f'CURRENT_PROJECT_VERSION: "{build_num}"',
@@ -436,6 +436,13 @@ jobs:
                   schemes = [s for entry in pl.get("CFBundleURLTypes", []) for s in entry.get("CFBundleURLSchemes", [])]
                   assert "pineshield" in schemes, f"{ipa.name} missing pineshield URL scheme"
                   assert pl.get("CFBundleDisplayName"), f"{ipa.name} missing CFBundleDisplayName"
+                  primary_icon = pl.get("CFBundleIcons", {}).get("CFBundlePrimaryIcon", {})
+                  assert primary_icon.get("CFBundleIconName") == "AppIcon", f"{ipa.name} missing CFBundleIconName=AppIcon (got {primary_icon})"
+                  app_dir = app_plists[0].rsplit("/", 1)[0]
+                  assert f"{app_dir}/Assets.car" in names, f"{ipa.name} missing {app_dir}/Assets.car"
+                  icon_pngs = [n for n in names if n.startswith(f"{app_dir}/AppIcon") and n.endswith(".png")]
+                  assert icon_pngs, f"{ipa.name} missing compiled AppIcon*.png in {app_dir}"
+                  print(f"    icons: {icon_pngs}")
                   if "PineShield" in ipa.name:
                       ext_plists = [n for n in names if n.endswith(".appex/Info.plist")]
                       assert len(ext_plists) == 1, f"Expected tunnel appex Info.plist in {ipa.name}, found {ext_plists}"

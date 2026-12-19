@@ -1030,7 +1030,7 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
 
         proj_yml = (REPO_ROOT / "ios" / "project.yml").read_text(encoding="utf-8")
         self.assertIn('MARKETING_VERSION: "1.2.1"', proj_yml)
-        self.assertIn('CURRENT_PROJECT_VERSION: "22"', proj_yml)
+        self.assertIn('CURRENT_PROJECT_VERSION: "23"', proj_yml)
 
         lite_plist = (REPO_ROOT / "ios" / "PinePlayLite" / "Info.plist").read_text(encoding="utf-8")
         for key in ("UIApplicationSceneManifest", "UILaunchScreen", "UIImageRespectsSafeAreaInsets"):
@@ -1233,6 +1233,43 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
         self.assertIn("YouTubeSharedWebScripts.backgroundAudioUnblockJS", embed)
         self.assertNotIn("private enum YouTubeContentRules", embed)
         self.assertNotIn("private enum YouTubeWebContentRules", yt_web)
+
+    def test_ios_app_icon_asset_catalog_valid(self) -> None:
+        import struct
+
+        xcassets = REPO_ROOT / "ios" / "PineShield" / "Assets.xcassets"
+        root_contents = xcassets / "Contents.json"
+        appicon_dir = xcassets / "AppIcon.appiconset"
+        appicon_contents = appicon_dir / "Contents.json"
+
+        self.assertTrue(root_contents.is_file(), msg="Missing Assets.xcassets/Contents.json")
+        self.assertTrue(appicon_contents.is_file(), msg="Missing AppIcon.appiconset/Contents.json")
+
+        root_json = json.loads(root_contents.read_text(encoding="utf-8"))
+        self.assertEqual(root_json.get("info", {}).get("author"), "xcode")
+
+        icon_json = json.loads(appicon_contents.read_text(encoding="utf-8"))
+        images = icon_json.get("images", [])
+        expected_files = {
+            "AppIcon-1024.png",
+            "AppIcon-1024-dark.png",
+            "AppIcon-1024-tinted.png",
+        }
+        listed_files = {img.get("filename") for img in images}
+        self.assertEqual(listed_files, expected_files)
+
+        for fname in sorted(expected_files):
+            png_path = appicon_dir / fname
+            self.assertTrue(png_path.is_file(), msg=f"Missing icon PNG: {fname}")
+            raw = png_path.read_bytes()
+            self.assertTrue(raw.startswith(b"\x89PNG\r\n\x1a\n"), msg=f"Invalid PNG signature: {fname}")
+            w, h, bit_depth, color_type = struct.unpack(">IIBB", raw[16:26])
+            self.assertEqual((w, h), (1024, 1024), msg=f"Icon {fname} must be 1024x1024")
+            self.assertEqual(bit_depth, 8, msg=f"Icon {fname} must be 8-bit")
+            self.assertEqual(color_type, 2, msg=f"Icon {fname} must be opaque RGB (no alpha)")
+
+        proj_yml = (REPO_ROOT / "ios" / "project.yml").read_text(encoding="utf-8")
+        self.assertEqual(proj_yml.count("ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon"), 2)
 
 if __name__ == "__main__":
     unittest.main()
