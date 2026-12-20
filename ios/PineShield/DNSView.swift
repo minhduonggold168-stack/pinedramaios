@@ -103,8 +103,8 @@ struct DNSView: View {
                 .foregroundStyle(.secondary)
 
             Text(
-                "Bộ rule v\(GeneratedRules.version): \(GeneratedRules.blocklistStandard.count) tiêu chuẩn, " +
-                "\(GeneratedRules.blocklistStrict.count) telemetry, \(GeneratedRules.allowlist.count) bảo vệ."
+                "Bộ luật v\(GeneratedRules.version): \(GeneratedRules.blocklistStandard.count) tiêu chuẩn, " +
+                "\(GeneratedRules.blocklistStrict.count) theo dõi, \(GeneratedRules.allowlist.count) bảo vệ."
             )
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -150,7 +150,7 @@ struct DNSView: View {
     }
 
     private var allowlistSection: some View {
-        Section("Ngoại lệ tùy chỉnh (Allowlist)") {
+        Section("Danh sách ngoại lệ tùy chỉnh") {
             HStack {
                 TextField("Thêm tên miền luôn cho phép", text: $newAllowDomain)
                     .textInputAutocapitalization(.never)
@@ -193,7 +193,7 @@ struct DNSView: View {
                                 .font(.footnote.monospaced())
                                 .lineLimit(1)
                             if let rule = entry.matchedRule {
-                                Text("Rule: \(rule)")
+                                Text("Luật: \(rule)")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                             }
@@ -222,7 +222,7 @@ struct DNSView: View {
     private var transparencySection: some View {
         Section("Phạm vi lọc DNS") {
             Text(
-                "PineShield chỉ lọc tên miền quảng cáo/tracker bên thứ 3 thông qua NEPacketTunnelProvider chính thống của Apple. " +
+                "PineShield chỉ lọc tên miền quảng cáo và theo dõi bên thứ 3 thông qua cơ chế lọc mạng chính thống của Apple. " +
                 "Ứng dụng không chỉnh sửa PineDrama và không thể tự mở khóa tập yêu cầu xem quảng cáo có thưởng xác thực từ máy chủ."
             )
             .font(.footnote)

@@ -42,18 +42,21 @@ jobs:
           LITE_SIGNED="false"
           TESTFLIGHT_ENABLED="false"
 
-          if [ -n "$P12_B64" ] && [ -n "$P12_PASS" ]; then
-            if [ -n "$APP_PROF_B64" ] && [ -n "$EXT_PROF_B64" ]; then
-              FULL_SIGNED="true"
+          # Chỉ ký App Store và đẩy TestFlight trên nhánh main/master; các nhánh phụ chỉ xuất IPA chưa ký vào Artifacts.
+          if [ "${GITHUB_REF}" = "refs/heads/main" ] || [ "${GITHUB_REF}" = "refs/heads/master" ]; then
+            if [ -n "$P12_B64" ] && [ -n "$P12_PASS" ]; then
+              if [ -n "$APP_PROF_B64" ] && [ -n "$EXT_PROF_B64" ]; then
+                FULL_SIGNED="true"
+              fi
+              if [ -n "$LITE_PROF_B64" ]; then
+                LITE_SIGNED="true"
+              fi
             fi
-            if [ -n "$LITE_PROF_B64" ]; then
-              LITE_SIGNED="true"
-            fi
-          fi
 
-          if { [ "$FULL_SIGNED" = "true" ] || [ "$LITE_SIGNED" = "true" ]; } && \
-             [ -n "$ASC_KEY_ID" ] && [ -n "$ASC_ISSUER_ID" ] && [ -n "$ASC_KEY_B64" ]; then
-            TESTFLIGHT_ENABLED="true"
+            if { [ "$FULL_SIGNED" = "true" ] || [ "$LITE_SIGNED" = "true" ]; } && \
+               [ -n "$ASC_KEY_ID" ] && [ -n "$ASC_ISSUER_ID" ] && [ -n "$ASC_KEY_B64" ]; then
+              TESTFLIGHT_ENABLED="true"
+            fi
           fi
 
           echo "full_signed=$FULL_SIGNED" >> "$GITHUB_OUTPUT"
@@ -64,6 +67,9 @@ jobs:
           echo "TESTFLIGHT_ENABLED=$TESTFLIGHT_ENABLED" >> "$GITHUB_ENV"
 
           echo "### iOS Build Configuration" >> "$GITHUB_STEP_SUMMARY"
+          if [ "${GITHUB_REF}" != "refs/heads/main" ] && [ "${GITHUB_REF}" != "refs/heads/master" ]; then
+            echo '- Non-main branch: signing, TestFlight and GitHub Release are locked off; exporting unsigned IPAs to Artifacts only.' >> "$GITHUB_STEP_SUMMARY"
+          fi
           if [ "$FULL_SIGNED" != "true" ]; then
             echo '- PineShield (Full + DNS Extension): building `PineShield-unsigned.ipa`' >> "$GITHUB_STEP_SUMMARY"
           else
@@ -384,7 +390,7 @@ jobs:
           done
 
       - name: Upload signed IPAs to TestFlight
-        if: steps.signing.outputs.testflight_enabled == 'true'
+        if: steps.signing.outputs.testflight_enabled == 'true' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
