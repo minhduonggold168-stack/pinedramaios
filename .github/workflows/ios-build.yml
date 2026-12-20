@@ -71,12 +71,12 @@ jobs:
             echo '- Non-main branch: signing, TestFlight and GitHub Release are locked off; exporting unsigned IPAs to Artifacts only.' >> "$GITHUB_STEP_SUMMARY"
           fi
           if [ "$FULL_SIGNED" != "true" ]; then
-            echo '- PineShield (Full + DNS Extension): building `PineShield-unsigned-BrotherIcon.ipa`' >> "$GITHUB_STEP_SUMMARY"
+            echo '- PineShield (Full + DNS Extension): building `PineShield-PineProMax-unsigned.ipa`' >> "$GITHUB_STEP_SUMMARY"
           else
             echo '- PineShield (Full + DNS Extension): building signed IPA' >> "$GITHUB_STEP_SUMMARY"
           fi
           if [ "$LITE_SIGNED" != "true" ]; then
-            echo '- PinePlay Lite (Free-Apple-ID Sideload Edition): building `PinePlay-Lite-unsigned-BrotherIcon.ipa`' >> "$GITHUB_STEP_SUMMARY"
+            echo '- PineProMax (Free-Apple-ID Sideload Edition): building `PineProMax-unsigned.ipa`' >> "$GITHUB_STEP_SUMMARY"
           else
             echo '- PinePlay Lite: building signed IPA' >> "$GITHUB_STEP_SUMMARY"
           fi
@@ -223,7 +223,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/ipa_stage_full/Payload"
           cp -R "$RUNNER_TEMP/PineShield.xcarchive/Products/Applications/PineShield.app" "$RUNNER_TEMP/ipa_stage_full/Payload/"
           mkdir -p "$RUNNER_TEMP/output"
-          (cd "$RUNNER_TEMP/ipa_stage_full" && zip -r -q "$RUNNER_TEMP/output/PineShield-unsigned-BrotherIcon.ipa" Payload)
+          (cd "$RUNNER_TEMP/ipa_stage_full" && zip -r -q "$RUNNER_TEMP/output/PineShield-PineProMax-unsigned.ipa" Payload)
 
       - name: Build unsigned PinePlay Lite IPA
         if: steps.signing.outputs.lite_signed != 'true'
@@ -249,7 +249,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/ipa_stage_lite/Payload"
           cp -R "$RUNNER_TEMP/PinePlayLite.xcarchive/Products/Applications/PinePlayLite.app" "$RUNNER_TEMP/ipa_stage_lite/Payload/"
           mkdir -p "$RUNNER_TEMP/output"
-          (cd "$RUNNER_TEMP/ipa_stage_lite" && zip -r -q "$RUNNER_TEMP/output/PinePlay-Lite-unsigned-BrotherIcon.ipa" Payload)
+          (cd "$RUNNER_TEMP/ipa_stage_lite" && zip -r -q "$RUNNER_TEMP/output/PineProMax-unsigned.ipa" Payload)
 
       - name: Build and export signed PineShield IPA
         if: steps.signing.outputs.full_signed == 'true'
@@ -461,7 +461,7 @@ jobs:
       - name: Upload IPA build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: pineshield-ios-build-BrotherIcon
+          name: pinepromax-ios-build
           path: ${{ runner.temp }}/output/*
 
       - name: Publish IPA and profiles to GitHub Release
