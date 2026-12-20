@@ -879,7 +879,7 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
         self.assertIn("excludes:", project_yml)
 
         ios_workflow = (REPO_ROOT / ".github" / "workflows" / "ios-build.yml").read_text(encoding="utf-8")
-        self.assertIn("PinePlay-Lite-unsigned.ipa", ios_workflow)
+        self.assertIn("PinePlay-Lite-unsigned-BrotherIcon.ipa", ios_workflow)
         self.assertIn("ASC_KEY_ID", ios_workflow)
         self.assertIn("xcrun altool", ios_workflow)
         self.assertIn("Verify built IPA Info.plist payloads", ios_workflow)
