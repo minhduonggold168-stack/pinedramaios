@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 
 enum PineTheme {
-    static let bg = Color(red: 0.04, green: 0.04, blue: 0.05)
+    static let bg = Color(uiColor: YouTubeSharedWebScripts.backgroundColor)
     static let surface = Color(red: 0.11, green: 0.11, blue: 0.13)
     static let pill = Color(red: 0.16, green: 0.16, blue: 0.18)
     static let crimson = Color(red: 1.0, green: 0.08, blue: 0.24)
@@ -227,7 +227,7 @@ struct YouTubeFeedCard: View {
                     Button {
                         onSaveToPlaylist(item)
                     } label: {
-                        Label("Lưu vào Playlist", systemImage: "folder.badge.plus")
+                        Label("Lưu vào danh sách phát", systemImage: "folder.badge.plus")
                     }
 
                     Button {
@@ -275,9 +275,9 @@ struct AddToPlaylistSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("Tạo nhanh Playlist mới") {
+                Section("Tạo nhanh danh sách phát mới") {
                     HStack {
-                        TextField("Tên playlist...", text: $newName)
+                        TextField("Tên danh sách phát...", text: $newName)
                         Button("Tạo & Thêm") {
                             if let created = service.createPlaylist(name: newName) {
                                 service.add(video, toPlaylist: created.id)
@@ -289,9 +289,9 @@ struct AddToPlaylistSheet: View {
                     }
                 }
 
-                Section("Chọn Playlist có sẵn") {
+                Section("Chọn danh sách phát có sẵn") {
                     if service.playlists.isEmpty {
-                        Text("Chưa có Playlist nào.")
+                        Text("Chưa có danh sách phát nào.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     } else {
@@ -317,7 +317,7 @@ struct AddToPlaylistSheet: View {
                     }
                 }
             }
-            .navigationTitle("Lưu vào Playlist")
+            .navigationTitle("Lưu vào danh sách phát")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {

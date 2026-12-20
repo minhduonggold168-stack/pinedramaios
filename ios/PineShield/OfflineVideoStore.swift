@@ -75,7 +75,7 @@ final class OfflineVideoStore: ObservableObject {
             }
 
             if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                throw VaultClientError.serverError("Tải Offline thất bại (HTTP \(http.statusCode)).")
+                throw VaultClientError.serverError("Tải ngoại tuyến thất bại (HTTP \(http.statusCode)).")
             }
 
             let filename = safeLocalFilename(for: video)
@@ -97,7 +97,7 @@ final class OfflineVideoStore: ObservableObject {
             records[video.key] = record
             persistRecords()
         } catch {
-            lastError = "Không thể tải Offline \"\(video.title)\": \(error.localizedDescription)"
+            lastError = "Không thể tải ngoại tuyến \"\(video.title)\": \(error.localizedDescription)"
         }
     }
 

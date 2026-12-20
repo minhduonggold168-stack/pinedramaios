@@ -15,6 +15,8 @@ struct UnifiedSettingsView: View {
     var onOpenYouTubeAuth: (() -> Void)? = nil
 
     @AppStorage("pineshield.dns.workerURL") private var customWorkerDNS = ""
+    @AppStorage(DiagnosticLogger.enabledKey) private var diagnosticsEnabled = false
+    @State private var diagnosticsNotice: String?
     @State private var showAdvancedConfig = false
     @State private var showYouTubeSignOutConfirm = false
     @State private var personalKeyInput = ""
@@ -49,6 +51,7 @@ struct UnifiedSettingsView: View {
                 assistantSection
                 storageAndUpdateSection
                 advancedConfigurationSection
+                diagnosticsSection
             }
             .navigationTitle("Cài đặt")
             .navigationBarTitleDisplayMode(.inline)
@@ -83,7 +86,7 @@ struct UnifiedSettingsView: View {
                     Task { await ytWeb.signOutYouTubeWeb() }
                 }
             } message: {
-                Text("Thao tác này xóa phiên đăng nhập Google/YouTube đang lưu trên trình xem của app.")
+                Text("Thao tác này xóa phiên đăng nhập Google/YouTube đang lưu trên trình xem của ứng dụng.")
             }
         }
         .preferredColorScheme(.dark)
@@ -203,7 +206,7 @@ struct UnifiedSettingsView: View {
                         .foregroundStyle(.white)
                 }
 
-                Text("Trong PinePlay: tự động không quảng cáo. Bật thêm lá chắn bên dưới để chặn quảng cáo trên Safari và app khác.")
+                Text("Trong PinePlay: tự động không quảng cáo. Bật thêm lá chắn bên dưới để chặn quảng cáo trên Safari và ứng dụng khác.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -280,7 +283,7 @@ struct UnifiedSettingsView: View {
             }
 
             HStack(spacing: 12) {
-                Text("Dung lượng đệm & Offline")
+                Text("Dung lượng đệm & video ngoại tuyến")
                 Spacer()
                 Text(VaultService.formatBytes(storageBytes))
                     .font(.subheadline)
@@ -299,7 +302,7 @@ struct UnifiedSettingsView: View {
             }
 
             if !offlineStore.offlineVideos.isEmpty {
-                Button("Xóa toàn bộ video Offline (\(offlineStore.offlineVideos.count))", role: .destructive) {
+                Button("Xóa toàn bộ video ngoại tuyến (\(offlineStore.offlineVideos.count))", role: .destructive) {
                     offlineStore.clearAllOffline()
                     storageBytes = vault.calculateTotalStorageBytes()
                 }
@@ -430,6 +433,33 @@ struct UnifiedSettingsView: View {
                 }
                 .padding(.vertical, 4)
             }
+        }
+    }
+
+    private var diagnosticsSection: some View {
+        Section {
+            Toggle("Ghi nhật ký chẩn đoán", isOn: $diagnosticsEnabled)
+            if diagnosticsEnabled {
+                Button {
+                    UIPasteboard.general.string = DiagnosticLogger.shared.exportText()
+                    diagnosticsNotice = "Đã sao chép nhật ký."
+                } label: {
+                    Label("Sao chép nhật ký", systemImage: "doc.on.doc")
+                }
+                Button("Xóa nhật ký", role: .destructive) {
+                    DiagnosticLogger.shared.clear()
+                    diagnosticsNotice = "Đã xóa nhật ký."
+                }
+                if let diagnosticsNotice {
+                    Text(diagnosticsNotice)
+                        .font(.caption)
+                        .foregroundStyle(PineTheme.emerald)
+                }
+            }
+        } header: {
+            Text("Chẩn đoán")
+        } footer: {
+            Text("Mặc định tắt. Nhật ký chỉ lưu tạm trên máy, đã che đường dẫn và mã đăng nhập.")
         }
     }
 

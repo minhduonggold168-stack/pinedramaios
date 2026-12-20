@@ -80,12 +80,12 @@ jobs:
 
       - name: Set CI build number
         run: |
-          export BUILD_NUM="${GITHUB_RUN_NUMBER:-23}"
+          export BUILD_NUM="${GITHUB_RUN_NUMBER:-24}"
           python3 - << 'PY'
           import os, pathlib, re
           yml_path = pathlib.Path("ios/project.yml")
           text = yml_path.read_text(encoding="utf-8")
-          build_num = str(max(23, int(os.environ.get("BUILD_NUM", "23") or "23")))
+          build_num = str(max(24, int(os.environ.get("BUILD_NUM", "24") or "24")))
           text = re.sub(
               r'CURRENT_PROJECT_VERSION:\s*"[^"]*"',
               f'CURRENT_PROJECT_VERSION: "{build_num}"',

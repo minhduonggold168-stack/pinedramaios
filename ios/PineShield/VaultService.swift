@@ -501,7 +501,7 @@ final class VaultService: ObservableObject {
     }
 
     var currentAppVersionString: String {
-        let short = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.2.1"
+        let short = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.3.0"
         let build = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "23"
         return "\(short) (\(build))"
     }
@@ -1006,7 +1006,7 @@ final class VaultService: ObservableObject {
                 return
             }
 
-            let installedVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.2.1"
+            let installedVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.3.0"
             let remoteSemver = Self.extractSemver(from: "\(release.name ?? "")\n\(release.body ?? "")")
 
             if let remoteSemver, Self.compareSemver(remoteSemver, installedVer) > 0 {

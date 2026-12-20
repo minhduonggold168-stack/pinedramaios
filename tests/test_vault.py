@@ -782,7 +782,7 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
             "onError",
             "MPNowPlayingInfoCenter",
             "YouTubeSharedWebScripts.backgroundAudioUnblockJS",
-            "YouTubeSharedWebScripts.adBlockContentRulesJSON",
+            "YouTubeSharedWebScripts.loadAdBlockRuleList",
             "let controller: YouTubePlayerController",
         ):
             self.assertIn(sym, yt_embed)
@@ -1029,8 +1029,8 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
         self.assertIn("bridgeConfigURL", app_cfg)
 
         proj_yml = (REPO_ROOT / "ios" / "project.yml").read_text(encoding="utf-8")
-        self.assertIn('MARKETING_VERSION: "1.2.1"', proj_yml)
-        self.assertIn('CURRENT_PROJECT_VERSION: "23"', proj_yml)
+        self.assertIn('MARKETING_VERSION: "1.3.0"', proj_yml)
+        self.assertIn('CURRENT_PROJECT_VERSION: "24"', proj_yml)
 
         lite_plist = (REPO_ROOT / "ios" / "PinePlayLite" / "Info.plist").read_text(encoding="utf-8")
         for key in ("UIApplicationSceneManifest", "UILaunchScreen", "UIImageRespectsSafeAreaInsets"):
@@ -1229,7 +1229,7 @@ class VaultStaticAndSwiftIntegrationTests(unittest.TestCase):
         self.assertIn("enum YouTubeSharedWebScripts", shared)
         self.assertIn("adBlockContentRulesJSON", shared)
         self.assertIn("backgroundAudioUnblockJS", shared)
-        self.assertIn("YouTubeSharedWebScripts.adBlockContentRulesJSON", embed)
+        self.assertIn("YouTubeSharedWebScripts.loadAdBlockRuleList", embed)
         self.assertIn("YouTubeSharedWebScripts.backgroundAudioUnblockJS", embed)
         self.assertNotIn("private enum YouTubeContentRules", embed)
         self.assertNotIn("private enum YouTubeWebContentRules", yt_web)

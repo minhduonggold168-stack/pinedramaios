@@ -49,6 +49,9 @@ final class YouTubeWebSessionController: ObservableObject {
         static let resumeURL = "pineplay.ytweb.resumeURL"
         static let resumeTitle = "pineplay.ytweb.resumeTitle"
         static let resumeSeconds = "pineplay.ytweb.resumeSeconds"
+        static let hidePlayables = "pineplay.ytweb.hidePlayables"
+        static let hidePaidPromotion = "pineplay.ytweb.hidePaidPromotion"
+        static let autoSkipAds = "pineplay.ytweb.autoSkipAds"
     }
 
     static let supportedPlaybackRates: [Double] = [1.0, 1.25, 1.5, 2.0]
@@ -81,6 +84,9 @@ final class YouTubeWebSessionController: ObservableObject {
     @Published var playbackRate: Double = 1.0
     @Published var preferVietnameseYouTube: Bool = true
     @Published var sleepTimerLabel: String? = nil
+    @Published private(set) var hidePlayables: Bool = true
+    @Published private(set) var hidePaidPromotion: Bool = true
+    @Published private(set) var autoSkipAds: Bool = true
     @Published var savedResumeTitle: String? = nil
     @Published var savedResumeSeconds: Double = 0
     @Published var oauthPopupWebView: WKWebView? = nil
@@ -132,6 +138,7 @@ final class YouTubeWebSessionController: ObservableObject {
     fileprivate var sleepAtEndOfCurrentVideo = false
 
     private let lifecycleBag = YouTubeWebLifecycleBag()
+    private let networkMonitor = NetworkMonitor()
     private var audioSessionConfigured = false
     private var activeArtwork: MPMediaItemArtwork?
     private var artworkVideoID: String = ""
@@ -164,8 +171,16 @@ final class YouTubeWebSessionController: ObservableObject {
             self.savedResumeSeconds = defaults.double(forKey: Keys.resumeSeconds)
         }
 
+        self.hidePlayables = defaults.object(forKey: Keys.hidePlayables) as? Bool ?? true
+        self.hidePaidPromotion = defaults.object(forKey: Keys.hidePaidPromotion) as? Bool ?? true
+        self.autoSkipAds = defaults.object(forKey: Keys.autoSkipAds) as? Bool ?? true
+
         VaultPlaybackManager.shared.activeYouTubeWebController = self
         installLifecycleObservers()
+        networkMonitor.onChange = { [weak self] change, interface in
+            self?.handleNetworkChange(change, interface: interface)
+        }
+        networkMonitor.start()
         refreshYouTubeAuthCookies()
     }
 
@@ -268,6 +283,62 @@ final class YouTubeWebSessionController: ObservableObject {
         }
     }
 
+    // MARK: - Bộ lọc nội dung
+
+    var contentOptionsScript: String {
+        YouTubeSharedWebScripts.optionsScript(
+            hidePlayables: hidePlayables,
+            hidePaidPromotion: hidePaidPromotion,
+            autoSkipAds: autoSkipAds
+        )
+    }
+
+    func setHidePlayables(_ enabled: Bool) {
+        hidePlayables = enabled
+        UserDefaults.standard.set(enabled, forKey: Keys.hidePlayables)
+        applyContentOptions()
+    }
+
+    func setHidePaidPromotion(_ enabled: Bool) {
+        hidePaidPromotion = enabled
+        UserDefaults.standard.set(enabled, forKey: Keys.hidePaidPromotion)
+        applyContentOptions()
+    }
+
+    func setAutoSkipAds(_ enabled: Bool) {
+        autoSkipAds = enabled
+        UserDefaults.standard.set(enabled, forKey: Keys.autoSkipAds)
+        applyContentOptions()
+    }
+
+    /// Áp dụng ngay cho trang đang mở và cho mọi trang tải sau đó, không cần tải lại.
+    private func applyContentOptions() {
+        guard let webView = mainWebView else { return }
+        YouTubeWebViewRepresentable.installUserScripts(
+            on: webView.configuration.userContentController,
+            optionsScript: contentOptionsScript
+        )
+        webView.evaluateJavaScript(contentOptionsScript, completionHandler: nil)
+    }
+
+    private func handleNetworkChange(_ change: NetworkMonitor.Change, interface: String) {
+        switch change {
+        case .lost:
+            DiagnosticLogger.shared.log("Mạng: mất kết nối")
+            showPiPHint("Mất kết nối mạng. Ứng dụng sẽ tự thử lại khi có mạng.")
+        case .restored:
+            DiagnosticLogger.shared.log("Mạng: có lại qua \(interface)")
+            if didLastNavigationFail {
+                reloadCurrentPage()
+            }
+        case .switched:
+            DiagnosticLogger.shared.log("Mạng: chuyển sang \(interface)")
+            if didLastNavigationFail {
+                reloadCurrentPage()
+            }
+        }
+    }
+
     // MARK: - Navigation & Reload
 
     func load(url: URL, applyLanguage: Bool = true) {
@@ -300,7 +371,28 @@ final class YouTubeWebSessionController: ObservableObject {
 
     func goHome() {
         PineHaptics.light()
+        returnToHomeFeed()
+    }
+
+    /// Quay lại đúng mục Trang chủ trong lịch sử để giữ vị trí cuộn; chỉ tải mới khi không còn mục đó.
+    private func returnToHomeFeed() {
+        loadErrorMessage = nil
+        guard !didLastNavigationFail, let webView = mainWebView, let liveURL = webView.url else {
+            load(url: Self.homeURL)
+            return
+        }
+        if liveURL.absoluteString != "about:blank" && Self.isYouTubeHomeURL(liveURL) {
+            return
+        }
+        if let item = webView.backForwardList.backList.last(where: { Self.isYouTubeHomeURL($0.url) }) {
+            webView.go(to: item)
+            return
+        }
         load(url: Self.homeURL)
+    }
+
+    nonisolated static func isYouTubeHomeURL(_ url: URL) -> Bool {
+        url.host != nil && isMainFeedURL(url)
     }
 
     func openShorts() {
@@ -371,7 +463,7 @@ final class YouTubeWebSessionController: ObservableObject {
             mainWebView?.scrollView.setContentOffset(.zero, animated: true)
             reloadCurrentPage()
         } else {
-            load(url: Self.homeURL)
+            returnToHomeFeed()
         }
     }
 
@@ -1032,6 +1124,12 @@ struct YouTubeWebViewRepresentable: UIViewRepresentable {
                     }
                     ctrl.refreshYouTubeAuthCookies()
 
+                case "playbackDiag":
+                    let kind = payload["kind"] as? String ?? "?"
+                    let ready = (payload["readyState"] as? NSNumber)?.intValue ?? -1
+                    let network = (payload["networkState"] as? NSNumber)?.intValue ?? -1
+                    DiagnosticLogger.shared.log("Trình phát: \(kind) readyState=\(ready) networkState=\(network)")
+
                 case "verifiedAccount":
                     let name = payload["name"] as? String
                     let handle = payload["handle"] as? String
@@ -1086,7 +1184,8 @@ struct YouTubeWebViewRepresentable: UIViewRepresentable {
                 guard let self, let ctrl = self.controller else { return }
                 let now = Date().timeIntervalSinceReferenceDate
                 ctrl.webContentRetryTimestamps.removeAll { now - $0 > 30.0 }
-                guard ctrl.webContentRetryTimestamps.count < 2 else {
+                DiagnosticLogger.shared.log("Tiến trình trang web bị hệ thống đóng")
+                guard ctrl.webContentRetryTimestamps.isEmpty else {
                     ctrl.loadErrorMessage = "Trình phát vừa bị hệ thống tạm đóng. Chạm Tải lại để tiếp tục."
                     return
                 }
@@ -1112,6 +1211,7 @@ struct YouTubeWebViewRepresentable: UIViewRepresentable {
             Task { @MainActor [weak self] in
                 guard let self, let ctrl = self.controller else { return }
                 ctrl.didLastNavigationFail = true
+                DiagnosticLogger.shared.log("Tải trang lỗi: mã \(nsErr.code)")
                 ctrl.finishRefreshing()
                 ctrl.loadErrorMessage = "Không tải được YouTube lúc này: \(message)"
             }
@@ -1178,7 +1278,7 @@ struct YouTubeWebViewRepresentable: UIViewRepresentable {
             popup.navigationDelegate = self
             popup.uiDelegate = self
             popup.isOpaque = false
-            popup.backgroundColor = .black
+            popup.backgroundColor = YouTubeSharedWebScripts.backgroundColor
 
             let popupID = ObjectIdentifier(popup)
             Task { @MainActor [weak self, weak popup] in
@@ -1227,7 +1327,7 @@ struct YouTubeWebViewRepresentable: UIViewRepresentable {
         if (document.getElementById(styleId)) return;
 
         var css = [
-          'html, body, ytm-app { background: #000000 !important; color-scheme: dark !important; }',
+          'html, body, ytm-app { background: #0F0F0F !important; color-scheme: dark !important; }',
           'ytm-mobile-topbar-renderer, ytm-pivot-bar-renderer,',
           'ytm-app-banner-renderer, ytm-mealbar-promo-renderer, ytm-promo-renderer,',
           'ytm-statement-banner-renderer, ytm-promoted-sparkles-web-renderer,',
@@ -1241,6 +1341,15 @@ struct YouTubeWebViewRepresentable: UIViewRepresentable {
           '  pointer-events: none !important;',
           '  max-height: 0 !important;',
           '  overflow: hidden !important;',
+          '}',
+          'html[data-pine-hide-playables="1"] ytm-rich-section-renderer:has(a[href*="/playables"]),',
+          'html[data-pine-hide-playables="1"] ytm-rich-item-renderer:has(a[href*="/playables"]) {',
+          '  display: none !important;',
+          '}',
+          'html[data-pine-hide-paid="1"] [data-pine-paid-label],',
+          'html[data-pine-hide-paid="1"] .ytp-paid-content-overlay,',
+          'html[data-pine-hide-paid="1"] ytm-paid-content-overlay-renderer {',
+          '  display: none !important;',
           '}',
           'html:not(.pine-shorts-page) ytm-app { padding-bottom: 84px !important; }',
           'ytm-reel-player-header-renderer, ytm-reel-player-overlay-renderer,',
@@ -1441,6 +1550,10 @@ struct YouTubeWebViewRepresentable: UIViewRepresentable {
             var player = document.querySelector('.html5-video-player');
             var isAd = player && (player.classList.contains('ad-showing') || player.classList.contains('ad-interrupting'));
             var v = findActiveVideo();
+            var skipOff = window.__pineOptions && window.__pineOptions.autoSkipAds === false;
+            var bypassed = window.__pineAdBypassKey && window.__pineVideoKey && window.__pineAdBypassKey === window.__pineVideoKey();
+            // Chỉ can thiệp khi chính trình phát báo đang có quảng cáo và video nằm trong trình phát đó.
+            if (isAd && (skipOff || bypassed || (v && !player.contains(v)))) isAd = false;
             if (isAd) {
               var skipSelectors = [
                 '.ytp-ad-skip-button',
@@ -1633,6 +1746,13 @@ struct YouTubeWebViewRepresentable: UIViewRepresentable {
           }
         }, false);
 
+        origWinAdd.call(window, 'pageshow', function (evt) {
+          if (evt && evt.persisted) {
+            startObserver();
+            scanMedia();
+          }
+        }, false);
+
         origDocAdd.call(document, 'DOMContentLoaded', function () {
           startObserver();
           scanMedia();
@@ -1768,6 +1888,28 @@ struct YouTubeWebViewRepresentable: UIViewRepresentable {
         return coordinator
     }
 
+    /// Đầu trang: nền tối và phần lõi. Cuối trang: dọn giao diện phụ.
+    static func installUserScripts(on content: WKUserContentController, optionsScript: String) {
+        content.removeAllUserScripts()
+        let scripts: [(source: String, time: WKUserScriptInjectionTime, mainFrameOnly: Bool)] = [
+            (YouTubeSharedWebScripts.backgroundAudioUnblockJS, .atDocumentStart, false),
+            (optionsScript, .atDocumentStart, false),
+            (coreStartCSSScript, .atDocumentStart, true),
+            (YouTubeSharedWebScripts.playbackWatchdogJS, .atDocumentStart, false),
+            (mediaAndAdBlockScript, .atDocumentStart, false),
+            (YouTubeSharedWebScripts.feedCleanupJS, .atDocumentEnd, true),
+        ]
+        for script in scripts {
+            content.addUserScript(
+                WKUserScript(
+                    source: script.source,
+                    injectionTime: script.time,
+                    forMainFrameOnly: script.mainFrameOnly
+                )
+            )
+        }
+    }
+
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = WKWebsiteDataStore.default()
@@ -1777,24 +1919,10 @@ struct YouTubeWebViewRepresentable: UIViewRepresentable {
         config.defaultWebpagePreferences.preferredContentMode = .mobile
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
 
-        let bgScript = WKUserScript(
-            source: YouTubeSharedWebScripts.backgroundAudioUnblockJS,
-            injectionTime: .atDocumentStart,
-            forMainFrameOnly: false
+        Self.installUserScripts(
+            on: config.userContentController,
+            optionsScript: controller.contentOptionsScript
         )
-        let cssScript = WKUserScript(
-            source: Self.coreStartCSSScript,
-            injectionTime: .atDocumentStart,
-            forMainFrameOnly: true
-        )
-        let mediaScript = WKUserScript(
-            source: Self.mediaAndAdBlockScript,
-            injectionTime: .atDocumentStart,
-            forMainFrameOnly: false
-        )
-        config.userContentController.addUserScript(bgScript)
-        config.userContentController.addUserScript(cssScript)
-        config.userContentController.addUserScript(mediaScript)
         config.userContentController.add(YouTubeWebWeakHandler(delegate: context.coordinator), name: "pineYTWeb")
 
         let webView = WKWebView(frame: .zero, configuration: config)
@@ -1802,8 +1930,9 @@ struct YouTubeWebViewRepresentable: UIViewRepresentable {
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
         webView.isOpaque = false
-        webView.backgroundColor = .black
-        webView.scrollView.backgroundColor = .black
+        webView.backgroundColor = YouTubeSharedWebScripts.backgroundColor
+        webView.underPageBackgroundColor = YouTubeSharedWebScripts.backgroundColor
+        webView.scrollView.backgroundColor = YouTubeSharedWebScripts.backgroundColor
         webView.scrollView.bounces = true
         webView.scrollView.alwaysBounceVertical = true
         webView.scrollView.contentInsetAdjustmentBehavior = .automatic
@@ -1823,19 +1952,22 @@ struct YouTubeWebViewRepresentable: UIViewRepresentable {
         controller.activatePlaybackSession()
 
         let initialURL = controller.localizedYouTubeURL(YouTubeWebSessionController.homeURL)
-        WKContentRuleListStore.default().compileContentRuleList(
-            forIdentifier: YouTubeSharedWebScripts.adBlockRuleIdentifier,
-            encodedContentRuleList: YouTubeSharedWebScripts.adBlockContentRulesJSON
-        ) { ruleList, _ in
-            DispatchQueue.main.async {
-                if let ruleList {
-                    webView.configuration.userContentController.add(ruleList)
-                }
-                if !context.coordinator.hasLoadedInitialURL {
-                    context.coordinator.hasLoadedInitialURL = true
-                    webView.load(URLRequest(url: initialURL))
-                }
+        let coordinator = context.coordinator
+        let loadInitialPage: @MainActor () -> Void = { [weak webView] in
+            guard !coordinator.hasLoadedInitialURL else { return }
+            coordinator.hasLoadedInitialURL = true
+            webView?.load(URLRequest(url: initialURL))
+        }
+        YouTubeSharedWebScripts.loadAdBlockRuleList { [weak webView] ruleList in
+            if let ruleList {
+                webView?.configuration.userContentController.add(ruleList)
             }
+            loadInitialPage()
+        }
+        // Không để bộ luật giữ chân lần mở đầu tiên quá 1 giây.
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            loadInitialPage()
         }
 
         return webView
@@ -1873,7 +2005,7 @@ struct YouTubeWebHomeView: View {
 
     var body: some View {
         ZStack(alignment: .top) {
-            Color.black.ignoresSafeArea(edges: .bottom)
+            PineTheme.bg.ignoresSafeArea(edges: .bottom)
 
             VStack(spacing: 0) {
                 if !webController.isShortsPage {
@@ -1882,7 +2014,7 @@ struct YouTubeWebHomeView: View {
                 }
 
                 ZStack {
-                    Color.black
+                    PineTheme.bg
 
                     YouTubeWebViewRepresentable(controller: webController)
 
@@ -2041,6 +2173,7 @@ struct YouTubeWebHomeView: View {
             .accessibilityLabel("Quay lại")
 
             Menu {
+                contentFilterMenuSection
                 playbackSpeedMenuSection
                 sleepTimerMenuSection
                 Divider()
@@ -2080,7 +2213,7 @@ struct YouTubeWebHomeView: View {
                         .foregroundStyle(webController.isPiPActive ? PineTheme.lavenderButton : .white)
                         .frame(width: 34, height: 34)
                 }
-                .accessibilityLabel("Cửa sổ nổi PiP")
+                .accessibilityLabel("Cửa sổ nổi")
 
                 Button {
                     PineHaptics.light()
@@ -2157,7 +2290,7 @@ struct YouTubeWebHomeView: View {
                         .frame(width: 36, height: 36)
                         .background(Color.black.opacity(0.45), in: Circle())
                 }
-                .accessibilityLabel("Cửa sổ nổi PiP")
+                .accessibilityLabel("Cửa sổ nổi")
             }
         }
         .padding(.horizontal, 12)
@@ -2176,9 +2309,11 @@ struct YouTubeWebHomeView: View {
                 Button {
                     webController.togglePictureInPicture()
                 } label: {
-                    Label("Cửa sổ nổi (PiP)", systemImage: "pip.enter")
+                    Label("Cửa sổ nổi", systemImage: "pip.enter")
                 }
             }
+
+            contentFilterMenuSection
 
             if webController.hasResumeCandidate {
                 Section("Xem tiếp") {
@@ -2213,6 +2348,23 @@ struct YouTubeWebHomeView: View {
                 .frame(width: 34, height: 34)
         }
         .accessibilityLabel("Chặn quảng cáo & Tiện ích")
+    }
+
+    private var contentFilterMenuSection: some View {
+        Section("Bộ lọc nội dung") {
+            Toggle("Ẩn mục Chơi game", isOn: Binding(
+                get: { webController.hidePlayables },
+                set: { webController.setHidePlayables($0) }
+            ))
+            Toggle("Ẩn nhãn quảng cáo trả phí", isOn: Binding(
+                get: { webController.hidePaidPromotion },
+                set: { webController.setHidePaidPromotion($0) }
+            ))
+            Toggle("Tự bỏ qua quảng cáo lọt lưới", isOn: Binding(
+                get: { webController.autoSkipAds },
+                set: { webController.setAutoSkipAds($0) }
+            ))
+        }
     }
 
     private var playbackSpeedMenuSection: some View {

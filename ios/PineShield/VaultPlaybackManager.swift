@@ -690,8 +690,8 @@ final class VaultPlaybackManager: ObservableObject {
 
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: video.title,
-            MPMediaItemPropertyArtist: isCurrentOffline ? "PineVault Offline · 0% QC" : "PineVault Cloud · 0% QC",
-            MPMediaItemPropertyAlbumTitle: "PinePlay Audio",
+            MPMediaItemPropertyArtist: isCurrentOffline ? "PineVault ngoại tuyến · Không quảng cáo" : "PineVault đám mây · Không quảng cáo",
+            MPMediaItemPropertyAlbumTitle: "PinePlay âm thanh",
             MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime.isFinite ? currentTime : 0,
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(playbackRate) : 0.0,
             MPNowPlayingInfoPropertyDefaultPlaybackRate: Double(playbackRate)

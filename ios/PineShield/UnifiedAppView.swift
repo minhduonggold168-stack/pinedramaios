@@ -238,8 +238,8 @@ struct UnifiedAppRootView: View {
                 .presentationDragIndicator(.visible)
                 .presentationBackgroundInteraction(.enabled(upThrough: .medium))
         }
-        .alert("Mở link YouTube", isPresented: $showQuickLinkAlert) {
-            TextField("Dán link youtube.com / youtu.be...", text: $quickLinkInput)
+        .alert("Mở liên kết YouTube", isPresented: $showQuickLinkAlert) {
+            TextField("Dán liên kết youtube.com / youtu.be...", text: $quickLinkInput)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
             Button("Hủy", role: .cancel) {
@@ -252,7 +252,7 @@ struct UnifiedAppRootView: View {
                     quickLinkError = nil
                     openYouTube(resolved)
                 } else {
-                    quickLinkError = "Link YouTube không hợp lệ."
+                    quickLinkError = "Liên kết YouTube không hợp lệ."
                 }
             }
         } message: {
@@ -262,8 +262,8 @@ struct UnifiedAppRootView: View {
                 Text("Hỗ trợ youtube.com/watch?v=..., youtu.be/... và Shorts.")
             }
         }
-        .alert("Tạo Playlist mới", isPresented: $showNewPlaylistAlert) {
-            TextField("Tên playlist (vd: Nhạc Chill)", text: $newPlaylistName)
+        .alert("Tạo danh sách phát mới", isPresented: $showNewPlaylistAlert) {
+            TextField("Tên danh sách phát (ví dụ: Nhạc thư giãn)", text: $newPlaylistName)
             Button("Hủy", role: .cancel) {
                 newPlaylistName = ""
             }
@@ -468,7 +468,7 @@ struct UnifiedLibraryView: View {
             if let email = vault.currentUser?.email, !email.isEmpty {
                 return email
             }
-            return "Đã đăng nhập YouTube · 0% QC"
+            return "Đã đăng nhập YouTube · Không quảng cáo"
         }
         return "Chưa đăng nhập YouTube"
     }
@@ -570,7 +570,7 @@ struct UnifiedLibraryView: View {
                     PineHaptics.light()
                     showQuickLinkAlert = true
                 } label: {
-                    Label("Mở link", systemImage: "link")
+                    Label("Mở liên kết", systemImage: "link")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(.white)
                         .frame(maxWidth: .infinity)
@@ -673,7 +673,7 @@ struct UnifiedLibraryView: View {
 
     private var offlineStorageSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Video đã tải Offline")
+            Text("Video đã tải ngoại tuyến")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(PineTheme.subtleText)
                 .padding(.horizontal, 18)
@@ -788,12 +788,12 @@ private struct LibraryDetailSheet: View {
 
     private var sheetTitle: String {
         switch destination {
-        case .offline: return "Video đã tải Offline"
+        case .offline: return "Video đã tải ngoại tuyến"
         case .favorites: return "Video đã thích"
         case .queue: return "Xem sau & Hàng đợi"
         case .history: return "Video đã xem"
         case .playlist(let pid):
-            return youtube.playlists.first(where: { $0.id == pid })?.name ?? "Playlist"
+            return youtube.playlists.first(where: { $0.id == pid })?.name ?? "Danh sách phát"
         }
     }
 
@@ -802,7 +802,7 @@ private struct LibraryDetailSheet: View {
         let items = offlineStore.offlineVideos
         if items.isEmpty {
             Section {
-                Text("Chưa có video Offline nào.")
+                Text("Chưa có video ngoại tuyến nào.")
                     .foregroundStyle(PineTheme.subtleText)
             }
         } else {
@@ -819,7 +819,7 @@ private struct LibraryDetailSheet: View {
                 }
             }
             Section {
-                Button("Xóa tất cả bộ nhớ Offline", role: .destructive) {
+                Button("Xóa tất cả video ngoại tuyến", role: .destructive) {
                     offlineStore.clearAllOffline()
                 }
             }
@@ -924,14 +924,14 @@ private struct LibraryDetailSheet: View {
                             onOpenYouTube(first)
                         }
                     } label: {
-                        Label("Phát cả Playlist (\(playlist.items.count) video)", systemImage: "play.fill")
+                        Label("Phát cả danh sách (\(playlist.items.count) video)", systemImage: "play.fill")
                     }
                 }
             }
 
             if playlist.items.isEmpty {
                 Section {
-                    Text("Playlist đang trống.")
+                    Text("Danh sách phát đang trống.")
                         .foregroundStyle(PineTheme.subtleText)
                 }
             } else {
@@ -953,7 +953,7 @@ private struct LibraryDetailSheet: View {
 
             if playlist.isYouTubeRemote != true {
                 Section {
-                    Button("Xóa Playlist này", role: .destructive) {
+                    Button("Xóa danh sách phát này", role: .destructive) {
                         youtube.deletePlaylist(id: playlist.id)
                         dismiss()
                     }
@@ -961,7 +961,7 @@ private struct LibraryDetailSheet: View {
             }
         } else {
             Section {
-                Text("Playlist không còn tồn tại.")
+                Text("Danh sách phát không còn tồn tại.")
             }
         }
     }
@@ -1004,7 +1004,7 @@ private struct VaultDetailRow: View {
                         .foregroundStyle(.white)
                     HStack(spacing: 6) {
                         if isDownloaded {
-                            Label("Offline", systemImage: "arrow.down.circle.fill")
+                            Label("Ngoại tuyến", systemImage: "arrow.down.circle.fill")
                                 .font(.caption2.bold())
                                 .foregroundStyle(PineTheme.emerald)
                         }
@@ -1073,7 +1073,7 @@ private struct UnifiedSearchOverlay: View {
                     TextField(
                         "",
                         text: $query,
-                        prompt: Text(verbatim: "Tìm trên YouTube hoặc dán link...").foregroundStyle(Color.secondary)
+                        prompt: Text(verbatim: "Tìm trên YouTube hoặc dán liên kết...").foregroundStyle(Color.secondary)
                     )
                     .font(.system(size: 15))
                     .foregroundStyle(.white)
@@ -1152,7 +1152,7 @@ private struct UnifiedSearchOverlay: View {
                         }
 
                         if !localVaultMatches.isEmpty {
-                            Text("Video đã tải Offline")
+                            Text("Video đã tải ngoại tuyến")
                                 .font(.subheadline.bold())
                                 .foregroundStyle(PineTheme.emerald)
                                 .padding(.horizontal, 14)

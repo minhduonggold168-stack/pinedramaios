@@ -167,7 +167,7 @@ struct VaultPlayerSheet: View {
                     )
                 }
             }
-            .navigationTitle("PinePlay Audio & Video")
+            .navigationTitle("Nghe & xem trên PinePlay")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -200,7 +200,7 @@ struct VaultPlayerSheet: View {
                     .multilineTextAlignment(.center)
                     .lineLimit(2)
 
-                Label("Chế độ chỉ nghe Audio · Tắt màn hình vẫn phát", systemImage: "moon.stars.fill")
+                Label("Chế độ chỉ nghe âm thanh · Tắt màn hình vẫn phát", systemImage: "moon.stars.fill")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.green)
                     .padding(.horizontal, 12)
@@ -246,11 +246,11 @@ struct VaultPlayerSheet: View {
 
             HStack(spacing: 8) {
                 if playback.isCurrentOffline {
-                    Label("Đang phát từ bộ nhớ Offline", systemImage: "arrow.down.circle.fill")
+                    Label("Đang phát từ bộ nhớ máy", systemImage: "arrow.down.circle.fill")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.green)
                 } else {
-                    Label("Phát luồng Cloud · 0% QC", systemImage: "icloud.fill")
+                    Label("Phát từ đám mây · Không quảng cáo", systemImage: "icloud.fill")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.blue)
                 }
@@ -265,7 +265,7 @@ struct VaultPlayerSheet: View {
                     HStack(spacing: 6) {
                         ProgressView()
                             .controlSize(.small)
-                        Text("Đang tải lưu Offline...")
+                        Text("Đang tải để xem ngoại tuyến...")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -273,7 +273,7 @@ struct VaultPlayerSheet: View {
                     Button(role: .destructive) {
                         offlineStore.removeOffline(videoKey: video.key)
                     } label: {
-                        Label("Xóa bản Offline", systemImage: "trash")
+                        Label("Xóa bản ngoại tuyến", systemImage: "trash")
                             .font(.caption.weight(.medium))
                     }
                     .buttonStyle(.bordered)
@@ -283,7 +283,7 @@ struct VaultPlayerSheet: View {
                             await offlineStore.download(video: video, from: remoteURL)
                         }
                     } label: {
-                        Label("Tải xem Offline (Không cần mạng)", systemImage: "arrow.down.circle")
+                        Label("Tải để xem khi không có mạng", systemImage: "arrow.down.circle")
                             .font(.caption.weight(.medium))
                     }
                     .buttonStyle(.borderedProminent)
@@ -400,7 +400,7 @@ struct VaultPlayerSheet: View {
                     playback.setAudioOnlyMode(!playback.audioOnlyMode)
                 } label: {
                     Label(
-                        playback.audioOnlyMode ? "Đang bật Chỉ Audio" : "Chỉ nghe Audio",
+                        playback.audioOnlyMode ? "Đang chỉ nghe âm thanh" : "Chỉ nghe âm thanh",
                         systemImage: playback.audioOnlyMode ? "headphones.circle.fill" : "headphones"
                     )
                     .font(.caption.weight(.semibold))
@@ -491,7 +491,7 @@ struct VaultPlayerSheet: View {
                                     .foregroundStyle(isCurrent ? .green : .primary)
                                     .lineLimit(1)
                                 Text(
-                                    (offlineStore.isDownloaded(entry.video) ? "Offline · " : "") +
+                                    (offlineStore.isDownloaded(entry.video) ? "Ngoại tuyến · " : "") +
                                     VaultService.formatBytes(entry.video.size)
                                 )
                                 .font(.caption2)
@@ -554,7 +554,7 @@ struct VaultMiniPlayerBar: View {
                                 .lineLimit(1)
 
                             HStack(spacing: 6) {
-                                Text(playback.isCurrentOffline ? "Offline" : "Phát nền")
+                                Text(playback.isCurrentOffline ? "Ngoại tuyến" : "Phát nền")
                                     .font(.caption2.weight(.medium))
                                     .foregroundStyle(.green)
 

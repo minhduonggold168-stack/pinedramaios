@@ -894,13 +894,40 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
     // Intentionally NOT @ObservedObject: prevents 2Hz currentTime updates from re-invoking updateUIView.
     let controller: YouTubePlayerController
 
-    final class Coordinator: NSObject, WKScriptMessageHandler {
+    final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         var loadedVideoID: String?
+        private var recoveredVideoID: String?
         var pendingVideoID: String?
         var rulesApplied = false
         var isCompilingRules = false
         var playerReady = false
         weak var controller: YouTubePlayerController?
+
+        /// Hệ thống đóng tiến trình trang web: chỉ tự phục hồi một lần cho mỗi video.
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            Task { @MainActor [weak self, weak webView] in
+                guard let self, let webView, let controller = self.controller,
+                      controller.engine == .webViewFallback,
+                      let videoID = self.loadedVideoID else { return }
+                DiagnosticLogger.shared.log("Trình phát nhúng bị hệ thống đóng")
+                self.playerReady = false
+                guard self.recoveredVideoID != videoID else {
+                    controller.isPlaying = false
+                    controller.isBuffering = false
+                    controller.playerErrorMessage = "Trình phát vừa bị hệ thống tạm đóng. Bấm Thử lại để tiếp tục."
+                    return
+                }
+                self.recoveredVideoID = videoID
+                controller.isBuffering = true
+                YouTubeEmbedWebView.loadEmbedHTML(
+                    in: webView,
+                    videoID: videoID,
+                    initialRate: controller.playbackRate,
+                    startSeconds: Int(floor(controller.currentTime)),
+                    coordinator: self
+                )
+            }
+        }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
             guard message.name == "pineYT",
@@ -1002,6 +1029,10 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
                     if active {
                         controller.pipHintMessage = nil
                     }
+                case "playbackDiag":
+                    let kind = payload["kind"] as? String ?? "?"
+                    let ready = (payload["readyState"] as? NSNumber)?.intValue ?? -1
+                    DiagnosticLogger.shared.log("Trình phát nhúng: \(kind) readyState=\(ready)")
                 case "pipError":
                     controller.isPiPActive = false
                     controller.showPiPHint("Video đang tải hoặc chưa sẵn sàng Cửa sổ nổi. Hãy để video chạy rồi bấm lại.")
@@ -1159,6 +1190,11 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
             injectionTime: .atDocumentStart,
             forMainFrameOnly: false
         )
+        let watchdogScript = WKUserScript(
+            source: YouTubeSharedWebScripts.playbackWatchdogJS,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false
+        )
         let hideChromeScript = WKUserScript(
             source: Self.hideEmbedChromeScript,
             injectionTime: .atDocumentEnd,
@@ -1166,10 +1202,12 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
         )
         config.userContentController.addUserScript(bgScript)
         config.userContentController.addUserScript(iframePiPScript)
+        config.userContentController.addUserScript(watchdogScript)
         config.userContentController.addUserScript(hideChromeScript)
         config.userContentController.add(WeakScriptMessageHandler(delegate: context.coordinator), name: "pineYT")
 
         let webView = WKWebView(frame: .zero, configuration: config)
+        webView.navigationDelegate = context.coordinator
         webView.isOpaque = false
         webView.backgroundColor = .black
         webView.scrollView.isScrollEnabled = false
@@ -1227,26 +1265,22 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
             ctrl.playerErrorMessage = nil
         }
 
-        WKContentRuleListStore.default().compileContentRuleList(
-            forIdentifier: YouTubeSharedWebScripts.adBlockRuleIdentifier,
-            encodedContentRuleList: YouTubeSharedWebScripts.adBlockContentRulesJSON
-        ) { ruleList, _ in
-            DispatchQueue.main.async {
-                context.coordinator.isCompilingRules = false
-                if let ruleList {
-                    uiView.configuration.userContentController.add(ruleList)
-                }
-                context.coordinator.rulesApplied = true
-                let targetID = context.coordinator.pendingVideoID ?? videoID
-                if context.coordinator.loadedVideoID != targetID {
-                    Self.loadEmbedHTML(
-                        in: uiView,
-                        videoID: targetID,
-                        initialRate: initialRate,
-                        startSeconds: Int(floor(controller.resumeSecondsForWebFallback)),
-                        coordinator: context.coordinator
-                    )
-                }
+        let coordinator = context.coordinator
+        YouTubeSharedWebScripts.loadAdBlockRuleList { ruleList in
+            coordinator.isCompilingRules = false
+            if let ruleList {
+                uiView.configuration.userContentController.add(ruleList)
+            }
+            coordinator.rulesApplied = true
+            let targetID = coordinator.pendingVideoID ?? videoID
+            if coordinator.loadedVideoID != targetID {
+                Self.loadEmbedHTML(
+                    in: uiView,
+                    videoID: targetID,
+                    initialRate: initialRate,
+                    startSeconds: Int(floor(controller.resumeSecondsForWebFallback)),
+                    coordinator: coordinator
+                )
             }
         }
     }
@@ -1268,7 +1302,7 @@ struct YouTubeEmbedWebView: UIViewRepresentable {
         uiView.loadHTMLString("", baseURL: nil)
     }
 
-    private static func loadEmbedHTML(
+    fileprivate static func loadEmbedHTML(
         in webView: WKWebView,
         videoID: String,
         initialRate: Double,

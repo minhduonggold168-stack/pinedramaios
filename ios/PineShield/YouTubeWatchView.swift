@@ -352,7 +352,7 @@ struct YouTubeWatchOverlay: View {
                                     .frame(width: 32, height: 32)
                                     .background(Color.black.opacity(0.42), in: Circle())
                             }
-                            .accessibilityLabel("Cửa sổ nổi PiP")
+                            .accessibilityLabel("Cửa sổ nổi")
 
                             // Mute toggle
                             Button {
