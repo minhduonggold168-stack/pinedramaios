@@ -291,6 +291,52 @@ function runShadowTrafficCheck(primaryDecision, userText = "", { sourceDevice = 
   };
 }
 
+function normalizeTrackedPath(rawPath, platform = process.platform) {
+  const s = String(rawPath || "").trim();
+  if (!s) return "";
+  if (platform === "win32") {
+    return path.win32.resolve(s.replace(/\//g, "\\")).toLowerCase();
+  }
+  return path.posix.resolve(s.replace(/\\/g, "/"));
+}
+
+// Guardrail 1 (read_before_edit): downgrade hallucinated fs_patch_file to fs_read_file
+// unless old_text literally appears in userText OR path was already read in current session.
+function enforceReadBeforeEdit(decision, userText = "", readFiles = null, platform = process.platform) {
+  if (!decision || typeof decision !== "object" || decision.action !== "fs_patch_file") {
+    return { decision, downgraded: false, reason: null };
+  }
+  const args = decision.args && typeof decision.args === "object" ? decision.args : {};
+  const targetPath = String(args.path || "").trim();
+  const oldText = String(args.old_text || "").trim();
+  const promptText = String(userText || "");
+  if (!targetPath) {
+    return { decision, downgraded: false, reason: null };
+  }
+
+  const oldTextInPrompt = oldText.length > 0 && promptText.includes(oldText);
+  const normTarget = normalizeTrackedPath(targetPath, platform);
+  let alreadyRead = false;
+  if (readFiles instanceof Set) {
+    alreadyRead = readFiles.has(normTarget);
+  } else if (Array.isArray(readFiles)) {
+    alreadyRead = readFiles.some((p) => normalizeTrackedPath(p, platform) === normTarget);
+  }
+
+  if (oldTextInPrompt || alreadyRead) {
+    return { decision, downgraded: false, reason: null };
+  }
+  return {
+    decision: {
+      action: "fs_read_file",
+      args: { path: targetPath },
+      requires_confirm: false,
+    },
+    downgraded: true,
+    reason: "read_before_edit",
+  };
+}
+
 function getCorePipeEndpoint(env = process.env) {
   return String(env.PINEPLAY_CORE_PIPE || "").trim();
 }
@@ -306,6 +352,8 @@ module.exports = {
   classifyRiskTier,
   normalizeEnvelope,
   enforceContractSecurity,
+  normalizeTrackedPath,
+  enforceReadBeforeEdit,
   runShadowTrafficCheck,
   getCorePipeEndpoint,
 };

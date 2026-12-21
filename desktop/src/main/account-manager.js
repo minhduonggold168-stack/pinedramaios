@@ -54,6 +54,7 @@ function defaultAppSettings() {
     googleClientIdOverride: "",
     googleClientSecretOverride: "",
     aiMode: "fast",
+    chatBrainMode: "auto",
     aiModelFast: AI_MODELS.fast,
     aiModelDeep: AI_MODELS.deep,
     adblockEnabled: true,

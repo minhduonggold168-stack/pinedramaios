@@ -1,6 +1,13 @@
 const { parseLocalCommand, SAFE_AUTO_TOOLS } = require("./command-parser");
 const { buildExtractionPrompt, getGeminiToolsDeclaration } = require("./gemini-client");
-const { LocalRouter, stripAccents, isContrastive } = require("./local-router");
+const {
+  LocalRouter,
+  stripAccents,
+  isContrastive,
+  isCodeOrMathPrompt,
+  isPureMathOrBitrateQuery,
+  trySafeMathOrBitrateCalc,
+} = require("./local-router");
 const { ALL_NEW_ACTIONS, YELLOW_ACTIONS, formatYellowConfirmDetails } = require("../main/pc-executor");
 
 async function searchYouTubePublic(query) {
@@ -144,6 +151,8 @@ class ToolsRouter {
     triggerSource = "keyboard",
     sourceDevice = "pc",
     mode = "fast",
+    chatBrainMode = "auto",
+    signal = null,
     onDelta = null,
   }) {
     if (audio && audio.data) {
@@ -177,21 +186,130 @@ class ToolsRouter {
     }
 
     const trimmedText = String(text || "").trim();
+    const chosenBrainMode = ["auto", "local_fast", "local_pro", "cloud"].includes(chatBrainMode)
+      ? chatBrainMode
+      : "auto";
     const hasLocalRouter = Boolean(this.localRouter && this.localRouter.enabled && trimmedText);
     const pre = hasLocalRouter ? this.localRouter.preRoute(trimmedText) : { decision: null, route: null };
     const contrastive = hasLocalRouter ? isContrastive(stripAccents(trimmedText)) : false;
+
+    // Always apply hard red-tier safety gate before routing to cloud or local
+    if (hasLocalRouter && pre.decision && pre.route === "guard_unsupported") {
+      const routed = await this.localRouter.route(trimmedText, {
+        sessionId: activePlatform || null,
+        sourceApp: sourceDevice === "mobile" ? "pineplay-ios" : "pineplay-desktop",
+        sourceDevice,
+        chatBrainMode: chosenBrainMode,
+        signal,
+        extra: { activePlatform, triggerSource, mode, chatBrainMode: chosenBrainMode },
+      });
+      return this.executeLocalRouterDecision(routed.decision, routed.meta, {
+        triggerSource,
+        activePlatform,
+        mode,
+        chatBrainMode: chosenBrainMode,
+        signal,
+        onDelta,
+        sourceDevice,
+        originalText: trimmedText,
+      });
+    }
+
+    // Explicit Cloud mode -> Gemini Cloud (via pineplay-bridge or personal key)
+    if (chosenBrainMode === "cloud" && trimmedText) {
+      if (this.geminiClient.hasAnyAiCredential()) {
+        const aiRes = await this.geminiClient.generate({
+          mode: mode === "deep" ? "deep" : "fast",
+          prompt: trimmedText,
+          systemInstruction:
+            "Bạn là Trợ lý PinePlay trực tuyến. Trả lời bằng tiếng Việt rõ ràng, ngắn gọn, không dùng thuật ngữ kỹ thuật thừa.",
+          tools: getGeminiToolsDeclaration(),
+          onDelta,
+        });
+        if (aiRes.functionCall && SAFE_AUTO_TOOLS.includes(aiRes.functionCall.name)) {
+          return this.executeToolCall(aiRes.functionCall, { triggerSource, activePlatform, mode, onDelta, sourceDevice });
+        }
+        return {
+          ok: Boolean(aiRes.ok !== false),
+          openDrawer: true,
+          responseKind: "chat",
+          sourceLabel: "Trực tuyến",
+          route: "cloud_direct",
+          speakResponse: triggerSource === "voice",
+          needsSetup: Boolean(aiRes.needsSetup),
+          text: aiRes.text || "Chưa nhận được phản hồi trực tuyến.",
+        };
+      }
+      return {
+        ok: false,
+        openDrawer: true,
+        responseKind: "chat",
+        sourceLabel: "Trực tuyến",
+        needsSetup: true,
+        rawExcerpt: trimmedText,
+        text: "Bạn chưa đăng nhập Google đồng bộ hoặc chưa gắn khóa riêng. Hãy bấm mở Gemini Web để hỏi ngay.",
+      };
+    }
+
+    // Guardrail 2 (math_bitrate): in auto mode keep pure math/bitrate off 8B think:false
+    if (chosenBrainMode === "auto" && trimmedText && isPureMathOrBitrateQuery(trimmedText)) {
+      if (this.geminiClient.hasAnyAiCredential()) {
+        const aiRes = await this.geminiClient.generate({
+          mode: "fast",
+          prompt: trimmedText,
+          systemInstruction:
+            "Bạn là trợ lý tính toán chính xác. Trình bày từng bước ngắn gọn và đáp số rõ ràng bằng tiếng Việt.",
+          onDelta,
+        });
+        return {
+          ok: Boolean(aiRes.ok !== false),
+          openDrawer: true,
+          responseKind: "chat",
+          sourceLabel: "Trực tuyến",
+          route: "cloud_math",
+          speakResponse: triggerSource === "voice",
+          text: aiRes.text || "",
+        };
+      }
+      const calc = trySafeMathOrBitrateCalc(trimmedText);
+      if (calc) {
+        return {
+          ok: true,
+          openDrawer: true,
+          responseKind: "chat",
+          sourceLabel: "Trên máy",
+          route: "safe_math_calc",
+          speakResponse: triggerSource === "voice",
+          text: calc.text,
+        };
+      }
+      return {
+        ok: true,
+        openDrawer: true,
+        responseKind: "chat",
+        sourceLabel: "Trực tuyến",
+        route: "math_handoff_web",
+        needsSetup: true,
+        rawExcerpt: trimmedText,
+        text: `Câu hỏi tính toán nhiều bước nên được xử lý trực tuyến để tránh sai số.\n\nGợi ý hỏi Gemini Web:\n${trimmedText}`,
+      };
+    }
 
     if (hasLocalRouter && pre.decision) {
       const routed = await this.localRouter.route(trimmedText, {
         sessionId: activePlatform || null,
         sourceApp: sourceDevice === "mobile" ? "pineplay-ios" : "pineplay-desktop",
         sourceDevice,
-        extra: { activePlatform, triggerSource, mode },
+        chatBrainMode: chosenBrainMode,
+        signal,
+        extra: { activePlatform, triggerSource, mode, chatBrainMode: chosenBrainMode },
       });
       const gateRes = await this.executeLocalRouterDecision(routed.decision, routed.meta, {
         triggerSource,
         activePlatform,
         mode,
+        chatBrainMode: chosenBrainMode,
+        signal,
         onDelta,
         sourceDevice,
         originalText: trimmedText,
@@ -206,17 +324,52 @@ class ToolsRouter {
       }
     }
 
+    // Direct local CODE_MATH chat when user selects local_pro for code/general questions
+    if (
+      hasLocalRouter &&
+      chosenBrainMode === "local_pro" &&
+      isCodeOrMathPrompt(trimmedText) &&
+      typeof this.localRouter.chatLocalCodeMath === "function"
+    ) {
+      const chatRes = await this.localRouter.chatLocalCodeMath(trimmedText, { signal });
+      if (chatRes.ok) {
+        return {
+          ok: true,
+          openDrawer: true,
+          responseKind: "chat",
+          sourceLabel: "Trên máy",
+          route: "local_pro_chat",
+          speakResponse: triggerSource === "voice",
+          text: chatRes.text,
+        };
+      }
+      if (chatRes.aborted) {
+        return {
+          ok: false,
+          openDrawer: true,
+          responseKind: "chat",
+          sourceLabel: "Trên máy",
+          route: "cancelled",
+          text: "Đã dừng yêu cầu.",
+        };
+      }
+    }
+
     if (hasLocalRouter && (contrastive || trimmedText.split(/\s+/).filter(Boolean).length >= 3)) {
       const routed = await this.localRouter.route(trimmedText, {
         sessionId: activePlatform || null,
         sourceApp: sourceDevice === "mobile" ? "pineplay-ios" : "pineplay-desktop",
         sourceDevice,
-        extra: { activePlatform, triggerSource, mode },
+        chatBrainMode: chosenBrainMode,
+        signal,
+        extra: { activePlatform, triggerSource, mode, chatBrainMode: chosenBrainMode },
       });
       const tier2Res = await this.executeLocalRouterDecision(routed.decision, routed.meta, {
         triggerSource,
         activePlatform,
         mode,
+        chatBrainMode: chosenBrainMode,
+        signal,
         onDelta,
         sourceDevice,
         originalText: trimmedText,
@@ -239,6 +392,8 @@ class ToolsRouter {
       return {
         ok: true,
         openDrawer: true,
+        responseKind: "chat",
+        sourceLabel: "Trực tuyến",
         speakResponse: triggerSource === "voice",
         text: aiRes.text || "",
       };
@@ -351,6 +506,8 @@ class ToolsRouter {
       hwTier: meta.hw_tier,
       brainMode: meta.brain_mode,
       statusLabel: meta.status_label,
+      sourceLabel: meta.model === "none" ? "Trực tuyến" : "Trên máy",
+      downgradedReason: meta.downgraded_reason || null,
       sourceDevice,
       routerDecision: decision,
       speakResponse,
@@ -361,6 +518,8 @@ class ToolsRouter {
         ...base,
         ok: false,
         blocked: true,
+        responseKind: "red_blocked",
+        actionName: action,
         openDrawer: true,
         text: args.reason || "Yêu cầu nằm ngoài phạm vi hỗ trợ của PinePlay.",
       };
@@ -368,6 +527,36 @@ class ToolsRouter {
 
     if (action === "clarify") {
       if (meta.route === "llm_error") return null;
+      if (meta.route === "cancelled") {
+        return {
+          ...base,
+          ok: false,
+          responseKind: "chat",
+          openDrawer: true,
+          text: args.question || "Đã dừng yêu cầu.",
+        };
+      }
+      // In local_pro mode, allow offline direct chat when router asks clarify on general questions
+      if (
+        ctx.chatBrainMode === "local_pro" &&
+        meta.route === "llm" &&
+        this.localRouter &&
+        typeof this.localRouter.chatLocalCodeMath === "function" &&
+        (ctx.originalText || "").trim().length >= 6
+      ) {
+        const chatRes = await this.localRouter.chatLocalCodeMath(ctx.originalText, { signal: ctx.signal });
+        if (chatRes.ok) {
+          return {
+            ...base,
+            ok: true,
+            openDrawer: true,
+            responseKind: "chat",
+            sourceLabel: "Trên máy",
+            route: "local_pro_chat",
+            text: chatRes.text,
+          };
+        }
+      }
       const noAcc = stripAccents(ctx.originalText || "");
       const looksLikeQuestion =
         (ctx.originalText || "").includes("?") ||
@@ -378,6 +567,7 @@ class ToolsRouter {
       return {
         ...base,
         ok: false,
+        responseKind: "chat",
         openDrawer: true,
         text: args.question || "Mình chưa đọc rõ yêu cầu, bạn diễn đạt lại ngắn gọn hơn nhé.",
       };
@@ -397,6 +587,8 @@ class ToolsRouter {
         ...base,
         ok: true,
         openDrawer: true,
+        responseKind: "yellow_confirm",
+        actionName: action,
         requiresConfirm: true,
         pendingAction,
         confirmDetails,
@@ -406,6 +598,16 @@ class ToolsRouter {
 
     // New green PC actions (auto-run via pc-executor when wired)
     if (action === "delegate_cloud") {
+      if (meta.safe_calc && meta.safe_calc.text) {
+        return {
+          ...base,
+          ok: true,
+          openDrawer: true,
+          responseKind: "chat",
+          sourceLabel: "Trên máy",
+          text: meta.safe_calc.text,
+        };
+      }
       const target = args.target === "claude_code" ? "claude_code" : "gemini_web";
       const prepared = args.prepared_prompt || ctx.originalText || "";
       if (target === "gemini_web") {
@@ -413,6 +615,8 @@ class ToolsRouter {
           ...base,
           ok: true,
           openDrawer: true,
+          responseKind: "chat",
+          sourceLabel: "Trực tuyến",
           needsSetup: true,
           rawExcerpt: prepared,
           text: `${args.reason || "Chuyển yêu cầu sang Gemini Web để giữ máy nhẹ."}\n\nGợi ý hỏi Gemini Web:\n${prepared}`,
@@ -422,6 +626,8 @@ class ToolsRouter {
         ...base,
         ok: true,
         openDrawer: true,
+        responseKind: "chat",
+        sourceLabel: "Trực tuyến",
         rawExcerpt: prepared,
         text: `Đề xuất chuyển sang Claude Code: ${args.reason || ""}\n\nNội dung gợi ý:\n${prepared}`,
       };
@@ -430,17 +636,45 @@ class ToolsRouter {
     if (ALL_NEW_ACTIONS.has(action)) {
       if (typeof this.actions.executePcAction === "function") {
         const res = await this.actions.executePcAction(action, args, { confirmed: false, sourceDevice });
+        if (action === "fs_read_file" && res && res.ok && this.localRouter && typeof this.localRouter.markFileRead === "function") {
+          this.localRouter.markFileRead(args.path);
+        }
+        const blocked = Boolean(res && res.blocked);
+        const prefix =
+          meta.downgraded_reason === "read_before_edit"
+            ? "Đã tự động đọc tệp trước khi đề xuất chỉnh sửa.\n\n"
+            : "";
         return {
           ...base,
           ...res,
+          responseKind: blocked ? "red_blocked" : "green_action",
+          actionName: action,
+          actionOutput: `${prefix}${res && res.text ? res.text : ""}`,
+          text: `${prefix}${res && res.text ? res.text : ""}`,
           openDrawer: true,
         };
       }
       return {
         ...base,
         ok: false,
+        responseKind: "chat",
+        actionName: action,
         openDrawer: true,
         text: `Đã nhận lệnh ${action}, nhưng bộ thực thi cục bộ chưa được nối.`,
+      };
+    }
+
+    if (action === "free_memory") {
+      if (typeof this.actions.freeAiMemory === "function") {
+        await this.actions.freeAiMemory();
+      }
+      return {
+        ...base,
+        ok: true,
+        openDrawer: false,
+        responseKind: "green_action",
+        actionName: "free_memory",
+        text: "Đã giải phóng bộ nhớ mô hình trên máy.",
       };
     }
 

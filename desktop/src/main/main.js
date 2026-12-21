@@ -91,6 +91,7 @@ let authSync = null;
 let modelManager = null;
 let pcExecutor = null;
 let localRouter = null;
+let activeAiAbort = null;
 let downloader = null;
 let studioEngine = null;
 let pipController = null;
@@ -454,6 +455,14 @@ function quitCleanly(exitCode = null) {
   if (isQuitting) return;
   isQuitting = true;
   appendStartupLog(STARTUP_LOG_FILE, "INFO", "Shutting down cleanly", { exitCode });
+
+  if (localRouter && typeof localRouter.unloadLocalBrains === "function") {
+    localRouter.unloadLocalBrains(1200).catch(() => null);
+  }
+  if (activeAiAbort) {
+    try { activeAiAbort.abort(); } catch { /* ignore */ }
+    activeAiAbort = null;
+  }
 
   if (pollTimer) {
     clearInterval(pollTimer);
@@ -1130,19 +1139,62 @@ function registerIpcHandlers() {
   });
 
   ipcMain.handle("ai:command", async (_ev, payload) => {
-    emitToShell("ai:progress", { busy: true });
+    if (activeAiAbort) {
+      try { activeAiAbort.abort(); } catch { /* ignore */ }
+    }
+    const abortCtrl = new AbortController();
+    activeAiAbort = abortCtrl;
+    const chatBrainMode =
+      payload?.chatBrainMode || accountStore.getPublicSettings().chatBrainMode || "auto";
+    emitToShell("ai:progress", { busy: true, chatBrainMode });
     try {
       return await toolsRouter.handleInput({
-        text: payload.text || "",
-        audio: payload.audio || null,
+        text: payload?.text || "",
+        audio: payload?.audio || null,
         activePlatform: currentRoute,
-        triggerSource: payload.triggerSource || "keyboard",
-        mode: payload.mode || accountStore.getPublicSettings().aiMode || "fast",
+        triggerSource: payload?.triggerSource || "keyboard",
+        mode: payload?.mode || accountStore.getPublicSettings().aiMode || "fast",
+        chatBrainMode,
+        signal: abortCtrl.signal,
         onDelta: (_d, full) => emitToShell("ai:stream-delta", { text: full }),
       });
     } finally {
+      if (activeAiAbort === abortCtrl) activeAiAbort = null;
       emitToShell("ai:progress", { busy: false });
     }
+  });
+
+  ipcMain.handle("ai:brain-status", async () => {
+    const settings = accountStore.getPublicSettings();
+    const brain = localRouter ? await localRouter.getBrainStatus({ force: true }) : {
+      ollamaAvailable: false,
+      hasProBrain: false,
+      proBrainModel: "",
+      hasFastRouter: false,
+      fastRouterModel: "",
+      proDisplayName: "Nâng cao trên máy",
+      fastDisplayName: "Nhanh trên máy",
+      activeLabel: "Trực tuyến",
+    };
+    return { ...brain, chatBrainMode: settings.chatBrainMode || "auto" };
+  });
+
+  ipcMain.handle("ai:cancel-request", () => {
+    if (activeAiAbort) {
+      try { activeAiAbort.abort(); } catch { /* ignore */ }
+      activeAiAbort = null;
+      emitToShell("ai:progress", { busy: false });
+      return { ok: true, cancelled: true };
+    }
+    return { ok: true, cancelled: false };
+  });
+
+  ipcMain.handle("ai:free-memory", async () => {
+    if (localRouter && typeof localRouter.unloadLocalBrains === "function") {
+      await localRouter.unloadLocalBrains(2000).catch(() => null);
+    }
+    runMemoryOptimizationSweep(true);
+    return { ok: true, message: "Đã giải phóng bộ nhớ mô hình trên máy." };
   });
 
   ipcMain.handle("ai:router-feedback", (_ev, payload) => {
@@ -1245,15 +1297,35 @@ function registerIpcHandlers() {
 
   ipcMain.handle("ai:summarize-active", (_ev, mode) => triggerSummarizeActive({ mode }));
 
-  ipcMain.handle("ai:followup", async (_ev, { prompt, contextText, mode }) => {
-    emitToShell("ai:progress", { busy: true });
+  ipcMain.handle("ai:followup", async (_ev, { prompt, contextText, mode, chatBrainMode }) => {
+    if (activeAiAbort) {
+      try { activeAiAbort.abort(); } catch { /* ignore */ }
+    }
+    const abortCtrl = new AbortController();
+    activeAiAbort = abortCtrl;
+    const chosenBrain = chatBrainMode || accountStore.getPublicSettings().chatBrainMode || "auto";
+    emitToShell("ai:progress", { busy: true, chatBrainMode: chosenBrain });
     try {
-      return await geminiClient.generate({
+      if (chosenBrain === "cloud") {
+        return await geminiClient.generate({
+          mode: mode || accountStore.getPublicSettings().aiMode || "fast",
+          prompt: contextText
+            ? `Ngữ cảnh trước đó:\n${String(contextText || "").slice(0, 4000)}\n\nCâu hỏi tiếp theo:\n${prompt}`
+            : String(prompt || ""),
+          onDelta: (_d, full) => emitToShell("ai:stream-delta", { text: full }),
+        });
+      }
+      return await toolsRouter.handleInput({
+        text: String(prompt || ""),
+        activePlatform: currentRoute,
+        triggerSource: "keyboard",
         mode: mode || accountStore.getPublicSettings().aiMode || "fast",
-        prompt: `Ngữ cảnh trước đó:\n${String(contextText || "").slice(0, 4000)}\n\nCâu hỏi tiếp theo:\n${prompt}`,
+        chatBrainMode: chosenBrain,
+        signal: abortCtrl.signal,
         onDelta: (_d, full) => emitToShell("ai:stream-delta", { text: full }),
       });
     } finally {
+      if (activeAiAbort === abortCtrl) activeAiAbort = null;
       emitToShell("ai:progress", { busy: false });
     }
   });
@@ -1388,6 +1460,12 @@ function initServices() {
       },
       togglePiP: async () => togglePipWindow(),
       toggleLightMode: async () => toggleLightMode(),
+      freeAiMemory: async () => {
+        if (localRouter && typeof localRouter.unloadLocalBrains === "function") {
+          await localRouter.unloadLocalBrains(2000).catch(() => null);
+        }
+        runMemoryOptimizationSweep(true);
+      },
       controlMedia: (act, val) => controlActiveMedia(act, val),
       cancelStudioJob: () => (studioEngine ? studioEngine.cancelExport() : null),
       listWorkspaceFiles: () => ({
@@ -1671,6 +1749,13 @@ if (!isSmokeTest && !app.requestSingleInstanceLock()) {
   app.on("before-quit", () => {
     if (!isQuitting) {
       isQuitting = true;
+      if (localRouter && typeof localRouter.unloadLocalBrains === "function") {
+        localRouter.unloadLocalBrains(1200).catch(() => null);
+      }
+      if (activeAiAbort) {
+        try { activeAiAbort.abort(); } catch { /* ignore */ }
+        activeAiAbort = null;
+      }
       if (pollTimer) clearInterval(pollTimer);
       if (sweepTimer) clearInterval(sweepTimer);
       if (appUpdater) appUpdater.stopPeriodicChecks();

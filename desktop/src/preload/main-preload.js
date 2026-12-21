@@ -59,6 +59,9 @@ contextBridge.exposeInMainWorld("pineplay", {
   submitCommand: (payload) => ipcRenderer.invoke("ai:command", payload),
   submitRouterFeedback: (payload) => ipcRenderer.invoke("ai:router-feedback", payload),
   confirmRouterAction: (pendingAction) => ipcRenderer.invoke("ai:confirm-action", pendingAction),
+  getBrainStatus: () => ipcRenderer.invoke("ai:brain-status"),
+  cancelAiRequest: () => ipcRenderer.invoke("ai:cancel-request"),
+  freeAiMemory: () => ipcRenderer.invoke("ai:free-memory"),
   getHardwareProfile: () => ipcRenderer.invoke("ai:get-hw-profile"),
   getModelStatus: () => ipcRenderer.invoke("ai:model-status"),
   downloadSharedModel: () => ipcRenderer.invoke("ai:download-shared-model"),
@@ -66,7 +69,8 @@ contextBridge.exposeInMainWorld("pineplay", {
   addAllowedWorkspace: () => ipcRenderer.invoke("settings:add-workspace"),
   removeAllowedWorkspace: (dirPath) => ipcRenderer.invoke("settings:remove-workspace", dirPath),
   summarizeActive: (mode) => ipcRenderer.invoke("ai:summarize-active", mode),
-  askFollowUp: (prompt, contextText, mode) => ipcRenderer.invoke("ai:followup", { prompt, contextText, mode }),
+  askFollowUp: (prompt, contextText, mode, chatBrainMode) =>
+    ipcRenderer.invoke("ai:followup", { prompt, contextText, mode, chatBrainMode }),
   triggerSnipScan: () => ipcRenderer.invoke("ai:snip-scan"),
   handoffToGeminiWeb: (promptText) => ipcRenderer.invoke("ai:handoff-gemini-web", promptText),
 

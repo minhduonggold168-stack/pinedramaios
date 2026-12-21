@@ -29,14 +29,209 @@ const {
   canonicalizeDecision,
   normalizeEnvelope,
   enforceContractSecurity,
+  normalizeTrackedPath,
+  enforceReadBeforeEdit,
   runShadowTrafficCheck,
   getCorePipeEndpoint,
 } = require("./core-bridge");
 
 const DEFAULT_MODEL = process.env.PINEPLAY_ROUTER_MODEL || DEFAULT_ROUTER_MODEL;
 const DEFAULT_BRAIN = process.env.PINEPLAY_BRAIN_MODEL || DEFAULT_BRAIN_MODEL;
+const PRO_BRAIN_V2_MODEL = "pineplay-brain-8b-v2";
 const DEFAULT_OLLAMA_BASE = normalizeOllamaUrl(process.env.PINEPLAY_OLLAMA_API || DEFAULT_OLLAMA_URL);
 const DEFAULT_MODEL_VERSION = "v0.7-lowvram";
+
+const FALLBACK_ROUTER_SYSTEM_V2 =
+  "PinePlay 8B ROUTER_JSON. Chi tra duy nhat 1 JSON object co DU 3 khoa: action, args, requires_confirm. Khong viet <think>, khong giai thich ngoai JSON. Neu user muon sua file nhung KHONG ghi nguyen van old_text -> goi fs_read_file truoc.";
+
+let cachedRouterSystemV2 = null;
+function loadRouterSystemV2Prompt() {
+  if (cachedRouterSystemV2) return cachedRouterSystemV2;
+  try {
+    const promptPath = path.resolve(__dirname, "..", "..", "config", "router-system-v2.txt");
+    if (fs.existsSync(promptPath)) {
+      const content = fs.readFileSync(promptPath, "utf8").trim();
+      if (content) {
+        cachedRouterSystemV2 = content;
+        return cachedRouterSystemV2;
+      }
+    }
+  } catch {
+    // Fall back safely inside packaged or restricted contexts
+  }
+  return FALLBACK_ROUTER_SYSTEM_V2;
+}
+
+function isProBrainV2Model(modelName) {
+  return /^pineplay-brain-8b-v2(?::|$)/i.test(String(modelName || "").trim());
+}
+
+function detectLocalBrainStatus(models = [], ollamaAvailable = false) {
+  const list = Array.isArray(models)
+    ? models.map((m) => (typeof m === "string" ? m.trim() : String(m?.name || m?.model || "").trim())).filter(Boolean)
+    : [];
+  const proBrainModel = list.find((m) => isProBrainV2Model(m)) || "";
+  const fastRouterModel =
+    list.find((m) => /^pineplay-router-v07-lowvram(?::|$)/i.test(m)) ||
+    list.find((m) => /^pineplay-router-v06-lowvram(?::|$)/i.test(m)) ||
+    "";
+  const hasProBrain = Boolean(proBrainModel);
+  const hasFastRouter = Boolean(fastRouterModel);
+  const activeLabel = !ollamaAvailable
+    ? "Trực tuyến"
+    : hasProBrain
+      ? "Nâng cao trên máy"
+      : hasFastRouter
+        ? "Nhanh trên máy"
+        : "Trực tuyến";
+  return {
+    ollamaAvailable: Boolean(ollamaAvailable),
+    hasProBrain,
+    proBrainModel,
+    hasFastRouter,
+    fastRouterModel,
+    proDisplayName: "Nâng cao trên máy",
+    fastDisplayName: "Nhanh trên máy",
+    activeLabel,
+  };
+}
+
+const PC_ACTION_OR_CODE_RE =
+  /\b(?:viet ham|viet code|tao ham|lap trinh|sua file|sua tep|doc file|doc tep|xoa file|xoa tep|mo file|liet ke|tim trong|git|commit|diff|status|powershell|python|script|thu muc|folder|clipboard|tat may|dong tab|clear cache|don ram|mo nhac|youtube music)\b/;
+const PURE_MATH_OR_BITRATE_RE =
+  /\b(?:bitrate|mbps|kbps|gbps|dung luong\s+(?:video|dau ra|file|tep|xap xi|la)|kv\s*cache|doi don vi|quy doi|bao nhieu\s+(?:mb|gb|gib|mib|kb|byte|phut|giay))\b/;
+const PURE_ARITHMETIC_RE = /^[0-9+\-*/().%\s^]+$/;
+
+function isPureMathOrBitrateQuery(userText) {
+  const noAcc = stripAccents(userText);
+  if (!noAcc) return false;
+  if (PC_ACTION_OR_CODE_RE.test(noAcc)) return false;
+  if (PURE_MATH_OR_BITRATE_RE.test(noAcc)) return true;
+  if (PURE_ARITHMETIC_RE.test(noAcc) && /[+\-*/%^]/.test(noAcc) && /\d/.test(noAcc)) return true;
+  return false;
+}
+
+// Safe recursive-descent arithmetic evaluator (NO eval / Function)
+function evaluateSafeArithmetic(expr) {
+  const cleaned = String(expr || "").replace(/\s+/g, "").replace(/\^/g, "**");
+  if (!cleaned || !/^[0-9+\-*/().%]+$/.test(cleaned)) return null;
+  let pos = 0;
+  const peek = () => cleaned[pos];
+  const parsePrimary = () => {
+    if (peek() === "(") {
+      pos += 1;
+      const val = parseExpr();
+      if (peek() !== ")") return NaN;
+      pos += 1;
+      return val;
+    }
+    if (peek() === "-") {
+      pos += 1;
+      return -parsePrimary();
+    }
+    if (peek() === "+") {
+      pos += 1;
+      return parsePrimary();
+    }
+    const start = pos;
+    while (pos < cleaned.length && /[0-9.]/.test(cleaned[pos])) pos += 1;
+    if (start === pos) return NaN;
+    return Number(cleaned.slice(start, pos));
+  };
+  const parsePower = () => {
+    let left = parsePrimary();
+    while (cleaned.slice(pos, pos + 2) === "**") {
+      pos += 2;
+      const right = parsePrimary();
+      left = Math.pow(left, right);
+    }
+    return left;
+  };
+  const parseTerm = () => {
+    let left = parsePower();
+    while (peek() === "*" || peek() === "/" || peek() === "%") {
+      const op = cleaned[pos++];
+      const right = parsePower();
+      if (op === "*") left *= right;
+      else if (op === "/") left = right === 0 ? NaN : left / right;
+      else left = right === 0 ? NaN : left % right;
+    }
+    return left;
+  };
+  const parseExpr = () => {
+    let left = parseTerm();
+    while (peek() === "+" || peek() === "-") {
+      const op = cleaned[pos++];
+      const right = parseTerm();
+      left = op === "+" ? left + right : left - right;
+    }
+    return left;
+  };
+  const result = parseExpr();
+  if (pos !== cleaned.length || !Number.isFinite(result)) return null;
+  return result;
+}
+
+function trySafeMathOrBitrateCalc(userText) {
+  const noAcc = stripAccents(userText);
+  if (PURE_ARITHMETIC_RE.test(noAcc) && /[+\-*/%^]/.test(noAcc)) {
+    const val = evaluateSafeArithmetic(noAcc);
+    if (val !== null) {
+      const rounded = Math.round(val * 10000) / 10000;
+      return { kind: "arithmetic", value: rounded, text: `Kết quả tính nhanh: **${rounded}**` };
+    }
+  }
+  if (/bitrate|mbps|kbps/.test(noAcc)) {
+    // Parse total duration (prefer explicit seconds, else h/m/s)
+    let totalSec = 0;
+    const explicitSec = /(\d+(?:[.,]\d+)?)\s*giay/.exec(noAcc);
+    const minMatch = /(\d+(?:[.,]\d+)?)\s*phut/.exec(noAcc);
+    const hrMatch = /(\d+(?:[.,]\d+)?)\s*gio/.exec(noAcc);
+    if (hrMatch) totalSec += Number(hrMatch[1].replace(",", ".")) * 3600;
+    if (minMatch && (!explicitSec || !/\(\s*\d+(?:[.,]\d+)?\s*giay\s*\)/.test(noAcc))) {
+      totalSec += Number(minMatch[1].replace(",", ".")) * 60;
+    }
+    if (explicitSec) {
+      totalSec += hrMatch || (minMatch && !/\(\s*\d+(?:[.,]\d+)?\s*giay\s*\)/.test(noAcc))
+        ? Number(explicitSec[1].replace(",", "."))
+        : totalSec === 0
+          ? Number(explicitSec[1].replace(",", "."))
+          : Number(explicitSec[1].replace(",", "."));
+      if (minMatch && /\(\s*\d+(?:[.,]\d+)?\s*giay\s*\)/.test(noAcc) && !hrMatch) {
+        totalSec = Number(explicitSec[1].replace(",", "."));
+      }
+    }
+
+    const toMbps = (numStr, unit) => {
+      const n = Number(String(numStr).replace(",", "."));
+      if (unit === "gbps") return n * 1000;
+      if (unit === "kbps") return n / 1000;
+      return n;
+    };
+    const totalMatch = /tong\s*(?:bitrate|toc\s*do)\s*(\d+(?:[.,]\d+)?)\s*(gbps|mbps|kbps)/.exec(noAcc);
+    let totalMbps = 0;
+    if (totalMatch) {
+      totalMbps = toMbps(totalMatch[1], totalMatch[2]);
+    } else {
+      const anyRates = [...noAcc.matchAll(/(\d+(?:[.,]\d+)?)\s*(gbps|mbps|kbps)/g)];
+      for (const m of anyRates) totalMbps += toMbps(m[1], m[2]);
+    }
+
+    if (totalSec > 0 && totalMbps > 0) {
+      const mbDecimal = (totalMbps * totalSec) / 8;
+      const gibBinary = mbDecimal / 1024;
+      const mbStr = mbDecimal.toFixed(2);
+      const gibStr = gibBinary.toFixed(3);
+      return {
+        kind: "bitrate",
+        mbDecimal,
+        gibBinary,
+        text: `Kết quả tính chính xác:\n• Thời lượng: **${totalSec} giây**\n• Tổng tốc độ: **${totalMbps.toFixed(3)} Mbps** (${(totalMbps / 8).toFixed(4)} MB/s)\n• Dung lượng đầu ra: **${mbStr} MB** (hệ thập phân) ≈ **${gibStr} GiB**`,
+      };
+    }
+  }
+  return null;
+}
 
 const ROUTER_JSON_SYSTEM =
   "PinePlay 8B ROUTER_JSON. Tra <think>...</think> + JSON {action,args,requires_confirm}.";
@@ -712,6 +907,100 @@ class LocalRouter {
     this.tagsCacheTtlMs = Number(opts.tagsCacheTtlMs || 15000);
     this.lastLoadedModel = opts.initialLoadedModel || "";
     this.lastProfile = null;
+    this.readFilesInSession = new Set();
+  }
+
+  markFileRead(filePath) {
+    const norm = normalizeTrackedPath(filePath);
+    if (norm) this.readFilesInSession.add(norm);
+  }
+
+  clearReadFiles() {
+    this.readFilesInSession.clear();
+  }
+
+  async getBrainStatus({ force = false } = {}) {
+    const tags = await this.probeTags({ force });
+    return detectLocalBrainStatus(tags.models, tags.reachable);
+  }
+
+  async unloadLocalBrains(timeoutMs = 1800) {
+    const targets = new Set([PRO_BRAIN_V2_MODEL]);
+    if (this.lastLoadedModel && !isProBrainV2Model(this.lastLoadedModel)) {
+      targets.add(this.lastLoadedModel);
+    }
+    const results = [];
+    for (const model of targets) {
+      const ok = await this.unloadModel(model, timeoutMs);
+      results.push({ model, ok });
+    }
+    return results;
+  }
+
+  async chatLocalCodeMath(promptText, { signal = null, targetModel = "" } = {}) {
+    const tags = await this.probeTags();
+    const status = detectLocalBrainStatus(tags.models, tags.reachable);
+    const chosenModel = targetModel || status.proBrainModel || PRO_BRAIN_V2_MODEL;
+    if (!tags.reachable || (!targetModel && !status.hasProBrain)) {
+      return { ok: false, error: "Mô hình nâng cao trên máy hiện chưa sẵn sàng." };
+    }
+
+    const baseUrl = this._getOllamaBaseUrl();
+    const controller = new AbortController();
+    const onExternalAbort = () => controller.abort();
+    if (signal) {
+      if (signal.aborted) controller.abort();
+      else signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    const timer = setTimeout(() => controller.abort(), Math.max(this.timeoutMs, 45000));
+    const t0 = performance.now();
+    try {
+      const resp = await this.fetchImpl(`${baseUrl}/api/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify({
+          model: chosenModel,
+          messages: [
+            { role: "system", content: "Bạn là Trợ lý PinePlay chạy trực tiếp trên máy. Trả lời rõ ràng, ngắn gọn bằng tiếng Việt; nếu có code hãy bọc trong khối markdown." },
+            { role: "user", content: String(promptText || "").trim() },
+          ],
+          stream: false,
+          think: false,
+          keep_alive: "2m",
+          options: {
+            temperature: 0.4,
+            top_p: 0.9,
+            repeat_penalty: 1.15,
+            repeat_last_n: 64,
+            num_ctx: 2048,
+            num_predict: 512,
+          },
+        }),
+      });
+      if (!resp || !resp.ok) {
+        return { ok: false, error: `Máy chủ trên máy phản hồi lỗi HTTP ${resp ? resp.status : 0}.` };
+      }
+      const data = await resp.json();
+      this.lastLoadedModel = chosenModel;
+      const content = String(data?.message?.content || "").trim();
+      return {
+        ok: Boolean(content),
+        text: content || "Mô hình trên máy chưa trả nội dung.",
+        model: chosenModel,
+        latencyMs: round2(performance.now() - t0),
+      };
+    } catch (err) {
+      const aborted = err && err.name === "AbortError";
+      return {
+        ok: false,
+        aborted,
+        error: aborted ? "Đã dừng yêu cầu." : "Không thể kết nối mô hình nâng cao trên máy.",
+      };
+    } finally {
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener("abort", onExternalAbort);
+    }
   }
 
   _getOllamaBaseUrl() {
@@ -802,15 +1091,21 @@ class LocalRouter {
     }
   }
 
-  async _callOllama(promptText, { targetModel, brainMode, profile }, trace) {
+  async _callOllama(promptText, { targetModel, brainMode, profile, signal = null }, trace) {
     const baseUrl = this._getOllamaBaseUrl();
     const is8b = isEightBillionModel(targetModel);
-    const systemPrompt = brainMode === "CODE_MATH" ? CODE_MATH_SYSTEM : ROUTER_JSON_SYSTEM;
+    const isV2 = isProBrainV2Model(targetModel);
+    const systemPrompt =
+      brainMode === "CODE_MATH"
+        ? CODE_MATH_SYSTEM
+        : isV2
+          ? loadRouterSystemV2Prompt()
+          : ROUTER_JSON_SYSTEM;
     const baseOpts =
       brainMode === "CODE_MATH"
         ? {
             ...CODE_MATH_OPTIONS,
-            ...(is8b ? { repeat_penalty: 1.15, repeat_last_n: 64 } : {}),
+            ...(is8b ? { repeat_penalty: 1.15, repeat_last_n: 64, num_predict: isV2 ? 512 : 1024 } : {}),
             num_ctx: profile.brainCtx || (is8b ? 2048 : 4096),
           }
         : is8b
@@ -825,7 +1120,7 @@ class LocalRouter {
         { role: "user", content: promptText },
       ],
       stream: false,
-      keep_alive: profile.keepAlive || this.keepAlive,
+      keep_alive: isV2 ? "2m" : profile.keepAlive || this.keepAlive,
       options,
     };
 
@@ -844,6 +1139,11 @@ class LocalRouter {
     }
 
     const controller = new AbortController();
+    const onExternalAbort = () => controller.abort();
+    if (signal) {
+      if (signal.aborted) controller.abort();
+      else signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     const t0 = performance.now();
     try {
@@ -872,34 +1172,104 @@ class LocalRouter {
       return raw;
     } catch (err) {
       trace.llm_latency_ms = round2(performance.now() - t0);
+      trace.aborted = Boolean(err && err.name === "AbortError" && signal && signal.aborted);
       trace.error = `${err?.name || "Error"}: ${err?.message || String(err)}`;
       throw err;
     } finally {
       clearTimeout(timer);
+      if (signal) signal.removeEventListener("abort", onExternalAbort);
     }
   }
 
   async route(
     userText,
-    { sessionId = null, sourceApp = "pineplay-desktop", sourceDevice = "pc", extra = null, skipLog = false } = {}
+    {
+      sessionId = null,
+      sourceApp = "pineplay-desktop",
+      sourceDevice = "pc",
+      chatBrainMode = "auto",
+      signal = null,
+      extra = null,
+      skipLog = false,
+    } = {}
   ) {
     const cleaned = String(userText || "").trim();
     const logId = crypto.randomUUID();
     const t0 = performance.now();
     const trace = {};
     const profile = await this.resolveProfile();
+    const brainStatus = detectLocalBrainStatus(this.tagsCache.models, this.tagsCache.reachable);
     const wantsDeep = isCodeOrMathPrompt(cleaned);
     const brainMode = wantsDeep ? "CODE_MATH" : "ROUTER_JSON";
     const allowedRoots = resolveAllowedRoots(this.getSettings() || {});
+    const requestedChatMode = ["auto", "local_fast", "local_pro", "cloud"].includes(chatBrainMode)
+      ? chatBrainMode
+      : "auto";
 
     let decision;
     let guardMeta;
     let usedModel = profile.routerModel;
+    let downgradedReason = null;
+    let safeCalc = null;
 
     const pre = preRoute(cleaned, this.useFastPath);
     if (pre.decision) {
       decision = pre.decision;
       guardMeta = { route: pre.route, phu_dinh: pre.route === "guard_negation" ? "co" : "khong" };
+    } else if (requestedChatMode === "auto" && isPureMathOrBitrateQuery(cleaned)) {
+      // Guardrail 2: keep pure math/bitrate queries off 8B think:false
+      safeCalc = trySafeMathOrBitrateCalc(cleaned);
+      decision = makeAction("delegate_cloud", {
+        target: "gemini_web",
+        reason: "Câu hỏi tính toán/bitrate được chuyển sang Trực tuyến hoặc bộ tính chính xác để tránh sai số.",
+        prepared_prompt: cleaned,
+      }, false);
+      guardMeta = { route: "math_cloud_route", phu_dinh: "khong" };
+      usedModel = "none";
+    } else if (requestedChatMode === "local_fast" && brainStatus.hasFastRouter) {
+      usedModel = brainStatus.fastRouterModel;
+      try {
+        const raw = await this._callOllama(cleaned, { targetModel: usedModel, brainMode: "ROUTER_JSON", profile, signal }, trace);
+        const guarded = validateAndGuard(cleaned, raw, { allowedRoots });
+        decision = guarded.decision;
+        guardMeta = guarded.meta;
+      } catch {
+        decision = makeAction("clarify", {
+          question: trace.aborted ? "Đã dừng yêu cầu." : "Trợ lý nhanh trên máy chưa phản hồi, bạn thử lại nhé.",
+        });
+        guardMeta = { route: trace.aborted ? "cancelled" : "llm_error", phu_dinh: "khong" };
+      }
+    } else if (requestedChatMode === "local_pro" && brainStatus.hasProBrain) {
+      usedModel = brainStatus.proBrainModel;
+      try {
+        const raw = await this._callOllama(cleaned, { targetModel: usedModel, brainMode: "ROUTER_JSON", profile, signal }, trace);
+        const guarded = validateAndGuard(cleaned, raw, { allowedRoots });
+        decision = guarded.decision;
+        guardMeta = guarded.meta;
+      } catch {
+        decision = makeAction("clarify", {
+          question: trace.aborted ? "Đã dừng yêu cầu." : "Mô hình nâng cao trên máy chưa phản hồi, bạn thử lại nhé.",
+        });
+        guardMeta = { route: trace.aborted ? "cancelled" : "llm_error", phu_dinh: "khong" };
+      }
+    } else if (requestedChatMode === "auto" && brainStatus.hasProBrain && !wantsDeep) {
+      // Auto mode: prioritize pineplay-brain-8b-v2 for local PC routing when available
+      usedModel = brainStatus.proBrainModel;
+      if (profile.swapModels && this.lastLoadedModel && this.lastLoadedModel !== usedModel) {
+        trace.unloaded_model = this.lastLoadedModel;
+        await this.unloadModel(this.lastLoadedModel);
+      }
+      try {
+        const raw = await this._callOllama(cleaned, { targetModel: usedModel, brainMode: "ROUTER_JSON", profile, signal }, trace);
+        const guarded = validateAndGuard(cleaned, raw, { allowedRoots });
+        decision = guarded.decision;
+        guardMeta = guarded.meta;
+      } catch {
+        decision = makeAction("clarify", {
+          question: trace.aborted ? "Đã dừng yêu cầu." : "Trợ lý trên máy chưa phản hồi, bạn thử lại hoặc chọn Trực tuyến nhé.",
+        });
+        guardMeta = { route: trace.aborted ? "cancelled" : "llm_error", phu_dinh: "khong" };
+      }
     } else if (profile.tier === "cloud_only") {
       decision = makeAction("delegate_cloud", {
         target: "gemini_web",
@@ -929,16 +1299,24 @@ class LocalRouter {
         await this.unloadModel(this.lastLoadedModel);
       }
       try {
-        const raw = await this._callOllama(cleaned, { targetModel: usedModel, brainMode, profile }, trace);
+        const raw = await this._callOllama(cleaned, { targetModel: usedModel, brainMode, profile, signal }, trace);
         const guarded = validateAndGuard(cleaned, raw, { allowedRoots });
         decision = guarded.decision;
         guardMeta = guarded.meta;
       } catch {
         decision = makeAction("clarify", {
-          question: "Trợ lý nhẹ cục bộ chưa phản hồi, bạn thử lại hoặc mở Gemini Web nhé.",
+          question: trace.aborted ? "Đã dừng yêu cầu." : "Trợ lý nhẹ cục bộ chưa phản hồi, bạn thử lại hoặc mở Gemini Web nhé.",
         });
-        guardMeta = { route: "llm_error", phu_dinh: "khong" };
+        guardMeta = { route: trace.aborted ? "cancelled" : "llm_error", phu_dinh: "khong" };
       }
+    }
+
+    // Guardrail 1 (read_before_edit): downgrade hallucinated fs_patch_file -> fs_read_file
+    const rbe = enforceReadBeforeEdit(decision, cleaned, this.readFilesInSession);
+    if (rbe.downgraded) {
+      decision = rbe.decision;
+      downgradedReason = rbe.reason;
+      guardMeta = { ...guardMeta, route: "guard_read_before_edit" };
     }
 
     // Enforce unified v2 contract security (blocks red tier & forces confirm on remote yellow tier)
@@ -1021,9 +1399,12 @@ class LocalRouter {
         free_ram_mb: profile.freeRamMb,
         status_label: profile.statusLabel,
         shadow_mismatch: shadowMismatch,
+        downgraded_reason: downgradedReason,
+        safe_calc: safeCalc,
         unloaded_model: trace.unloaded_model || null,
         sent_options: trace.sent_options || null,
         system_prompt: trace.system_prompt || null,
+        aborted: Boolean(trace.aborted),
         latency_ms: totalMs,
         llm_latency_ms: trace.llm_latency_ms ?? null,
         log_file: logFile,
@@ -1067,8 +1448,14 @@ module.exports = {
   ROUTER_JSON_SCHEMA,
   DEFAULT_MODEL,
   DEFAULT_BRAIN,
+  PRO_BRAIN_V2_MODEL,
   FALLBACK_ROUTER_MODEL,
   isEightBillionModel,
+  isProBrainV2Model,
+  loadRouterSystemV2Prompt,
+  detectLocalBrainStatus,
+  isPureMathOrBitrateQuery,
+  trySafeMathOrBitrateCalc,
   getDefaultLogDir,
   stripAccents,
   isPureNegation,

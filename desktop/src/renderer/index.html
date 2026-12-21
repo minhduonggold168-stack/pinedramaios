@@ -376,6 +376,16 @@
               <option value="deep">Phân tích sâu</option>
             </select>
           </div>
+          <div class="row-between" style="margin-bottom: 6px; padding-top: 8px; border-top: 1px solid var(--border-subtle);">
+            <span>Chế độ suy nghĩ</span>
+            <select id="setChatBrainMode" style="width: 170px;">
+              <option value="auto">Tự động</option>
+              <option value="local_fast">Nhanh trên máy</option>
+              <option value="local_pro">Nâng cao trên máy</option>
+              <option value="cloud">Trực tuyến</option>
+            </select>
+          </div>
+          <div id="setBrainStatusHint" class="muted" style="margin-bottom: 10px;">Đang kiểm tra mô hình trên máy...</div>
           <div class="row-between" style="padding: 8px 0; border-top: 1px solid var(--border-subtle);">
             <div>
               <strong>Từ khóa đánh thức giọng nói</strong>
@@ -561,20 +571,29 @@
         <button id="closeDrawerBtn" class="icon-btn" title="Đóng (Esc)">×</button>
       </div>
     </div>
+    <div class="drawer-subbar">
+      <select id="drawerBrainModeSelect" aria-label="Chế độ suy nghĩ">
+        <option value="auto">Tự động</option>
+        <option value="local_fast">Nhanh trên máy</option>
+        <option value="local_pro">Nâng cao trên máy</option>
+        <option value="cloud">Trực tuyến</option>
+      </select>
+      <button id="drawerFreeMemBtn" title="Giải phóng bộ nhớ mô hình trên máy">Dọn RAM</button>
+    </div>
     <div id="drawerConfirmBar" class="drawer-confirm-bar hidden">
       <span id="drawerConfirmSource" class="drawer-confirm-source">[Từ máy tính]</span>
       <div id="drawerConfirmText" style="font-size:12px; font-weight:600; color:#fef3c7;"></div>
       <pre id="drawerConfirmDetails" class="drawer-confirm-details"></pre>
       <div class="row" style="justify-content:flex-end;">
         <button id="drawerCancelBtn">Hủy</button>
-        <button id="drawerConfirmBtn" class="primary">Xác nhận</button>
+        <button id="drawerConfirmBtn" class="primary">Thực hiện</button>
       </div>
     </div>
     <div id="drawerFeedbackBar" class="drawer-feedback-bar hidden">
       <span id="drawerFeedbackLabel" class="muted" style="font-size:11px;">Phản hồi lệnh vừa rồi?</span>
       <div class="row">
-        <button id="drawerFeedbackOkBtn">👍 Đúng</button>
-        <button id="drawerFeedbackBadBtn">👎 Chưa đúng</button>
+        <button id="drawerFeedbackOkBtn">Hữu ích</button>
+        <button id="drawerFeedbackBadBtn">Chưa đúng</button>
       </div>
     </div>
     <div class="drawer-body">
@@ -582,6 +601,11 @@
         <div id="drawerMetaLabel" class="muted">Sẵn sàng bóc tách trang hoặc trả lời câu hỏi.</div>
         <button id="drawerClearBtn" style="font-size:11px; padding:2px 7px; white-space:nowrap;">Xóa</button>
       </div>
+      <div id="drawerBusyBar" class="drawer-busy-bar hidden">
+        <span id="drawerBusyText">Đang suy nghĩ trên máy...</span>
+        <button id="drawerStopRequestBtn">Dừng</button>
+      </div>
+      <div id="drawerChatTimeline" class="chat-timeline hidden"></div>
       <div id="drawerEmptyState" class="drawer-empty-state">
         Ngăn Trợ lý đang trống. Nhấn chuột phải vào bài viết/video chọn <strong>Tóm tắt / Bóc tách</strong>, khoanh vùng bằng <strong>Ctrl+Shift+Q</strong> hoặc nhấn <strong>Ctrl+Space</strong> để ra lệnh.
       </div>
@@ -595,7 +619,7 @@
       </div>
     </div>
     <div class="drawer-footer">
-      <input id="drawerFollowupInput" type="text" spellcheck="false" placeholder="Hỏi thêm về nội dung này..." />
+      <input id="drawerFollowupInput" type="text" spellcheck="false" placeholder="Hỏi hoặc ra lệnh bằng tiếng Việt..." />
       <button id="drawerFollowupBtn" class="primary">Gửi</button>
     </div>
   </aside>

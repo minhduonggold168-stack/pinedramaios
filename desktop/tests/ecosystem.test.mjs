@@ -529,3 +529,153 @@ test("local-router sends think:false + JSON schema + repeat_penalty:1.15 for 8B 
   assert.equal(capturedLight[0].options.repeat_penalty, 1.0);
   assert.equal(capturedLight[0].options.num_ctx, 2048);
 });
+
+test("detectLocalBrainStatus finds pineplay-brain-8b-v2:latest and falls back cleanly when absent", () => {
+  const { detectLocalBrainStatus } = require(path.join(SRC_ROOT, "ai", "local-router.js"));
+
+  const proFound = detectLocalBrainStatus(
+    [{ name: "pineplay-router-v06-lowvram:latest" }, { name: "pineplay-brain-8b-v2:latest" }],
+    true
+  );
+  assert.equal(proFound.ollamaAvailable, true);
+  assert.equal(proFound.hasProBrain, true);
+  assert.equal(proFound.proBrainModel, "pineplay-brain-8b-v2:latest");
+  assert.equal(proFound.hasFastRouter, true);
+  assert.equal(proFound.fastRouterModel, "pineplay-router-v06-lowvram:latest");
+  assert.equal(proFound.activeLabel, "Nâng cao trên máy");
+
+  const fastOnly = detectLocalBrainStatus([{ name: "pineplay-router-v07-lowvram:latest" }], true);
+  assert.equal(fastOnly.hasProBrain, false);
+  assert.equal(fastOnly.hasFastRouter, true);
+  assert.equal(fastOnly.activeLabel, "Nhanh trên máy");
+
+  const offline = detectLocalBrainStatus([], false);
+  assert.equal(offline.ollamaAvailable, false);
+  assert.equal(offline.hasProBrain, false);
+  assert.equal(offline.activeLabel, "Trực tuyến");
+});
+
+test("Chot chan 1 (read_before_edit) downgrades hallucinated fs_patch_file to fs_read_file unless read or quoted", async () => {
+  const { enforceReadBeforeEdit } = require(path.join(SRC_ROOT, "ai", "core-bridge.js"));
+  const targetPath = "D:\\Projects\\PinePlay\\local-router.js";
+  const hallucinatedPatch = {
+    action: "fs_patch_file",
+    args: { path: targetPath, old_text: "timeout: 15000", new_text: "timeout: 45000" },
+    requires_confirm: true,
+  };
+
+  // Not quoted and not read yet -> downgrade to fs_read_file
+  const down = enforceReadBeforeEdit(
+    hallucinatedPatch,
+    `sửa timeout trong ${targetPath} thành 45000`,
+    new Set()
+  );
+  assert.equal(down.downgraded, true);
+  assert.equal(down.reason, "read_before_edit");
+  assert.equal(down.decision.action, "fs_read_file");
+  assert.equal(down.decision.args.path, targetPath);
+  assert.equal(down.decision.requires_confirm, false);
+
+  // Quoted in user prompt -> keep fs_patch_file with confirm
+  const quoted = enforceReadBeforeEdit(
+    hallucinatedPatch,
+    `sửa trong ${targetPath}: đổi "timeout: 15000" thành "timeout: 45000"`,
+    new Set()
+  );
+  assert.equal(quoted.downgraded, false);
+  assert.equal(quoted.decision.action, "fs_patch_file");
+  assert.equal(quoted.decision.requires_confirm, true);
+
+  // Already read via markFileRead() inside LocalRouter -> keep fs_patch_file
+  const router = new LocalRouter({
+    skipLog: true,
+    getSettings: () => ({ allowedWorkspaces: ["D:\\Projects\\PinePlay"] }),
+    probeHardwareFn: async () => ({ platform: "win32", logicalCores: 12, totalRamMb: 16384, freeRamMb: 8000, vramTotalMb: 4096 }),
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/api/tags")) {
+        return new Response(JSON.stringify({ models: [{ name: "pineplay-brain-8b-v2:latest" }] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ message: { content: JSON.stringify(hallucinatedPatch) } }), { status: 200 });
+    },
+  });
+  const first = await router.route(`sửa timeout trong ${targetPath} thành 45000`, { skipLog: true, chatBrainMode: "local_pro" });
+  assert.equal(first.decision.action, "fs_read_file");
+  assert.equal(first.decision.requires_confirm, false);
+  assert.equal(first.meta.downgraded_reason, "read_before_edit");
+
+  router.markFileRead(targetPath);
+  const second = await router.route(`sửa timeout trong ${targetPath} thành 45000`, { skipLog: true, chatBrainMode: "local_pro" });
+  assert.equal(second.decision.action, "fs_patch_file");
+  assert.equal(second.decision.requires_confirm, true);
+});
+
+test("Chot chan 2 (math_bitrate) routes pure bitrate/math off 8B in auto mode", async () => {
+  let ollamaChatCalled = 0;
+  const router = new LocalRouter({
+    skipLog: true,
+    probeHardwareFn: async () => ({ platform: "win32", logicalCores: 12, totalRamMb: 16384, freeRamMb: 8000, vramTotalMb: 4096 }),
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/api/tags")) {
+        return new Response(JSON.stringify({ models: [{ name: "pineplay-brain-8b-v2:latest" }] }), { status: 200 });
+      }
+      ollamaChatCalled += 1;
+      return new Response(JSON.stringify({ message: { content: '{"action":"clarify","args":{"question":"?"},"requires_confirm":false}' } }), {
+        status: 200,
+      });
+    },
+  });
+
+  const query = "tính dung lượng video dài 600 giây bitrate 8 Mbps audio 192 kbps";
+
+  // 1. Offline (no Gemini credential) -> exact local calculator 614.40 MB, never calls 8B
+  const offlineTools = new ToolsRouter({
+    accountStore: { getActiveAccount: () => null, putLocalSyncItem: () => {}, getCollectionItems: () => [] },
+    geminiClient: { hasAnyAiCredential: () => false },
+    localRouter: router,
+    actions: {},
+  });
+  const offlineRes = await offlineTools.handleInput({ text: query, chatBrainMode: "auto" });
+  assert.equal(ollamaChatCalled, 0);
+  assert.equal(offlineRes.ok, true);
+  assert.equal(offlineRes.route, "safe_math_calc");
+  assert.match(offlineRes.text, /614\.40\s*MB/);
+
+  // 2. Online (with Gemini credential) -> routes to Gemini Cloud, never calls 8B
+  let cloudCalled = 0;
+  const onlineTools = new ToolsRouter({
+    accountStore: { getActiveAccount: () => null, putLocalSyncItem: () => {}, getCollectionItems: () => [] },
+    geminiClient: {
+      hasAnyAiCredential: () => true,
+      generate: async () => {
+        cloudCalled += 1;
+        return { ok: true, text: "Tổng dung lượng khoảng 614.40 MB." };
+      },
+    },
+    localRouter: router,
+    actions: {},
+  });
+  const onlineRes = await onlineTools.handleInput({ text: query, chatBrainMode: "auto" });
+  assert.equal(ollamaChatCalled, 0);
+  assert.equal(cloudCalled, 1);
+  assert.equal(onlineRes.route, "cloud_math");
+  assert.equal(onlineRes.sourceLabel, "Trực tuyến");
+});
+
+test("desktop/config/router-system-v2.txt exists, is non-empty, and has zero personal paths/secrets", () => {
+  const promptPath = path.join(DESKTOP_ROOT, "config", "router-system-v2.txt");
+  assert.equal(fs.existsSync(promptPath), true);
+  const content = fs.readFileSync(promptPath, "utf8");
+  assert.ok(content.trim().length > 100);
+  const forbidden = [
+    /C:\\Users\\ACER/i,
+    /D:\\BODYCAM/i,
+    /D:\\pine/i,
+    /pineplay_v06/i,
+    /pineplay_8b/i,
+    /trycloudflare\.com/i,
+    /minhduong/i,
+  ];
+  for (const re of forbidden) {
+    assert.equal(re.test(content), false, `Personal pattern ${re} found in router-system-v2.txt`);
+  }
+});

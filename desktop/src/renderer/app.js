@@ -28,6 +28,11 @@
     lastRawExcerpt: "",
     lastRouterLogId: null,
     pendingRouterAction: null,
+    chatBrainMode: "auto",
+    brainStatus: null,
+    aiBusy: false,
+    chatMessages: [],
+    activeChatStreamIndex: -1,
     hwProfile: null,
     modelStatus: null,
     recorder: null,
@@ -73,22 +78,111 @@
     if (lbl) lbl.textContent = "Phản hồi lệnh vừa rồi?";
   }
 
+  function getChatModeLabel(mode) {
+    if (mode === "local_fast") return "Nhanh trên máy";
+    if (mode === "local_pro") return "Nâng cao trên máy";
+    if (mode === "cloud") return "Trực tuyến";
+    return "Tự động";
+  }
+
+  function syncBrainModeControls() {
+    const brain = state.brainStatus || {};
+    const hasPro = Boolean(brain.hasProBrain);
+    const hasFast = Boolean(brain.hasFastRouter);
+    let effective = ["auto", "local_fast", "local_pro", "cloud"].includes(state.chatBrainMode)
+      ? state.chatBrainMode
+      : "auto";
+    if (effective === "local_pro" && state.brainStatus && !hasPro) {
+      effective = "auto";
+    }
+
+    for (const selectId of ["drawerBrainModeSelect", "setChatBrainMode"]) {
+      const sel = $(selectId);
+      if (!sel) continue;
+      const proOpt = Array.from(sel.options).find((o) => o.value === "local_pro");
+      if (proOpt) {
+        proOpt.disabled = Boolean(state.brainStatus && !hasPro);
+        proOpt.textContent = hasPro ? "Nâng cao trên máy" : "Nâng cao trên máy (chưa có)";
+      }
+      sel.value = effective;
+    }
+
+    const hintEl = $("setBrainStatusHint");
+    if (hintEl) {
+      if (!state.brainStatus) {
+        hintEl.textContent = "Đang kiểm tra mô hình trên máy...";
+      } else if (hasPro) {
+        hintEl.textContent = "Đã sẵn sàng chế độ Nâng cao trên máy và Tự động.";
+      } else if (hasFast) {
+        hintEl.textContent = "Đang có mô hình nhẹ trên máy; chế độ Nâng cao chưa được cài.";
+      } else {
+        hintEl.textContent = "Chưa có mô hình trên máy; sẽ dùng tính toán an toàn hoặc Trực tuyến.";
+      }
+    }
+
+    const badge = $("drawerAiStatusBadge");
+    if (badge) {
+      if (effective === "cloud") {
+        badge.textContent = "Trực tuyến";
+      } else if (state.brainStatus) {
+        badge.textContent = brain.activeLabel || (hasPro ? "Sẵn sàng trên máy" : "Trực tuyến");
+      } else {
+        badge.textContent =
+          (state.hwProfile && state.hwProfile.statusLabel) ||
+          (state.modelStatus && state.modelStatus.statusLabel) ||
+          "Đang dùng gợi ý web";
+      }
+    }
+  }
+
+  async function refreshBrainStatus() {
+    if (!window.pineplay || typeof window.pineplay.getBrainStatus !== "function") return;
+    try {
+      const status = await window.pineplay.getBrainStatus();
+      state.brainStatus = status || null;
+      if (status && status.chatBrainMode && !state.settings.chatBrainMode) {
+        state.chatBrainMode = status.chatBrainMode;
+      }
+      syncBrainModeControls();
+    } catch {
+      syncBrainModeControls();
+    }
+  }
+
+  function setAiBusyState(busy, brainMode = "") {
+    state.aiBusy = Boolean(busy);
+    const prog = $("aiProgressLine");
+    if (prog) prog.classList.toggle("busy", state.aiBusy);
+    const busyBar = $("drawerBusyBar");
+    const busyText = $("drawerBusyText");
+    if (busyBar) busyBar.classList.toggle("hidden", !state.aiBusy);
+    if (busyText && state.aiBusy) {
+      const activeMode = brainMode || state.chatBrainMode || "auto";
+      busyText.textContent =
+        activeMode === "cloud" ? "Đang hỏi trợ lý trực tuyến..." : "Đang suy nghĩ trên máy...";
+    }
+    const sendBtn = $("drawerFollowupBtn");
+    if (sendBtn) sendBtn.disabled = state.aiBusy;
+    if (!state.aiBusy) state.activeChatStreamIndex = -1;
+  }
+
+  function hasPendingCardInTimeline() {
+    return state.chatMessages.some((m) => m.kind === "yellow_confirm" && m.pendingStatus === "pending");
+  }
+
+  function hasFeedbackInTimeline(logId) {
+    if (!logId) return false;
+    return state.chatMessages.some((m) => m.logId === logId);
+  }
+
   function syncRouterDrawerBars() {
     const confirmBar = $("drawerConfirmBar");
     const feedbackBar = $("drawerFeedbackBar");
-    const badge = $("drawerAiStatusBadge");
-
-    if (badge) {
-      const label =
-        (state.hwProfile && state.hwProfile.statusLabel) ||
-        (state.modelStatus && state.modelStatus.statusLabel) ||
-        "Đang dùng gợi ý web";
-      badge.textContent = label;
-    }
+    syncBrainModeControls();
 
     if (confirmBar) {
       const pending = state.pendingRouterAction;
-      if (pending && pending.action) {
+      if (pending && pending.action && !hasPendingCardInTimeline()) {
         confirmBar.classList.remove("hidden");
         const src = pending.source_device === "mobile" ? "[Từ điện thoại]" : "[Từ máy tính]";
         $("drawerConfirmSource").textContent = src;
@@ -105,12 +199,343 @@
     }
 
     if (feedbackBar) {
-      if (state.lastRouterLogId) {
+      if (state.lastRouterLogId && !hasFeedbackInTimeline(state.lastRouterLogId)) {
         feedbackBar.classList.remove("hidden");
       } else {
         feedbackBar.classList.add("hidden");
       }
     }
+  }
+
+  function appendInlineMarkdown(parent, lineText) {
+    const source = String(lineText || "");
+    const pattern = /(`[^`]+`|\*\*[^*]+\*\*)/g;
+    let last = 0;
+    let match;
+    while ((match = pattern.exec(source)) !== null) {
+      if (match.index > last) {
+        parent.appendChild(document.createTextNode(source.slice(last, match.index)));
+      }
+      const token = match[0];
+      if (token.startsWith("`") && token.endsWith("`")) {
+        const code = document.createElement("code");
+        code.className = "chat-inline-code";
+        code.textContent = token.slice(1, -1);
+        parent.appendChild(code);
+      } else if (token.startsWith("**") && token.endsWith("**")) {
+        const strong = document.createElement("strong");
+        strong.textContent = token.slice(2, -2);
+        parent.appendChild(strong);
+      }
+      last = pattern.lastIndex;
+    }
+    if (last < source.length) {
+      parent.appendChild(document.createTextNode(source.slice(last)));
+    }
+  }
+
+  function buildRichTextElement(text) {
+    const wrap = document.createElement("div");
+    wrap.style.display = "flex";
+    wrap.style.flexDirection = "column";
+    wrap.style.gap = "5px";
+    const raw = String(text || "");
+    const segments = raw.split(/```/);
+    for (let i = 0; i < segments.length; i += 1) {
+      const seg = segments[i];
+      if (i % 2 === 1) {
+        const lines = seg.replace(/^\r?\n/, "").split(/\r?\n/);
+        let lang = "Mã";
+        let codeBody = seg.replace(/^\r?\n/, "");
+        if (lines.length > 0 && /^[a-z0-9_+-]{1,18}$/i.test(lines[0].trim())) {
+          lang = lines[0].trim();
+          codeBody = lines.slice(1).join("\n");
+        }
+        const block = document.createElement("div");
+        block.className = "chat-code-block";
+        const head = document.createElement("div");
+        head.className = "chat-code-head";
+        const label = document.createElement("span");
+        label.textContent = lang;
+        const copyBtn = document.createElement("button");
+        copyBtn.className = "chat-code-copy";
+        copyBtn.textContent = "Sao chép";
+        copyBtn.addEventListener("click", () => {
+          navigator.clipboard.writeText(codeBody);
+          showToast("Đã sao chép đoạn mã.");
+        });
+        head.appendChild(label);
+        head.appendChild(copyBtn);
+        const pre = document.createElement("pre");
+        pre.className = "chat-code-pre";
+        pre.textContent = codeBody;
+        block.appendChild(head);
+        block.appendChild(pre);
+        wrap.appendChild(block);
+      } else {
+        const trimmed = seg.trim();
+        if (!trimmed) continue;
+        const lines = trimmed.split(/\r?\n/);
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          const p = document.createElement("div");
+          if (/^[-*]\s+/.test(line.trim())) {
+            p.className = "chat-list-item";
+            p.appendChild(document.createTextNode("• "));
+            appendInlineMarkdown(p, line.trim().replace(/^[-*]\s+/, ""));
+          } else {
+            p.className = "chat-text-block";
+            appendInlineMarkdown(p, line);
+          }
+          wrap.appendChild(p);
+        }
+      }
+    }
+    return wrap;
+  }
+
+  function formatActionDisplayName(actionName) {
+    const names = {
+      fs_read_file: "Đọc tệp",
+      fs_list_dir: "Liệt kê thư mục",
+      fs_search_text: "Tìm chữ trong tệp",
+      fs_write_file: "Ghi tệp mới",
+      fs_patch_file: "Sửa tệp",
+      fs_move_file: "Di chuyển tệp",
+      fs_delete_file: "Xóa tệp",
+      term_git_status: "Xem trạng thái Git",
+      term_git_action: "Thao tác Git",
+      term_run_powershell: "Chạy lệnh PowerShell",
+      sys_health: "Kiểm tra máy tính",
+      sys_list_processes: "Xem tiến trình đang chạy",
+      free_memory: "Giải phóng bộ nhớ",
+    };
+    return names[actionName] || actionName || "Thao tác";
+  }
+
+  async function submitCardFeedback(msg, feedback) {
+    if (!msg || !msg.logId || msg.feedbackSent) return;
+    msg.feedbackSent = feedback;
+    renderChatTimeline();
+    try {
+      const res = await window.pineplay.submitRouterFeedback({
+        logId: msg.logId,
+        feedback,
+        sourceDevice: "pc",
+      });
+      if (res && res.ok) {
+        showToast("Cảm ơn bạn đã phản hồi.");
+      } else {
+        msg.feedbackSent = "";
+        renderChatTimeline();
+        showToast("Chưa gửi được phản hồi.");
+      }
+    } catch {
+      msg.feedbackSent = "";
+      renderChatTimeline();
+      showToast("Chưa gửi được phản hồi.");
+    }
+  }
+
+  async function handleCardConfirm(msg) {
+    if (!msg || !msg.pendingAction || msg.pendingStatus !== "pending") return;
+    msg.pendingStatus = "running";
+    state.pendingRouterAction = null;
+    state.lastConfirmDetails = "";
+    renderChatTimeline();
+    syncRouterDrawerBars();
+    try {
+      const res = await window.pineplay.confirmRouterAction(msg.pendingAction);
+      msg.pendingStatus = res && res.ok ? "done" : "failed";
+      appendChatMessage({
+        role: "assistant",
+        kind: res && res.ok ? "green_action" : "red_blocked",
+        sourceLabel: "Trên máy",
+        actionName: msg.actionName || (msg.pendingAction && msg.pendingAction.action) || "",
+        text: (res && res.text) || (res && res.ok ? "Đã thực hiện thao tác." : "Không thể thực hiện thao tác."),
+      });
+      showToast(res && res.ok ? "Đã thực hiện thao tác." : (res && res.text) || "Không thể thực hiện thao tác.");
+    } catch (err) {
+      msg.pendingStatus = "failed";
+      renderChatTimeline();
+      showToast(err && err.message ? err.message : "Thao tác thất bại.");
+    }
+  }
+
+  async function handleCardCancel(msg) {
+    if (!msg || msg.pendingStatus !== "pending") return;
+    msg.pendingStatus = "cancelled";
+    state.pendingRouterAction = null;
+    state.lastConfirmDetails = "";
+    renderChatTimeline();
+    syncRouterDrawerBars();
+    if (msg.logId) {
+      window.pineplay
+        .submitRouterFeedback({ logId: msg.logId, feedback: "cancelled", sourceDevice: "pc" })
+        .catch(() => null);
+    }
+    showToast("Đã hủy thao tác.");
+  }
+
+  function appendChatMessage(entry) {
+    if (!entry) return -1;
+    state.chatMessages.push({
+      role: entry.role === "user" ? "user" : "assistant",
+      kind: entry.kind || "chat",
+      sourceLabel: entry.sourceLabel || "",
+      actionName: entry.actionName || "",
+      downgradedReason: entry.downgradedReason || null,
+      text: String(entry.text || ""),
+      logId: entry.logId || null,
+      pendingAction: entry.pendingAction || null,
+      pendingStatus: entry.pendingAction ? "pending" : "",
+      feedbackSent: "",
+    });
+    if (state.chatMessages.length > 60) {
+      state.chatMessages.splice(0, state.chatMessages.length - 60);
+    }
+    renderChatTimeline();
+    return state.chatMessages.length - 1;
+  }
+
+  function renderChatTimeline() {
+    const timeline = $("drawerChatTimeline");
+    const emptyEl = $("drawerEmptyState");
+    const rawBox = $("drawerResultText");
+    if (!timeline) return;
+    timeline.textContent = "";
+    const hasItems = state.chatMessages.length > 0;
+    timeline.classList.toggle("hidden", !hasItems);
+    if (emptyEl) emptyEl.classList.toggle("hidden", hasItems || Boolean(rawBox && rawBox.value.trim()));
+    if (rawBox && hasItems) rawBox.classList.add("hidden");
+
+    state.chatMessages.forEach((msg) => {
+      const row = document.createElement("div");
+      row.className = "chat-msg";
+
+      if (msg.role === "user") {
+        const bubble = document.createElement("div");
+        bubble.className = "chat-bubble-user";
+        bubble.textContent = msg.text;
+        row.appendChild(bubble);
+        timeline.appendChild(row);
+        return;
+      }
+
+      const card = document.createElement("div");
+      card.className = "chat-bubble-ai";
+
+      const meta = document.createElement("div");
+      meta.className = "chat-msg-meta";
+      if (msg.sourceLabel) {
+        const pill = document.createElement("span");
+        const isOnline = msg.sourceLabel === "Trực tuyến";
+        pill.className = `chat-source-pill ${isOnline ? "online" : "local"}`;
+        pill.textContent = msg.sourceLabel;
+        meta.appendChild(pill);
+      }
+      if (msg.downgradedReason === "read_before_edit") {
+        const note = document.createElement("span");
+        note.className = "chat-source-pill";
+        note.textContent = "Đọc trước khi sửa";
+        meta.appendChild(note);
+      }
+      if (meta.childNodes.length > 0) card.appendChild(meta);
+
+      if (msg.kind === "red_blocked") {
+        const red = document.createElement("div");
+        red.className = "chat-red-card";
+        red.textContent = msg.text || "Yêu cầu bị từ chối vì lý do an toàn.";
+        card.appendChild(red);
+      } else if (msg.kind === "yellow_confirm" && msg.pendingAction) {
+        const yellow = document.createElement("div");
+        yellow.className = "chat-yellow-card";
+        const srcBadge = document.createElement("span");
+        srcBadge.className = "drawer-confirm-source";
+        srcBadge.textContent =
+          msg.pendingAction.source_device === "mobile" ? "[Từ điện thoại]" : "[Từ máy tính]";
+        const head = document.createElement("div");
+        head.className = "chat-yellow-head";
+        head.textContent = `Cần xác nhận: ${formatActionDisplayName(msg.actionName || msg.pendingAction.action)}`;
+        const diff = document.createElement("pre");
+        diff.className = "chat-yellow-diff";
+        diff.textContent = msg.text || "";
+        yellow.appendChild(srcBadge);
+        yellow.appendChild(head);
+        yellow.appendChild(diff);
+
+        if (msg.pendingStatus === "pending") {
+          const actions = document.createElement("div");
+          actions.className = "chat-yellow-actions";
+          const cancelBtn = document.createElement("button");
+          cancelBtn.textContent = "Hủy";
+          cancelBtn.addEventListener("click", () => handleCardCancel(msg));
+          const confirmBtn = document.createElement("button");
+          confirmBtn.className = "primary";
+          confirmBtn.textContent = "Thực hiện";
+          confirmBtn.addEventListener("click", () => handleCardConfirm(msg));
+          actions.appendChild(cancelBtn);
+          actions.appendChild(confirmBtn);
+          yellow.appendChild(actions);
+        } else {
+          const done = document.createElement("div");
+          done.className = "chat-rate-note";
+          done.textContent =
+            msg.pendingStatus === "done"
+              ? "Đã thực hiện."
+              : msg.pendingStatus === "cancelled"
+                ? "Đã hủy thao tác."
+                : msg.pendingStatus === "running"
+                  ? "Đang thực hiện..."
+                  : "Chưa thực hiện thành công.";
+          yellow.appendChild(done);
+        }
+        card.appendChild(yellow);
+      } else if (msg.kind === "green_action") {
+        const det = document.createElement("details");
+        det.className = "chat-green-details";
+        const sum = document.createElement("summary");
+        sum.textContent = `Đã chạy: ${formatActionDisplayName(msg.actionName)}`;
+        const body = document.createElement("pre");
+        body.className = "chat-green-body";
+        body.textContent = msg.text || "Hoàn tất.";
+        det.appendChild(sum);
+        det.appendChild(body);
+        card.appendChild(det);
+      } else {
+        card.appendChild(buildRichTextElement(msg.text));
+      }
+
+      if (msg.logId) {
+        const rateRow = document.createElement("div");
+        rateRow.className = "chat-rate-row";
+        if (msg.feedbackSent) {
+          const note = document.createElement("span");
+          note.className = "chat-rate-note";
+          note.textContent =
+            msg.feedbackSent === "ok" ? "Đã ghi nhận: Hữu ích" : "Đã ghi nhận: Chưa đúng";
+          rateRow.appendChild(note);
+        } else {
+          const okBtn = document.createElement("button");
+          okBtn.className = "chat-rate-btn";
+          okBtn.textContent = "Hữu ích";
+          okBtn.addEventListener("click", () => submitCardFeedback(msg, "ok"));
+          const badBtn = document.createElement("button");
+          badBtn.className = "chat-rate-btn";
+          badBtn.textContent = "Chưa đúng";
+          badBtn.addEventListener("click", () => submitCardFeedback(msg, "bad"));
+          rateRow.appendChild(okBtn);
+          rateRow.appendChild(badBtn);
+        }
+        card.appendChild(rateRow);
+      }
+
+      row.appendChild(card);
+      timeline.appendChild(row);
+    });
+
+    const bodyEl = timeline.parentElement;
+    if (bodyEl) bodyEl.scrollTop = bodyEl.scrollHeight;
   }
 
   async function sendRouterFeedback(feedback) {
@@ -127,7 +552,7 @@
         sourceDevice: "pc",
       });
       if (res && res.ok) {
-        if (lbl) lbl.textContent = feedback === "ok" ? "Đã ghi nhận 👍" : "Đã ghi nhận để cải thiện 👎";
+        if (lbl) lbl.textContent = feedback === "ok" ? "Đã ghi nhận: Hữu ích" : "Đã ghi nhận: Chưa đúng";
         showToast("Cảm ơn bạn đã phản hồi.");
       } else {
         resetRouterFeedbackButtons();
@@ -142,6 +567,11 @@
   async function handleConfirmPendingAction() {
     const pending = state.pendingRouterAction;
     if (!pending) return;
+    const matched = state.chatMessages.find((m) => m.kind === "yellow_confirm" && m.pendingStatus === "pending");
+    if (matched) {
+      await handleCardConfirm(matched);
+      return;
+    }
     state.pendingRouterAction = null;
     state.lastConfirmDetails = "";
     syncRouterDrawerBars();
@@ -149,6 +579,13 @@
       const res = await window.pineplay.confirmRouterAction(pending);
       if (res && res.text) {
         setDrawerContent(res.text);
+        appendChatMessage({
+          role: "assistant",
+          kind: res.ok ? "green_action" : "red_blocked",
+          sourceLabel: "Trên máy",
+          actionName: pending.action,
+          text: res.text,
+        });
       }
       showToast(res && res.ok ? "Đã thực hiện thao tác." : (res && res.text) || "Không thể thực hiện thao tác.");
     } catch (err) {
@@ -157,6 +594,11 @@
   }
 
   async function handleCancelPendingAction() {
+    const matched = state.chatMessages.find((m) => m.kind === "yellow_confirm" && m.pendingStatus === "pending");
+    if (matched) {
+      await handleCardCancel(matched);
+      return;
+    }
     const logId = state.lastRouterLogId;
     state.pendingRouterAction = null;
     state.lastConfirmDetails = "";
@@ -231,9 +673,10 @@
   function setDrawerContent(text) {
     const clean = String(text || "");
     const hasContent = Boolean(clean.trim());
+    const hasTimeline = state.chatMessages.length > 0;
     $("drawerResultText").value = clean;
-    $("drawerResultText").classList.toggle("hidden", !hasContent);
-    $("drawerEmptyState").classList.toggle("hidden", hasContent);
+    $("drawerResultText").classList.toggle("hidden", !hasContent || hasTimeline);
+    $("drawerEmptyState").classList.toggle("hidden", hasContent || hasTimeline);
   }
 
   function formatDuration(sec) {
@@ -329,6 +772,7 @@
     if (routeId === "settings") {
       await refreshStorageStats();
       await refreshAiHardwareAndModelStatus();
+      await refreshBrainStatus();
     }
   }
 
@@ -431,6 +875,8 @@
 
     $("setAiMode").value = s.aiMode || "fast";
     $("drawerModeSelect").value = s.aiMode || "fast";
+    state.chatBrainMode = s.chatBrainMode || "auto";
+    syncBrainModeControls();
     if ($("setAiComputeMode")) $("setAiComputeMode").value = s.aiComputeMode || "auto";
     if ($("setOllamaUrl")) $("setOllamaUrl").value = s.ollamaUrl || "http://127.0.0.1:11434";
     if ($("setCloudSyncEnabled")) $("setCloudSyncEnabled").checked = Boolean(s.cloudSyncEnabled);
@@ -648,9 +1094,50 @@
     } else {
       $("drawerSendGeminiWebBtn").classList.add("hidden");
     }
-    if (res.text) {
-      setDrawerContent(res.text);
+
+    const msgKind = res.responseKind
+      ? res.responseKind
+      : res.requiresConfirm && res.pendingAction
+        ? "yellow_confirm"
+        : res.blocked
+          ? "red_blocked"
+          : "chat";
+    const sourceLabel =
+      res.sourceLabel ||
+      (res.route && String(res.route).includes("cloud")
+        ? "Trực tuyến"
+        : state.chatBrainMode === "cloud"
+          ? "Trực tuyến"
+          : "Trên máy");
+    const displayText = res.actionOutput || res.confirmDetails || res.text || "";
+    if (displayText || msgKind === "yellow_confirm" || msgKind === "red_blocked") {
+      if (
+        state.activeChatStreamIndex >= 0 &&
+        state.chatMessages[state.activeChatStreamIndex] &&
+        msgKind === "chat"
+      ) {
+        const target = state.chatMessages[state.activeChatStreamIndex];
+        target.text = displayText;
+        target.sourceLabel = sourceLabel;
+        target.logId = res.logId || target.logId;
+        state.activeChatStreamIndex = -1;
+        renderChatTimeline();
+      } else {
+        state.activeChatStreamIndex = -1;
+        appendChatMessage({
+          role: "assistant",
+          kind: msgKind,
+          sourceLabel,
+          actionName: res.actionName || (res.pendingAction && res.pendingAction.action) || "",
+          downgradedReason: res.downgradedReason || null,
+          text: displayText,
+          logId: res.logId || null,
+          pendingAction: msgKind === "yellow_confirm" ? res.pendingAction || state.pendingRouterAction : null,
+        });
+      }
+      setDrawerContent(displayText);
     }
+
     syncRouterDrawerBars();
     if (res.openDrawer) {
       const metaText = res.meta && res.meta.title ? res.meta.title : "Kết quả từ Trợ lý";
@@ -664,12 +1151,40 @@
     }
   }
 
-  async function submitTextCommand(rawText, triggerSource = "keyboard") {
+  async function submitTextCommand(rawText, triggerSource = "keyboard", fromDrawer = false) {
     const text = String(rawText || "").trim();
     if (!text) return;
+    if (state.aiBusy) {
+      showToast("Trợ lý đang xử lý yêu cầu trước.");
+      return;
+    }
     const mode = $("drawerModeSelect").value || "fast";
-    const res = await window.pineplay.submitCommand({ text, triggerSource, mode });
-    handleAiResultPayload(res);
+    if (fromDrawer || state.drawerOpen) {
+      appendChatMessage({ role: "user", text });
+    }
+    setAiBusyState(true, state.chatBrainMode);
+    try {
+      const res = await window.pineplay.submitCommand({
+        text,
+        triggerSource,
+        mode,
+        chatBrainMode: state.chatBrainMode,
+      });
+      if (fromDrawer && res && res.openDrawer === undefined) {
+        res.openDrawer = true;
+      }
+      handleAiResultPayload(res);
+    } catch (err) {
+      handleAiResultPayload({
+        ok: false,
+        openDrawer: fromDrawer || state.drawerOpen,
+        responseKind: "red_blocked",
+        sourceLabel: state.chatBrainMode === "cloud" ? "Trực tuyến" : "Trên máy",
+        text: err && err.message ? err.message : "Chưa xử lý được yêu cầu.",
+      });
+    } finally {
+      setAiBusyState(false);
+    }
   }
 
   async function toggleVoiceRecording() {
@@ -1089,9 +1604,52 @@
         state.pendingRouterAction = null;
         state.lastConfirmDetails = "";
         state.lastRawExcerpt = "";
+        state.chatMessages = [];
+        state.activeChatStreamIndex = -1;
         resetRouterFeedbackButtons();
+        renderChatTimeline();
         setDrawerContent("");
         syncRouterDrawerBars();
+      });
+    }
+    const handleBrainModeChange = async (nextMode) => {
+      const cleanMode = ["auto", "local_fast", "local_pro", "cloud"].includes(nextMode)
+        ? nextMode
+        : "auto";
+      state.chatBrainMode = cleanMode;
+      state.settings = { ...state.settings, chatBrainMode: cleanMode };
+      syncBrainModeControls();
+      await window.pineplay.updateSettings({ chatBrainMode: cleanMode });
+      showToast(`Đã chuyển sang chế độ: ${getChatModeLabel(cleanMode)}.`);
+    };
+    if ($("drawerBrainModeSelect")) {
+      $("drawerBrainModeSelect").addEventListener("change", (e) => handleBrainModeChange(e.target.value));
+    }
+    if ($("setChatBrainMode")) {
+      $("setChatBrainMode").addEventListener("change", (e) => handleBrainModeChange(e.target.value));
+    }
+    if ($("drawerStopRequestBtn")) {
+      $("drawerStopRequestBtn").addEventListener("click", async () => {
+        if (window.pineplay && typeof window.pineplay.cancelAiRequest === "function") {
+          await window.pineplay.cancelAiRequest();
+        }
+        setAiBusyState(false);
+        showToast("Đã dừng yêu cầu.");
+      });
+    }
+    if ($("drawerFreeMemBtn")) {
+      $("drawerFreeMemBtn").addEventListener("click", async () => {
+        if (!window.pineplay || typeof window.pineplay.freeAiMemory !== "function") return;
+        const btn = $("drawerFreeMemBtn");
+        btn.disabled = true;
+        try {
+          const res = await window.pineplay.freeAiMemory();
+          showToast((res && res.message) || "Đã giải phóng bộ nhớ mô hình trên máy.");
+        } catch {
+          showToast("Chưa giải phóng được bộ nhớ.");
+        } finally {
+          btn.disabled = false;
+        }
       });
     }
     $("pinDrawerBtn").addEventListener("click", () => {
@@ -1118,17 +1676,43 @@
       await navigate("scripts");
       showToast("Đã chuyển nội dung sang Kịch bản.");
     });
-    $("drawerFollowupBtn").addEventListener("click", async () => {
-      const q = $("drawerFollowupInput").value.trim();
-      if (!q) return;
-      $("drawerFollowupInput").value = "";
-      const res = await window.pineplay.askFollowUp(
-        q,
-        $("drawerResultText").value,
-        $("drawerModeSelect").value
-      );
-      if (res && res.needsSetup) $("drawerSendGeminiWebBtn").classList.remove("hidden");
-      if (res && res.text) setDrawerContent(res.text);
+    const sendDrawerFollowup = async () => {
+      const inp = $("drawerFollowupInput");
+      const q = inp.value.trim();
+      if (!q || state.aiBusy) return;
+      inp.value = "";
+      appendChatMessage({ role: "user", text: q });
+      openDrawer();
+      setAiBusyState(true, state.chatBrainMode);
+      try {
+        const res = await window.pineplay.askFollowUp(
+          q,
+          $("drawerResultText").value,
+          $("drawerModeSelect").value,
+          state.chatBrainMode
+        );
+        if (res && res.needsSetup) $("drawerSendGeminiWebBtn").classList.remove("hidden");
+        if (res) {
+          handleAiResultPayload({ ...res, openDrawer: true });
+        }
+      } catch (err) {
+        handleAiResultPayload({
+          ok: false,
+          openDrawer: true,
+          responseKind: "red_blocked",
+          sourceLabel: state.chatBrainMode === "cloud" ? "Trực tuyến" : "Trên máy",
+          text: err && err.message ? err.message : "Chưa xử lý được câu hỏi.",
+        });
+      } finally {
+        setAiBusyState(false);
+      }
+    };
+    $("drawerFollowupBtn").addEventListener("click", () => sendDrawerFollowup());
+    $("drawerFollowupInput").addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && !ev.shiftKey) {
+        ev.preventDefault();
+        sendDrawerFollowup();
+      }
     });
 
     // Global Esc & outside click dismissal
@@ -1572,7 +2156,7 @@
     });
 
     window.pineplay.onEvent("ai:progress", (p) => {
-      $("aiProgressLine").classList.toggle("busy", Boolean(p && p.busy));
+      setAiBusyState(Boolean(p && p.busy), p && p.chatBrainMode);
     });
 
     window.pineplay.onEvent("model:progress", (p) => {
@@ -1584,6 +2168,17 @@
 
     window.pineplay.onEvent("ai:stream-delta", (p) => {
       if (p && p.text) {
+        if (state.activeChatStreamIndex >= 0 && state.chatMessages[state.activeChatStreamIndex]) {
+          state.chatMessages[state.activeChatStreamIndex].text = p.text;
+          renderChatTimeline();
+        } else {
+          state.activeChatStreamIndex = appendChatMessage({
+            role: "assistant",
+            kind: "chat",
+            sourceLabel: state.chatBrainMode === "cloud" ? "Trực tuyến" : "Trên máy",
+            text: p.text,
+          });
+        }
         setDrawerContent(p.text);
         if (!state.drawerOpen) $("aiDoneDot").classList.remove("hidden");
       }
@@ -1637,8 +2232,13 @@
       state.lastRouterLogId = null;
       state.pendingRouterAction = null;
       state.lastConfirmDetails = "";
+      state.chatBrainMode = state.settings.chatBrainMode || "auto";
+      state.chatMessages = [];
+      state.activeChatStreamIndex = -1;
+      renderChatTimeline();
       setDrawerContent("");
       syncRouterDrawerBars();
+      refreshBrainStatus();
       updateSidebarNavActive();
       syncOverlayToMain();
       renderAccountHeaderAndList();
