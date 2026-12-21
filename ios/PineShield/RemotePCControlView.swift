@@ -4,14 +4,19 @@ import WebKit
 private struct RemoteScreenWebView: UIViewRepresentable {
     let sessionId: String
     let refreshToken: Int
+    let iceServersJSON: String
+    let isIceReady: Bool
+    let refreshIce: Bool
     let onSignalOut: (String, [String: Any]) -> Void
     let onStateChange: (String) -> Void
+    let onConnectionPathChange: (String) -> Void
     let onReady: (@escaping (String) -> Void) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
             onSignalOut: onSignalOut,
-            onStateChange: onStateChange
+            onStateChange: onStateChange,
+            onConnectionPathChange: onConnectionPathChange
         )
     }
 
@@ -45,10 +50,12 @@ private struct RemoteScreenWebView: UIViewRepresentable {
     func updateUIView(_ uiView: WKWebView, context: Context) {
         context.coordinator.onSignalOut = onSignalOut
         context.coordinator.onStateChange = onStateChange
-        if context.coordinator.lastSessionId != sessionId || context.coordinator.lastRefreshToken != refreshToken {
+        context.coordinator.onConnectionPathChange = onConnectionPathChange
+        if isIceReady && (context.coordinator.lastSessionId != sessionId || context.coordinator.lastRefreshToken != refreshToken) {
             context.coordinator.lastSessionId = sessionId
             context.coordinator.lastRefreshToken = refreshToken
-            context.coordinator.enqueueJS("window.pineRemoteStartSession(\(Self.jsonString(sessionId)));")
+            let refreshFlag = refreshIce ? "true" : "false"
+            context.coordinator.enqueueJS("window.pineRemoteStartSession(\(Self.jsonString(sessionId)), \(iceServersJSON), \(refreshFlag));")
         }
     }
 
@@ -71,6 +78,7 @@ private struct RemoteScreenWebView: UIViewRepresentable {
         weak var webView: WKWebView?
         var onSignalOut: (String, [String: Any]) -> Void
         var onStateChange: (String) -> Void
+        var onConnectionPathChange: (String) -> Void
         var lastSessionId: String = ""
         var lastRefreshToken: Int = -1
         private var pageReady = false
@@ -78,10 +86,12 @@ private struct RemoteScreenWebView: UIViewRepresentable {
 
         init(
             onSignalOut: @escaping (String, [String: Any]) -> Void,
-            onStateChange: @escaping (String) -> Void
+            onStateChange: @escaping (String) -> Void,
+            onConnectionPathChange: @escaping (String) -> Void
         ) {
             self.onSignalOut = onSignalOut
             self.onStateChange = onStateChange
+            self.onConnectionPathChange = onConnectionPathChange
         }
 
         func enqueueJS(_ js: String) {
@@ -111,6 +121,9 @@ private struct RemoteScreenWebView: UIViewRepresentable {
             } else if eventType == "state",
                       let text = body["text"] as? String {
                 onStateChange(text)
+            } else if eventType == "path",
+                      let mode = body["mode"] as? String {
+                onConnectionPathChange(mode)
             }
         }
     }
@@ -131,10 +144,16 @@ private struct RemoteScreenWebView: UIViewRepresentable {
       <script>
         (() => {
           const video = document.getElementById("remoteVideo");
+          const DEFAULT_ICE_SERVERS = [
+            { urls: "stun:stun.cloudflare.com:3478" },
+            { urls: "stun:stun.l.google.com:19302" }
+          ];
+          let activeIceServers = DEFAULT_ICE_SERVERS.slice();
           let peer = null;
           let activeSessionId = "";
           let pendingCandidates = [];
           let remoteDescSet = false;
+          let pathTimer = null;
 
           function post(msg) {
             try {
@@ -142,13 +161,62 @@ private struct RemoteScreenWebView: UIViewRepresentable {
             } catch {}
           }
 
+          function clearPathTimer() {
+            if (pathTimer) {
+              clearTimeout(pathTimer);
+              pathTimer = null;
+            }
+          }
+
+          async function detectAndPostConnectionPath() {
+            if (!peer || typeof peer.getStats !== "function") return;
+            try {
+              const stats = await peer.getStats();
+              const byId = new Map();
+              let selectedPair = null;
+              stats.forEach((entry) => {
+                if (entry && entry.id) byId.set(entry.id, entry);
+              });
+              stats.forEach((entry) => {
+                if (!selectedPair && entry && entry.type === "transport" && entry.selectedCandidatePairId) {
+                  selectedPair = byId.get(entry.selectedCandidatePairId) || null;
+                }
+              });
+              if (!selectedPair) {
+                stats.forEach((entry) => {
+                  if (!selectedPair && entry && entry.type === "candidate-pair" && entry.state === "succeeded" && (entry.selected || entry.nominated)) {
+                    selectedPair = entry;
+                  }
+                });
+              }
+              if (!selectedPair) return;
+              const localCand = byId.get(selectedPair.localCandidateId);
+              const remoteCand = byId.get(selectedPair.remoteCandidateId);
+              if ((localCand && localCand.candidateType === "relay") || (remoteCand && remoteCand.candidateType === "relay")) {
+                post({ type: "path", mode: "relay" });
+              } else if (localCand || remoteCand) {
+                post({ type: "path", mode: "direct" });
+              }
+            } catch {}
+          }
+
+          function schedulePathDetection() {
+            clearPathTimer();
+            detectAndPostConnectionPath();
+            pathTimer = setTimeout(() => {
+              detectAndPostConnectionPath();
+            }, 600);
+          }
+
           function closePeer() {
+            clearPathTimer();
             pendingCandidates = [];
             remoteDescSet = false;
             if (peer) {
               try {
                 peer.onicecandidate = null;
                 peer.ontrack = null;
+                peer.oniceconnectionstatechange = null;
                 peer.onconnectionstatechange = null;
                 peer.close();
               } catch {}
@@ -157,6 +225,52 @@ private struct RemoteScreenWebView: UIViewRepresentable {
             if (video.srcObject) {
               video.srcObject = null;
             }
+            post({ type: "path", mode: "unknown" });
+          }
+
+          function createViewerPeer() {
+            const pc = new RTCPeerConnection({
+              iceServers: activeIceServers,
+              iceTransportPolicy: "all"
+            });
+            pc.ontrack = (ev) => {
+              if (ev.streams && ev.streams[0]) {
+                video.srcObject = ev.streams[0];
+                video.play().catch(() => {});
+                post({ type: "state", text: "Đã kết nối toàn màn hình PC" });
+                schedulePathDetection();
+              }
+            };
+            pc.onicecandidate = (ev) => {
+              if (ev && ev.candidate) {
+                const cand = ev.candidate.toJSON ? ev.candidate.toJSON() : ev.candidate;
+                post({ type: "signal", kind: "ice", payload: { candidate: cand } });
+              }
+            };
+            const handleState = (st) => {
+              if (!peer || peer !== pc) return;
+              if (st === "connected" || st === "completed") {
+                post({ type: "state", text: "Đã kết nối toàn màn hình PC" });
+                schedulePathDetection();
+              } else if (st === "checking" || st === "connecting") {
+                post({ type: "state", text: "Đang thiết lập kết nối..." });
+              } else if (st === "disconnected") {
+                post({ type: "path", mode: "unknown" });
+                post({ type: "state", text: "Tín hiệu tạm gián đoạn — đang chờ khôi phục..." });
+              } else if (st === "failed") {
+                post({ type: "path", mode: "unknown" });
+                post({ type: "state", text: "Mất kết nối — bấm Làm mới kết nối" });
+              }
+            };
+            pc.oniceconnectionstatechange = () => {
+              if (!peer || peer !== pc) return;
+              handleState(pc.iceConnectionState);
+            };
+            pc.onconnectionstatechange = () => {
+              if (!peer || peer !== pc) return;
+              handleState(pc.connectionState);
+            };
+            return pc;
           }
 
           window.pineRemoteStop = () => {
@@ -164,12 +278,18 @@ private struct RemoteScreenWebView: UIViewRepresentable {
             activeSessionId = "";
           };
 
-          window.pineRemoteStartSession = (sessionId) => {
+          window.pineRemoteStartSession = (sessionId, iceServers, refreshIce) => {
             closePeer();
             activeSessionId = sessionId || "";
+            if (Array.isArray(iceServers) && iceServers.length > 0) {
+              activeIceServers = iceServers;
+            } else {
+              activeIceServers = DEFAULT_ICE_SERVERS.slice();
+            }
             if (!activeSessionId) return;
+            post({ type: "path", mode: "unknown" });
             post({ type: "state", text: "Đang chờ màn hình từ PC..." });
-            post({ type: "signal", kind: "request_offer", payload: {} });
+            post({ type: "signal", kind: "request_offer", payload: { refresh_ice: Boolean(refreshIce) } });
           };
 
           window.pineRemoteHandleSignal = async (sig) => {
@@ -178,42 +298,38 @@ private struct RemoteScreenWebView: UIViewRepresentable {
               if (sig.session_id && activeSessionId && sig.session_id !== activeSessionId) return;
 
               if (sig.kind === "offer" && sig.payload && sig.payload.sdp) {
-                closePeer();
-                peer = new RTCPeerConnection({
-                  iceServers: [{ urls: "stun:stun.l.google.com:19302" }]
-                });
-                peer.ontrack = (ev) => {
-                  if (ev.streams && ev.streams[0]) {
-                    video.srcObject = ev.streams[0];
-                    video.play().catch(() => {});
-                    post({ type: "state", text: "Đã kết nối toàn màn hình PC" });
+                const isIceRestartOffer = Boolean(sig.payload.iceRestart);
+                let reused = false;
+                if (isIceRestartOffer && peer) {
+                  try {
+                    await peer.setRemoteDescription(new RTCSessionDescription({ type: sig.payload.type || "offer", sdp: sig.payload.sdp }));
+                    remoteDescSet = true;
+                    for (const c of pendingCandidates) {
+                      try { await peer.addIceCandidate(new RTCIceCandidate(c)); } catch {}
+                    }
+                    pendingCandidates = [];
+                    const restartAnswer = await peer.createAnswer();
+                    await peer.setLocalDescription(restartAnswer);
+                    post({ type: "signal", kind: "answer", payload: { sdp: restartAnswer.sdp, type: restartAnswer.type } });
+                    reused = true;
+                  } catch {
+                    reused = false;
                   }
-                };
-                peer.onicecandidate = (ev) => {
-                  if (ev && ev.candidate) {
-                    const cand = ev.candidate.toJSON ? ev.candidate.toJSON() : ev.candidate;
-                    post({ type: "signal", kind: "ice", payload: { candidate: cand } });
-                  }
-                };
-                peer.onconnectionstatechange = () => {
-                  if (!peer) return;
-                  if (peer.connectionState === "connected") post({ type: "state", text: "Đã kết nối toàn màn hình PC" });
-                  else if (peer.connectionState === "connecting") post({ type: "state", text: "Đang thiết lập kết nối..." });
-                  else if (peer.connectionState === "failed" || peer.connectionState === "disconnected") {
-                    post({ type: "state", text: "Mất kết nối — bấm Làm mới kết nối" });
-                  }
-                };
-
-                await peer.setRemoteDescription(new RTCSessionDescription({ type: sig.payload.type || "offer", sdp: sig.payload.sdp }));
-                remoteDescSet = true;
-                for (const c of pendingCandidates) {
-                  try { await peer.addIceCandidate(new RTCIceCandidate(c)); } catch {}
                 }
-                pendingCandidates = [];
+                if (!reused) {
+                  closePeer();
+                  peer = createViewerPeer();
+                  await peer.setRemoteDescription(new RTCSessionDescription({ type: sig.payload.type || "offer", sdp: sig.payload.sdp }));
+                  remoteDescSet = true;
+                  for (const c of pendingCandidates) {
+                    try { await peer.addIceCandidate(new RTCIceCandidate(c)); } catch {}
+                  }
+                  pendingCandidates = [];
 
-                const answer = await peer.createAnswer();
-                await peer.setLocalDescription(answer);
-                post({ type: "signal", kind: "answer", payload: { sdp: answer.sdp, type: answer.type } });
+                  const answer = await peer.createAnswer();
+                  await peer.setLocalDescription(answer);
+                  post({ type: "signal", kind: "answer", payload: { sdp: answer.sdp, type: answer.type } });
+                }
               } else if (sig.kind === "ice" && sig.payload && sig.payload.candidate) {
                 if (!peer || !remoteDescSet) {
                   pendingCandidates.push(sig.payload.candidate);
@@ -243,6 +359,10 @@ struct RemotePCControlView: View {
 
     @State private var sessionId: String = "mob_\(UUID().uuidString.prefix(8))"
     @State private var refreshToken: Int = 0
+    @State private var iceServersJSON: String = RemoteIceServersBundle.defaultStunFallback.iceServersJSONString()
+    @State private var isIceReady: Bool = false
+    @State private var lastStartWasRefresh: Bool = false
+    @State private var connectionPath: String = "unknown"
     @State private var connectionStatusText: String = "Sẵn sàng kết nối tới PC"
     @State private var isFullscreenScreen: Bool = false
     @State private var zoomScale: CGFloat = 1.0
@@ -254,6 +374,7 @@ struct RemotePCControlView: View {
     @State private var isSending: Bool = false
     @State private var commands: [RemoteCommandRecord] = []
     @State private var pollTask: Task<Void, Never>? = nil
+    @State private var connectTask: Task<Void, Never>? = nil
     @State private var evalJSHandler: ((String) -> Void)? = nil
 
     var body: some View {
@@ -292,9 +413,14 @@ struct RemotePCControlView: View {
         }
         .preferredColorScheme(.dark)
         .onAppear {
-            startPollingLoops()
+            if vault.isSignedIn {
+                prepareAndStartSession(forceRefresh: false)
+                startPollingLoops()
+            }
         }
         .onDisappear {
+            connectTask?.cancel()
+            connectTask = nil
             pollTask?.cancel()
             pollTask = nil
             let sid = sessionId
@@ -327,6 +453,9 @@ struct RemotePCControlView: View {
                 RemoteScreenWebView(
                     sessionId: sessionId,
                     refreshToken: refreshToken,
+                    iceServersJSON: iceServersJSON,
+                    isIceReady: isIceReady,
+                    refreshIce: lastStartWasRefresh,
                     onSignalOut: { kind, payload in
                         let sid = sessionId
                         Task {
@@ -335,6 +464,9 @@ struct RemotePCControlView: View {
                     },
                     onStateChange: { text in
                         connectionStatusText = text
+                    },
+                    onConnectionPathChange: { mode in
+                        connectionPath = mode
                     },
                     onReady: { evalFn in
                         evalJSHandler = evalFn
@@ -370,13 +502,33 @@ struct RemotePCControlView: View {
                 )
 
                 VStack {
-                    HStack(spacing: 8) {
-                        Text(connectionStatusText)
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(.black.opacity(0.62), in: Capsule())
+                    HStack(alignment: .top, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(connectionStatusText)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(.black.opacity(0.62), in: Capsule())
+
+                            if connectionPath == "direct" {
+                                Label("Trực tiếp", systemImage: "bolt.horizontal.fill")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(Color.green)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(Color.green.opacity(0.16), in: Capsule())
+                                    .overlay(Capsule().stroke(Color.green.opacity(0.4), lineWidth: 0.75))
+                            } else if connectionPath == "relay" {
+                                Label("Chuyển tiếp", systemImage: "globe")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(Color.cyan)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(Color.cyan.opacity(0.16), in: Capsule())
+                                    .overlay(Capsule().stroke(Color.cyan.opacity(0.4), lineWidth: 0.75))
+                            }
+                        }
 
                         Spacer()
 
@@ -613,15 +765,37 @@ struct RemotePCControlView: View {
         lastPanOffset = .zero
     }
 
+    private func prepareAndStartSession(forceRefresh: Bool) {
+        connectTask?.cancel()
+        connectionPath = "unknown"
+        connectionStatusText = forceRefresh ? "Đang cấp lại kết nối..." : "Đang chuẩn bị kết nối..."
+        connectTask = Task {
+            let bundle = await vault.fetchRemoteIceServers(forceRefresh: forceRefresh)
+            guard !Task.isCancelled else { return }
+            iceServersJSON = bundle.iceServersJSONString()
+            lastStartWasRefresh = forceRefresh
+            isIceReady = true
+            refreshToken += 1
+        }
+    }
+
     private func reconnectScreen() {
         let oldSid = sessionId
         let newSid = "mob_\(UUID().uuidString.prefix(8))"
+        connectTask?.cancel()
         resetZoom()
-        sessionId = newSid
-        refreshToken += 1
-        connectionStatusText = "Đang làm mới kết nối..."
-        Task {
+        connectionPath = "unknown"
+        connectionStatusText = "Đang cấp lại kết nối..."
+        isIceReady = false
+        connectTask = Task {
             _ = await vault.postRemoteWebRTCSignal(sessionId: oldSid, kind: "hangup", payload: ["reason": "reconnect"])
+            let bundle = await vault.fetchRemoteIceServers(forceRefresh: true)
+            guard !Task.isCancelled else { return }
+            iceServersJSON = bundle.iceServersJSONString()
+            sessionId = newSid
+            lastStartWasRefresh = true
+            isIceReady = true
+            refreshToken += 1
         }
     }
 

@@ -106,10 +106,87 @@ const AI_RATE_LIMIT_WINDOW_MS = 60 * 1000;
 const SIGNAL_TTL_MS = 60 * 1000;
 const SIGNAL_MAX_BODY_BYTES = 16 * 1024;
 const SIGNAL_FALLBACK_COLLECTION = "_webrtc_signal";
+const ICE_CREDENTIAL_TTL_SEC = 3600;
 const ALLOWED_SIGNAL_KINDS = new Set(["offer", "answer", "ice", "request_offer", "hangup", "pc_ready"]);
 const ALLOWED_SIGNAL_ENDPOINTS = new Set(["pc", "mobile"]);
 const ALLOWED_ACK_STATUSES = new Set(["done", "pending_confirm", "blocked", "cancelled", "error"]);
 const MEDIA_FRAME_FORBIDDEN_RE = /data:(?:image|video)\//i;
+
+function getDefaultStunIceServers() {
+  return [
+    { urls: "stun:stun.cloudflare.com:3478" },
+    { urls: "stun:stun.l.google.com:19302" },
+  ];
+}
+
+function normalizeIceServerEntry(entry) {
+  if (!entry || typeof entry !== "object") return null;
+  const rawUrls = Array.isArray(entry.urls)
+    ? entry.urls
+    : typeof entry.urls === "string"
+      ? [entry.urls]
+      : [];
+  const urls = rawUrls
+    .map((u) => (typeof u === "string" ? u.trim() : ""))
+    .filter(Boolean);
+  if (urls.length === 0) return null;
+  const normalized = {
+    urls: Array.isArray(entry.urls) ? urls : urls[0],
+  };
+  if (typeof entry.username === "string" && entry.username.trim()) {
+    normalized.username = entry.username.trim();
+  }
+  if (typeof entry.credential === "string" && entry.credential.trim()) {
+    normalized.credential = entry.credential.trim();
+  }
+  return normalized;
+}
+
+function normalizeIceServersList(raw) {
+  if (Array.isArray(raw)) {
+    return raw.map(normalizeIceServerEntry).filter(Boolean);
+  }
+  if (raw && typeof raw === "object") {
+    const single = normalizeIceServerEntry(raw);
+    return single ? [single] : [];
+  }
+  return [];
+}
+
+function hasIceProtocol(servers, regex) {
+  for (const server of Array.isArray(servers) ? servers : []) {
+    const list = Array.isArray(server?.urls)
+      ? server.urls
+      : typeof server?.urls === "string"
+        ? [server.urls]
+        : [];
+    if (list.some((u) => regex.test(String(u || "").trim()))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function buildStaticTurnIceServers(env) {
+  if (!env || typeof env !== "object") return null;
+  const rawUrl = sanitizeSecretString(env.TURN_URL);
+  const username = sanitizeSecretString(env.TURN_USERNAME);
+  const credential = sanitizeSecretString(env.TURN_CREDENTIAL);
+  if (!rawUrl || !username || !credential) return null;
+  const urls = rawUrl
+    .split(/[\s,;]+/)
+    .map((u) => u.trim())
+    .filter(Boolean);
+  if (urls.length === 0) return null;
+  return [
+    ...getDefaultStunIceServers(),
+    {
+      urls: urls.length === 1 ? urls[0] : urls,
+      username,
+      credential,
+    },
+  ];
+}
 
 function isNoSuchTableError(err) {
   return /no such table/i.test(String((err && err.message) || err || ""));
@@ -2157,6 +2234,94 @@ export async function handleRequest(request, env = {}, options = {}) {
     }
 
     return jsonResponse(request, { error: "Method Not Allowed" }, 405);
+  }
+
+  if (pathname === "/api/remote/ice-servers") {
+    if (method !== "GET") {
+      return jsonResponse(request, { error: "Method Not Allowed" }, 405);
+    }
+    let session;
+    try {
+      session = await requireAuthenticatedSession(request, env, nowMs);
+    } catch (err) {
+      return jsonResponse(request, { error: err.message }, err.status || 500);
+    }
+    if (!session) {
+      return jsonResponse(request, { error: "Unauthorized" }, 401);
+    }
+
+    const turnTokenId = sanitizeSecretString(env && env.TURN_TOKEN_ID);
+    const turnApiToken = sanitizeSecretString(env && env.TURN_API_TOKEN);
+    const expiresAtIso = new Date(nowMs + ICE_CREDENTIAL_TTL_SEC * 1000).toISOString();
+    let upstreamWarning = false;
+
+    if (turnTokenId && turnApiToken) {
+      try {
+        const cfEndpoint =
+          `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(turnTokenId)}/credentials/generate-ice-servers`;
+        const cfRes = await fetchImpl(cfEndpoint, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${turnApiToken}`,
+          },
+          body: JSON.stringify({ ttl: ICE_CREDENTIAL_TTL_SEC }),
+        });
+        if (cfRes && cfRes.ok) {
+          const cfJson = await cfRes.json().catch(() => null);
+          let iceServers = normalizeIceServersList(cfJson && cfJson.iceServers);
+          if (iceServers.length > 0) {
+            if (!hasIceProtocol(iceServers, /^stuns?:/i)) {
+              iceServers = [...getDefaultStunIceServers(), ...iceServers];
+            }
+            return jsonResponse(
+              request,
+              {
+                ok: true,
+                iceServers,
+                turn_configured: hasIceProtocol(iceServers, /^turns?:/i),
+                provider: "cloudflare_calls",
+                ttl_sec: ICE_CREDENTIAL_TTL_SEC,
+                expires_at: expiresAtIso,
+              },
+              200
+            );
+          }
+        }
+        upstreamWarning = true;
+      } catch {
+        upstreamWarning = true;
+      }
+    }
+
+    const staticServers = buildStaticTurnIceServers(env);
+    if (staticServers) {
+      return jsonResponse(
+        request,
+        {
+          ok: true,
+          iceServers: staticServers,
+          turn_configured: true,
+          provider: "static_turn",
+          ttl_sec: ICE_CREDENTIAL_TTL_SEC,
+          expires_at: expiresAtIso,
+        },
+        200
+      );
+    }
+
+    const fallbackPayload = {
+      ok: true,
+      iceServers: getDefaultStunIceServers(),
+      turn_configured: false,
+      provider: "stun_only",
+      ttl_sec: ICE_CREDENTIAL_TTL_SEC,
+      expires_at: expiresAtIso,
+    };
+    if (upstreamWarning) {
+      fallbackPayload.warning = "turn_upstream_unavailable";
+    }
+    return jsonResponse(request, fallbackPayload, 200);
   }
 
   return jsonResponse(request, { error: "Not Found" }, 404);

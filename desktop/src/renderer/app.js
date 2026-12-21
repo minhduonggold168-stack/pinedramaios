@@ -158,7 +158,9 @@
     const toggle = $("setRemoteScreenToggle");
     const statusEl = $("remoteScreenStatusText");
     const drawerBtn = $("drawerRemoteScreenBtn");
+    const reconnectBtn = $("setRemoteScreenReconnectBtn");
     if (toggle) toggle.checked = Boolean(rs.enabled);
+    if (reconnectBtn) reconnectBtn.classList.toggle("hidden", !rs.enabled);
     if (statusEl) {
       statusEl.textContent = rs.enabled
         ? rs.statusText || "Đang chờ điện thoại kết nối..."
@@ -173,6 +175,12 @@
       } else if (rs.status === "connected") {
         drawerBtn.classList.add("active");
         drawerBtn.textContent = "Đã kết nối ĐT";
+      } else if (rs.status === "connecting") {
+        drawerBtn.classList.add("waiting");
+        drawerBtn.textContent = "Đang kết nối ĐT...";
+      } else if (rs.status === "error") {
+        drawerBtn.classList.add("waiting");
+        drawerBtn.textContent = "Kết nối gián đoạn";
       } else {
         drawerBtn.classList.add("waiting");
         drawerBtn.textContent = "Chờ điện thoại...";
@@ -1713,6 +1721,24 @@
     if ($("setRemoteScreenToggle")) {
       $("setRemoteScreenToggle").addEventListener("change", async (e) => {
         await setRemoteScreenEnabled(Boolean(e.target.checked));
+      });
+    }
+    if ($("setRemoteScreenReconnectBtn")) {
+      $("setRemoteScreenReconnectBtn").addEventListener("click", async () => {
+        if (!window.pineplay || typeof window.pineplay.reconnectRemoteScreen !== "function") return;
+        const btn = $("setRemoteScreenReconnectBtn");
+        btn.disabled = true;
+        try {
+          const res = await window.pineplay.reconnectRemoteScreen();
+          renderRemoteScreenStatus(res);
+          if (res && res.ok === false && res.error) {
+            showToast(res.error);
+          } else {
+            showToast("Đã làm mới kết nối chia sẻ màn hình.");
+          }
+        } finally {
+          btn.disabled = false;
+        }
       });
     }
     $("pinDrawerBtn").addEventListener("click", () => {

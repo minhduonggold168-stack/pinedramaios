@@ -15,6 +15,7 @@ const DEFAULT_CAPTURE_PROFILE = Object.freeze({
 });
 
 const DEFAULT_ICE_SERVERS = Object.freeze([
+  { urls: "stun:stun.cloudflare.com:3478" },
   { urls: "stun:stun.l.google.com:19302" },
 ]);
 
@@ -43,9 +44,12 @@ class RemoteScreenHost {
     this.createPeerWindow = options.createPeerWindow || null;
     this.onStatusChange = options.onStatusChange || (() => {});
     this.pollIntervalMs = Number(options.pollIntervalMs || 1200);
-    this.iceServers = Array.isArray(options.iceServers) && options.iceServers.length > 0
+    this._customIceServers = Array.isArray(options.iceServers) && options.iceServers.length > 0
       ? options.iceServers
-      : DEFAULT_ICE_SERVERS;
+      : null;
+    this.iceServers = this._customIceServers || DEFAULT_ICE_SERVERS;
+    this.turnConfigured = false;
+    this.connectionPath = "unknown";
 
     this.enabled = false;
     this.status = "off";
@@ -66,6 +70,34 @@ class RemoteScreenHost {
       activeSessionId: this.activeSessionId,
       selectedSourceName: this.selectedSourceName,
       profile: this.captureProfile,
+      turnConfigured: this.turnConfigured,
+      connectionPath: this.connectionPath,
+    };
+  }
+
+  async resolveIceServers({ forceRefresh = false } = {}) {
+    if (this.authSync && typeof this.authSync.fetchRemoteIceServers === "function") {
+      try {
+        const res = await this.authSync.fetchRemoteIceServers({ forceRefresh });
+        if (res && Array.isArray(res.iceServers) && res.iceServers.length > 0) {
+          this.iceServers = res.iceServers;
+          this.turnConfigured = Boolean(res.turnConfigured);
+          return {
+            iceServers: this.iceServers,
+            turnConfigured: this.turnConfigured,
+            provider: res.provider || "remote",
+          };
+        }
+      } catch {
+        // fallback cleanly below
+      }
+    }
+    this.iceServers = this._customIceServers || DEFAULT_ICE_SERVERS;
+    this.turnConfigured = false;
+    return {
+      iceServers: this.iceServers,
+      turnConfigured: false,
+      provider: "stun_fallback",
     };
   }
 
@@ -141,6 +173,9 @@ class RemoteScreenHost {
     this.enabled = true;
     this.selectedSourceName = String(primary.name || "Màn hình chính");
     this.activeSessionId = "";
+    this.connectionPath = "unknown";
+
+    await this.resolveIceServers({ forceRefresh: Boolean(opts.forceRefreshIce) });
 
     const buildWindow = this.createPeerWindow || (() => this._defaultCreatePeerWindow());
     this.peerWindow = buildWindow();
@@ -150,6 +185,7 @@ class RemoteScreenHost {
       sourceId: primary.id,
       ...this.captureProfile,
       iceServers: this.iceServers,
+      iceTransportPolicy: "all",
     };
     if (this.peerWindow && this.peerWindow.webContents && typeof this.peerWindow.webContents.once === "function") {
       this.peerWindow.webContents.once("did-finish-load", () => {
@@ -185,6 +221,48 @@ class RemoteScreenHost {
     return { ...this.getStatus(), ok: true };
   }
 
+  async reconnect() {
+    if (!this.enabled) {
+      return this.start({ forceRefreshIce: true });
+    }
+    this.connectionPath = "unknown";
+    await this.resolveIceServers({ forceRefresh: true });
+    if (this.activeSessionId) {
+      this._sendToPeer({
+        type: "update_ice_servers",
+        iceServers: this.iceServers,
+        iceTransportPolicy: "all",
+        restart: true,
+      });
+      this._emitStatus("connecting", "Đang làm mới kết nối tới điện thoại...");
+    } else {
+      this._sendToPeer({
+        type: "update_ice_servers",
+        iceServers: this.iceServers,
+        iceTransportPolicy: "all",
+        restart: false,
+      });
+      if (this.authSync && typeof this.authSync.postRemoteSignal === "function") {
+        await this.authSync
+          .postRemoteSignal({
+            session_id: `ready_${crypto.randomUUID().slice(0, 8)}`,
+            sender: "pc",
+            target: "mobile",
+            kind: "pc_ready",
+            payload: {
+              screen_name: this.selectedSourceName,
+              max_width: this.captureProfile.maxWidth,
+              max_height: this.captureProfile.maxHeight,
+              max_fps: this.captureProfile.maxFrameRate,
+            },
+          })
+          .catch(() => null);
+      }
+      this._emitStatus("waiting", "Đã làm mới kết nối — đang chờ điện thoại...");
+    }
+    return { ...this.getStatus(), ok: true };
+  }
+
   async stop() {
     const prevSession = this.activeSessionId;
     this.enabled = false;
@@ -217,6 +295,7 @@ class RemoteScreenHost {
     }
     this.activeSessionId = "";
     this.selectedSourceName = "";
+    this.connectionPath = "unknown";
     this._emitStatus("off", "Đang tắt");
     return { ...this.getStatus(), ok: true };
   }
@@ -229,17 +308,27 @@ class RemoteScreenHost {
       const signals = await this.authSync.pollRemoteSignals({ target: "pc", consume: true });
       for (const sig of signals) {
         if (!sig || !sig.kind) continue;
+        let forwardPayload = sig.payload || {};
         if (sig.kind === "request_offer") {
+          const isReconnect = Boolean(this.activeSessionId) || Boolean(forwardPayload.refresh_ice);
+          const resolved = await this.resolveIceServers({ forceRefresh: isReconnect });
           this.activeSessionId = String(sig.session_id || "");
+          this.connectionPath = "unknown";
+          forwardPayload = {
+            ...forwardPayload,
+            iceServers: resolved.iceServers,
+            iceTransportPolicy: "all",
+          };
           this._emitStatus("connecting", "Đang thiết lập kết nối với điện thoại...");
         } else if (sig.kind === "hangup" && sig.session_id === this.activeSessionId) {
           this.activeSessionId = "";
+          this.connectionPath = "unknown";
           this._emitStatus("waiting", "Đang chờ điện thoại kết nối...");
         }
         this._sendToPeer({
           type: sig.kind,
           session_id: sig.session_id,
-          payload: sig.payload || {},
+          payload: forwardPayload,
         });
       }
       return signals;
@@ -265,12 +354,27 @@ class RemoteScreenHost {
     if (!this.enabled) return;
     const st = String(statePayload.status || "");
     if (st === "connected") {
-      this._emitStatus("connected", "Đã kết nối điện thoại");
+      this.connectionPath = String(statePayload.connectionPath || "unknown");
+      const label = statePayload.detail || (
+        this.connectionPath === "relay"
+          ? "Đã kết nối qua chuyển tiếp với điện thoại"
+          : this.connectionPath === "direct"
+            ? "Đã kết nối trực tiếp với điện thoại"
+            : "Đã kết nối điện thoại"
+      );
+      this._emitStatus("connected", label);
+    } else if (st === "reconnecting") {
+      this._emitStatus("connecting", statePayload.detail || "Mạng vừa gián đoạn, đang tự thử kết nối lại...");
     } else if (st === "connecting") {
-      this._emitStatus("connecting", statePayload.detail || "Đang kết nối điện thoại...");
+      this._emitStatus("connecting", statePayload.detail || "Đang thiết lập kết nối với điện thoại...");
+    } else if (st === "failed") {
+      this.connectionPath = "unknown";
+      this._emitStatus("error", statePayload.detail || "Kết nối bị gián đoạn — hãy bấm Kết nối lại.");
     } else if (st === "waiting") {
+      this.connectionPath = "unknown";
       this._emitStatus("waiting", statePayload.detail || "Đang chờ điện thoại kết nối...");
     } else if (st === "error") {
+      this.connectionPath = "unknown";
       this._emitStatus("error", statePayload.detail || "Không thể chia sẻ màn hình.");
     }
   }

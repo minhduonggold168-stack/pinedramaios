@@ -1301,6 +1301,11 @@ function registerIpcHandlers() {
     return await remoteScreenHost.stop();
   });
 
+  ipcMain.handle("remote-screen:reconnect", async () => {
+    if (!remoteScreenHost) return { ok: false, enabled: false, status: "off", statusText: "Đang tắt" };
+    return await remoteScreenHost.reconnect();
+  });
+
   ipcMain.handle("remote-host:signal", async (ev, payload) => {
     if (!remoteScreenHost || !remoteScreenHost.peerWindow || remoteScreenHost.peerWindow.isDestroyed()) {
       return false;

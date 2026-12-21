@@ -16,3 +16,13 @@ database_id = "DAN_DATABASE_ID_VAO_DAY"
 # Cau hinh Secret (chi luu trong Cloudflare Secret, khong commit vao Git):
 # npx wrangler secret put GOOGLE_DESKTOP_CLIENT_SECRET   (tuy chon, neu Desktop OAuth cua Google yeu cau secret)
 # npx wrangler secret put GEMINI_API_KEY
+#
+# Cau hinh Secret STUN/TURN dong cho GET /api/remote/ice-servers (khong ghi gia tri that vao repo):
+# Nhom uu tien (Cloudflare Calls TURN - cap credential ngan han ttl=3600s):
+# npx wrangler secret put TURN_TOKEN_ID
+# npx wrangler secret put TURN_API_TOKEN
+#
+# Nhom du phong (TURN tinh neu khong dung Cloudflare Calls):
+# npx wrangler secret put TURN_URL
+# npx wrangler secret put TURN_USERNAME
+# npx wrangler secret put TURN_CREDENTIAL

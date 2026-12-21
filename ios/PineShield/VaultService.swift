@@ -111,6 +111,103 @@ struct RemoteCommandRecord: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+struct RemoteIceServer: Codable, Equatable, Sendable {
+    let urls: [String]
+    let username: String?
+    let credential: String?
+
+    init(urls: [String], username: String? = nil, credential: String? = nil) {
+        self.urls = urls
+        self.username = username
+        self.credential = credential
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        if let single = try? container.decode(String.self, forKey: .urls) {
+            let trimmed = single.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.urls = trimmed.isEmpty ? [] : [trimmed]
+        } else if let list = try? container.decode([String].self, forKey: .urls) {
+            self.urls = list
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        } else {
+            self.urls = []
+        }
+        if let u = try? container.decodeIfPresent(String.self, forKey: .username) {
+            let trimmed = u.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.username = trimmed.isEmpty ? nil : trimmed
+        } else {
+            self.username = nil
+        }
+        if let c = try? container.decodeIfPresent(String.self, forKey: .credential) {
+            let trimmed = c.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.credential = trimmed.isEmpty ? nil : trimmed
+        } else {
+            self.credential = nil
+        }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case urls
+        case username
+        case credential
+    }
+}
+
+private struct RemoteIceConfigResponse: Codable {
+    let ok: Bool?
+    let iceServers: [RemoteIceServer]?
+    let turnConfigured: Bool?
+    let provider: String?
+    let ttlSec: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case iceServers
+        case turnConfigured = "turn_configured"
+        case provider
+        case ttlSec = "ttl_sec"
+    }
+}
+
+struct RemoteIceServersBundle: Equatable, Sendable {
+    let iceServers: [RemoteIceServer]
+    let turnConfigured: Bool
+    let provider: String
+
+    static let defaultStunFallback = RemoteIceServersBundle(
+        iceServers: [
+            RemoteIceServer(urls: ["stun:stun.cloudflare.com:3478"]),
+            RemoteIceServer(urls: ["stun:stun.l.google.com:19302"]),
+        ],
+        turnConfigured: false,
+        provider: "stun_fallback"
+    )
+
+    func iceServersJSONString() -> String {
+        let objects: [[String: Any]] = iceServers.compactMap { server in
+            guard !server.urls.isEmpty else { return nil }
+            var obj: [String: Any] = [
+                "urls": server.urls.count == 1 ? server.urls[0] : server.urls
+            ]
+            if let username = server.username, !username.isEmpty {
+                obj["username"] = username
+            }
+            if let credential = server.credential, !credential.isEmpty {
+                obj["credential"] = credential
+            }
+            return obj
+        }
+        guard !objects.isEmpty,
+              let data = try? JSONSerialization.data(withJSONObject: objects),
+              let json = String(data: data, encoding: .utf8) else {
+            return "[{\"urls\":\"stun:stun.cloudflare.com:3478\"},{\"urls\":\"stun:stun.l.google.com:19302\"}]"
+        }
+        return json
+    }
+}
+
 struct VaultVideoItem: Codable, Identifiable, Equatable, Sendable {
     var id: String { key }
     let key: String
@@ -538,6 +635,7 @@ final class VaultService: ObservableObject {
     private let oauthCoordinator = GoogleOAuthSessionCoordinator()
     private var lastSyncMap: [String: String] = [:]
     private var pendingOutbox: [[String: Any]] = []
+    private var cachedRemoteIceBundle: (accountId: String, bundle: RemoteIceServersBundle, expiresAt: Date)? = nil
 
     init() {
         KeychainTokenStore.clearLegacyVaultToken()
@@ -801,6 +899,7 @@ final class VaultService: ObservableObject {
 
     func switchAccount(to accountId: String, youtube: YouTubeService? = nil) async {
         guard accounts.contains(where: { $0.id == accountId }) else { return }
+        cachedRemoteIceBundle = nil
         activeAccountId = accountId
         persistAccounts()
         refreshCurrentUserProjection()
@@ -955,6 +1054,7 @@ final class VaultService: ObservableObject {
 
     func logoutActiveAccount() async {
         guard let accountId = activeAccountId else { return }
+        cachedRemoteIceBundle = nil
         if let token = activeSessionToken {
             var req = URLRequest(
                 url: AppConfig.bridgeBaseURL.appendingPathComponent("auth/logout"),
@@ -1310,6 +1410,56 @@ final class VaultService: ObservableObject {
         }
     }
 
+    func fetchRemoteIceServers(forceRefresh: Bool = false) async -> RemoteIceServersBundle {
+        guard let accountId = activeAccountId, let token = activeSessionToken else {
+            return .defaultStunFallback
+        }
+        if !forceRefresh,
+           let cached = cachedRemoteIceBundle,
+           cached.accountId == accountId,
+           cached.expiresAt > Date() {
+            return cached.bundle
+        }
+
+        var req = URLRequest(
+            url: remoteEndpoint("api", "remote", "ice-servers"),
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: 10
+        )
+        req.httpMethod = "GET"
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let decoded = try? JSONDecoder().decode(RemoteIceConfigResponse.self, from: data) else {
+                return .defaultStunFallback
+            }
+            let validServers = (decoded.iceServers ?? []).filter { !$0.urls.isEmpty }
+            guard !validServers.isEmpty else {
+                return .defaultStunFallback
+            }
+            let turnConfigured = decoded.turnConfigured ?? false
+            let provider = decoded.provider ?? (turnConfigured ? "turn" : "stun_only")
+            let bundle = RemoteIceServersBundle(
+                iceServers: validServers,
+                turnConfigured: turnConfigured,
+                provider: provider
+            )
+            let rawTtl = Double(decoded.ttlSec ?? 300)
+            let cacheTtl: TimeInterval
+            if rawTtl > 120 {
+                cacheTtl = min(3000, max(10, rawTtl - 60))
+            } else {
+                cacheTtl = max(1, rawTtl * 0.8)
+            }
+            cachedRemoteIceBundle = (accountId: accountId, bundle: bundle, expiresAt: Date().addingTimeInterval(cacheTtl))
+            return bundle
+        } catch {
+            return .defaultStunFallback
+        }
+    }
+
     func postRemoteWebRTCSignal(sessionId: String, kind: String, payload: [String: Any]) async -> Bool {
         guard let token = activeSessionToken, !sessionId.isEmpty, !kind.isEmpty else { return false }
         var req = URLRequest(
@@ -1457,6 +1607,9 @@ final class VaultService: ObservableObject {
 
     private func removeLocalAccount(accountId: String) {
         KeychainTokenStore.clearToken(for: accountId)
+        if cachedRemoteIceBundle?.accountId == accountId {
+            cachedRemoteIceBundle = nil
+        }
         accounts.removeAll { $0.id == accountId }
         lastSyncMap.removeValue(forKey: accountId)
         UserDefaults.standard.set(lastSyncMap, forKey: Keys.lastSyncMap)

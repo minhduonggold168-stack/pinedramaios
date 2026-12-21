@@ -1619,3 +1619,178 @@ test("/api/remote/* enforces G1 auth, user isolation, Xanh/Vang/Do command lifec
   assert.equal(expiredPoll.signals.length, 0);
   assert.equal(db.webrtcSignals.size, 0);
 });
+
+test("GET /api/remote/ice-servers enforces auth, returns STUN fallback, static TURN, Cloudflare Calls TURN, and handles upstream failure", async () => {
+  _resetTestState();
+  const rsa = await createTestRsaIdentity("kid-ice");
+  const baseNow = Date.now();
+  const nowSec = Math.floor(baseNow / 1000);
+  const { env, fetchImpl } = createEnvAndFetch([rsa.publicJwk]);
+
+  // 1. Reject missing token and invalid token with 401; reject POST with 405
+  const noAuthRes = await handleRequest(
+    new Request("https://bridge.example/api/remote/ice-servers"),
+    env,
+    { fetchImpl, nowMs: baseNow }
+  );
+  assert.equal(noAuthRes.status, 401);
+
+  const badAuthRes = await handleRequest(
+    new Request("https://bridge.example/api/remote/ice-servers", {
+      headers: { Authorization: "Bearer invalid_session_token_value_12345" },
+    }),
+    env,
+    { fetchImpl, nowMs: baseNow }
+  );
+  assert.equal(badAuthRes.status, 401);
+
+  const postMethodRes = await handleRequest(
+    new Request("https://bridge.example/api/remote/ice-servers", { method: "POST" }),
+    env,
+    { fetchImpl, nowMs: baseNow }
+  );
+  assert.equal(postMethodRes.status, 405);
+
+  // Sign in G1 user
+  const idToken = await signJwt(
+    rsa.keyPair.privateKey,
+    { alg: "RS256", kid: "kid-ice" },
+    {
+      iss: "https://accounts.google.com",
+      aud: "desktop-client-id.apps.googleusercontent.com",
+      sub: "sub-ice-g1",
+      email: "ice-g1@gmail.com",
+      email_verified: true,
+      exp: nowSec + 3600,
+    }
+  );
+  const auth = await (
+    await handleRequest(
+      new Request("https://bridge.example/auth/google", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id_token: idToken }),
+      }),
+      env,
+      { fetchImpl, nowMs: baseNow }
+    )
+  ).json();
+  const authHeaders = { Authorization: `Bearer ${auth.session_token}` };
+
+  // 2. Missing TURN secrets -> 200 STUN fallback + turn_configured: false
+  const stunRes = await handleRequest(
+    new Request("https://bridge.example/api/remote/ice-servers", { headers: authHeaders }),
+    env,
+    { fetchImpl, nowMs: baseNow }
+  );
+  assert.equal(stunRes.status, 200);
+  assert.equal(stunRes.headers.get("Cache-Control"), "no-store");
+  const stunJson = await stunRes.json();
+  assert.equal(stunJson.ok, true);
+  assert.equal(stunJson.turn_configured, false);
+  assert.equal(stunJson.provider, "stun_only");
+  assert.equal(stunJson.ttl_sec, 3600);
+  assert.equal(Array.isArray(stunJson.iceServers), true);
+  const stunUrls = stunJson.iceServers.flatMap((s) => (Array.isArray(s.urls) ? s.urls : [s.urls]));
+  assert.equal(stunUrls.includes("stun:stun.cloudflare.com:3478"), true);
+  assert.equal(stunUrls.includes("stun:stun.l.google.com:19302"), true);
+
+  // 3. Static TURN env fallback -> 200 STUN + TURN + turn_configured: true
+  const staticEnv = {
+    ...env,
+    TURN_URL: "turn:turn.example.invalid:3478?transport=udp, turns:turn.example.invalid:5349?transport=tcp",
+    TURN_USERNAME: "demo_turn_user",
+    TURN_CREDENTIAL: "demo_turn_cred",
+  };
+  const staticRes = await handleRequest(
+    new Request("https://bridge.example/api/remote/ice-servers", { headers: authHeaders }),
+    staticEnv,
+    { fetchImpl, nowMs: baseNow }
+  );
+  assert.equal(staticRes.status, 200);
+  const staticJson = await staticRes.json();
+  assert.equal(staticJson.turn_configured, true);
+  assert.equal(staticJson.provider, "static_turn");
+  const staticTurnEntry = staticJson.iceServers.find((s) => s.username === "demo_turn_user");
+  assert.ok(staticTurnEntry);
+  assert.equal(staticTurnEntry.credential, "demo_turn_cred");
+  assert.equal(Array.isArray(staticTurnEntry.urls), true);
+  assert.equal(staticTurnEntry.urls.length, 2);
+
+  // 4. Cloudflare Calls TURN mock -> POST generate-ice-servers with Bearer token & ttl 3600
+  let seenCfUrl = "";
+  let seenCfMethod = "";
+  let seenCfAuth = "";
+  let seenCfBody = null;
+  const cfEnv = {
+    ...env,
+    TURN_TOKEN_ID: "cf-turn-key-id-demo",
+    TURN_API_TOKEN: "cf-turn-secret-token-must-never-leak",
+  };
+  const cfFetch = async (url, init) => {
+    const target = String(url);
+    if (target.includes("rtc.live.cloudflare.com")) {
+      seenCfUrl = target;
+      seenCfMethod = init.method;
+      seenCfAuth = init.headers.Authorization;
+      seenCfBody = JSON.parse(String(init.body || "{}"));
+      return new Response(
+        JSON.stringify({
+          iceServers: {
+            urls: [
+              "stun:stun.cloudflare.com:3478",
+              "turn:turn.cloudflare.com:3478?transport=udp",
+              "turns:turn.cloudflare.com:5349?transport=tcp",
+            ],
+            username: "ephemeral_user_abc",
+            credential: "ephemeral_cred_xyz",
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    return fetchImpl(url, init);
+  };
+  const cfRes = await handleRequest(
+    new Request("https://bridge.example/api/remote/ice-servers", { headers: authHeaders }),
+    cfEnv,
+    { fetchImpl: cfFetch, nowMs: baseNow }
+  );
+  assert.equal(cfRes.status, 200);
+  assert.equal(
+    seenCfUrl,
+    "https://rtc.live.cloudflare.com/v1/turn/keys/cf-turn-key-id-demo/credentials/generate-ice-servers"
+  );
+  assert.equal(seenCfMethod, "POST");
+  assert.equal(seenCfAuth, "Bearer cf-turn-secret-token-must-never-leak");
+  assert.deepEqual(seenCfBody, { ttl: 3600 });
+  const cfRawText = await cfRes.text();
+  assert.equal(cfRawText.includes("cf-turn-secret-token-must-never-leak"), false);
+  const cfJson = JSON.parse(cfRawText);
+  assert.equal(cfJson.ok, true);
+  assert.equal(cfJson.turn_configured, true);
+  assert.equal(cfJson.provider, "cloudflare_calls");
+  assert.equal(Array.isArray(cfJson.iceServers), true);
+  assert.equal(cfJson.iceServers[0].username, "ephemeral_user_abc");
+
+  // 5. Cloudflare Calls upstream error -> graceful 200 STUN fallback without leaking secrets
+  const failCfFetch = async (url, init) => {
+    if (String(url).includes("rtc.live.cloudflare.com")) {
+      return new Response("upstream error cf-turn-secret-token-must-never-leak", { status: 502 });
+    }
+    return fetchImpl(url, init);
+  };
+  const failCfRes = await handleRequest(
+    new Request("https://bridge.example/api/remote/ice-servers", { headers: authHeaders }),
+    cfEnv,
+    { fetchImpl: failCfFetch, nowMs: baseNow }
+  );
+  assert.equal(failCfRes.status, 200);
+  const failRawText = await failCfRes.text();
+  assert.equal(failRawText.includes("cf-turn-secret-token-must-never-leak"), false);
+  const failCfJson = JSON.parse(failRawText);
+  assert.equal(failCfJson.ok, true);
+  assert.equal(failCfJson.turn_configured, false);
+  assert.equal(failCfJson.provider, "stun_only");
+  assert.equal(failCfJson.warning, "turn_upstream_unavailable");
+});

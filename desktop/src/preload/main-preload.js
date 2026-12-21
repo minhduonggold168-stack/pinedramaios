@@ -64,6 +64,7 @@ contextBridge.exposeInMainWorld("pineplay", {
   freeAiMemory: () => ipcRenderer.invoke("ai:free-memory"),
   getRemoteScreenStatus: () => ipcRenderer.invoke("remote-screen:status"),
   setRemoteScreenEnabled: (enabled) => ipcRenderer.invoke("remote-screen:set-enabled", Boolean(enabled)),
+  reconnectRemoteScreen: () => ipcRenderer.invoke("remote-screen:reconnect"),
   getHardwareProfile: () => ipcRenderer.invoke("ai:get-hw-profile"),
   getModelStatus: () => ipcRenderer.invoke("ai:model-status"),
   downloadSharedModel: () => ipcRenderer.invoke("ai:download-shared-model"),

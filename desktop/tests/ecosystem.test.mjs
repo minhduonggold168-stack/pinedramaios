@@ -872,3 +872,152 @@ test("processRemoteCommand routes mobile commands through LocalRouter & pc-execu
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("AuthSyncService & RemoteScreenHost load dynamic iceServers with TTL cache, safe STUN fallback, and restartIce recovery", async () => {
+  const { AuthSyncService, DEFAULT_REMOTE_ICE_SERVERS } = require(path.join(SRC_ROOT, "main", "auth-sync.js"));
+  const { RemoteScreenHost } = require(path.join(SRC_ROOT, "main", "remote-screen.js"));
+
+  let fakeNow = 1_700_000_000_000;
+  let fetchCount = 0;
+  let lastAuthHeader = "";
+  let mockMode = "turn_ok";
+
+  const mockAccountStore = {
+    getActiveSessionToken: () => "tok_g1_demo_session_1234567890",
+    getPublicSettings: () => ({ cloudSyncEnabled: true, cloudBridgeUrl: "https://bridge.example.invalid" }),
+  };
+
+  const authSync = new AuthSyncService(mockAccountStore, {
+    nowFn: () => fakeNow,
+    fetchImpl: async (url, init) => {
+      assert.equal(String(url), "https://bridge.example.invalid/api/remote/ice-servers");
+      fetchCount += 1;
+      lastAuthHeader = init?.headers?.Authorization || "";
+      if (mockMode === "http_500") {
+        return new Response(JSON.stringify({ error: "boom" }), { status: 500 });
+      }
+      if (mockMode === "network_err") {
+        throw new Error("ECONNRESET");
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          turn_configured: true,
+          provider: "cloudflare_calls",
+          ttl_sec: 180,
+          iceServers: [
+            { urls: "stun:stun.cloudflare.com:3478" },
+            {
+              urls: ["turn:turn.example.invalid:3478?transport=udp"],
+              username: `u_${fetchCount}`,
+              credential: `c_${fetchCount}`,
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    },
+  });
+
+  // 1. Fetches with Bearer token and caches within TTL (180s - 60s margin = 120s)
+  const firstIce = await authSync.fetchRemoteIceServers();
+  assert.equal(firstIce.ok, true);
+  assert.equal(firstIce.cached, false);
+  assert.equal(firstIce.turnConfigured, true);
+  assert.equal(lastAuthHeader, "Bearer tok_g1_demo_session_1234567890");
+  assert.equal(fetchCount, 1);
+
+  fakeNow += 60_000;
+  const cachedIce = await authSync.fetchRemoteIceServers();
+  assert.equal(cachedIce.ok, true);
+  assert.equal(cachedIce.cached, true);
+  assert.equal(fetchCount, 1);
+
+  // 2. forceRefresh bypasses cache
+  const refreshedIce = await authSync.fetchRemoteIceServers({ forceRefresh: true });
+  assert.equal(refreshedIce.ok, true);
+  assert.equal(refreshedIce.cached, false);
+  assert.equal(fetchCount, 2);
+  assert.equal(refreshedIce.iceServers[1].username, "u_2");
+
+  // 3. Expired TTL triggers a fresh call
+  fakeNow += 125_000;
+  const expiredIce = await authSync.fetchRemoteIceServers();
+  assert.equal(expiredIce.cached, false);
+  assert.equal(fetchCount, 3);
+
+  // 4. HTTP 500 and network failure fall back safely to default STUN without throwing
+  mockMode = "http_500";
+  const err500Ice = await authSync.fetchRemoteIceServers({ forceRefresh: true });
+  assert.equal(err500Ice.ok, false);
+  assert.equal(err500Ice.turnConfigured, false);
+  assert.equal(err500Ice.provider, "stun_fallback");
+  assert.equal(err500Ice.iceServers.length, DEFAULT_REMOTE_ICE_SERVERS.length);
+
+  mockMode = "network_err";
+  const netErrIce = await authSync.fetchRemoteIceServers({ forceRefresh: true });
+  assert.equal(netErrIce.ok, false);
+  assert.equal(netErrIce.turnConfigured, false);
+  assert.equal(netErrIce.iceServers[0].urls, "stun:stun.cloudflare.com:3478");
+
+  // 5. RemoteScreenHost resolves ICE servers on start, refreshes on request_offer(refresh_ice=true), and handles reconnect()
+  mockMode = "turn_ok";
+  const forceRefreshCalls = [];
+  const sentToPeer = [];
+  const queuedSignals = [{ session_id: "mob_wan_1", kind: "request_offer", payload: { refresh_ice: true } }];
+  const statusHistory = [];
+  const host = new RemoteScreenHost({
+    pollIntervalMs: 60_000,
+    authSync: {
+      hasActiveSession: () => true,
+      fetchRemoteIceServers: async (opts = {}) => {
+        forceRefreshCalls.push(Boolean(opts.forceRefresh));
+        return authSync.fetchRemoteIceServers(opts);
+      },
+      postRemoteSignal: async () => ({ ok: true }),
+      pollRemoteSignals: async () => queuedSignals.splice(0, queuedSignals.length),
+    },
+    getDesktopSources: async () => [{ id: "screen:main", display_id: "1", name: "Main" }],
+    getPrimaryDisplayId: () => "1",
+    createPeerWindow: () => ({
+      isDestroyed: () => false,
+      destroy: () => {},
+      webContents: { send: (_ch, msg) => sentToPeer.push(msg) },
+    }),
+    onStatusChange: (st) => statusHistory.push(st),
+  });
+
+  const startRes = await host.start();
+  assert.equal(startRes.ok, true);
+  assert.equal(sentToPeer[0].type, "start");
+  assert.equal(sentToPeer[0].iceTransportPolicy, "all");
+  assert.equal(startRes.turnConfigured, true);
+  assert.deepEqual(forceRefreshCalls, [false]);
+
+  await host.pollSignalsOnce();
+  assert.equal(sentToPeer[1].type, "request_offer");
+  assert.equal(sentToPeer[1].payload.iceTransportPolicy, "all");
+  assert.deepEqual(forceRefreshCalls, [false, true]);
+
+  await host.reconnect();
+  assert.equal(sentToPeer[2].type, "update_ice_servers");
+  assert.equal(sentToPeer[2].restart, true);
+  assert.equal(sentToPeer[2].iceTransportPolicy, "all");
+  assert.deepEqual(forceRefreshCalls, [false, true, true]);
+
+  host.handleHostState({ status: "connected", connectionPath: "relay" });
+  assert.equal(host.getStatus().connectionPath, "relay");
+  assert.match(statusHistory.at(-1).statusText, /chuyển tiếp/i);
+  host.handleHostState({ status: "reconnecting" });
+  assert.equal(host.getStatus().status, "connecting");
+  host.handleHostState({ status: "failed" });
+  assert.equal(host.getStatus().status, "error");
+  await host.stop();
+
+  // 6. Static host HTML checks for iceTransportPolicy, ICE listeners, and restartIce()
+  const hostHtml = fs.readFileSync(path.join(SRC_ROOT, "main", "remote-screen-host.html"), "utf8");
+  assert.match(hostHtml, /iceTransportPolicy/);
+  assert.match(hostHtml, /oniceconnectionstatechange/);
+  assert.match(hostHtml, /onconnectionstatechange/);
+  assert.match(hostHtml, /restartIce\s*\(/);
+});

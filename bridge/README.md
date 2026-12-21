@@ -14,6 +14,10 @@ Trạm điều phối Cloud Google + đồng bộ đa tài khoản trên Cloudfl
 3. **Secret (Encrypted):** **`GOOGLE_DESKTOP_CLIENT_SECRET`** = Client Secret của Desktop OAuth *(nếu Google Cloud OAuth Desktop Client của bạn yêu cầu secret khi đổi mã PKCE — giữ bí mật trên Cloudflare để người dùng app Windows đăng nhập 1 bấm mà không phải tự nhập)*.
 4. **Secret (Encrypted):** **`GEMINI_API_KEY`** = khóa Google AI Studio (tùy chọn nếu muốn chia sẻ trợ lý AI chung qua Worker, có rate limit 30 lượt/phút theo từng `user_id`; người dùng cũng có thể tự gắn khóa cá nhân trong Tùy chọn nâng cao).
 5. *(Tùy chọn)* **`GEMINI_MODEL_FAST`** (mặc định `gemini-2.5-flash`) và **`GEMINI_MODEL_DEEP`** (mặc định `gemini-2.5-pro`).
+6. *(Tùy chọn — WebRTC qua 4G/5G/WAN)* Secret cho endpoint `GET /api/remote/ice-servers`:
+   - Ưu tiên Cloudflare Calls TURN (tự cấp credential ngắn hạn `ttl: 3600` giây): **`TURN_TOKEN_ID`**, **`TURN_API_TOKEN`**.
+   - Dự phòng TURN tĩnh (nếu không dùng Cloudflare Calls): **`TURN_URL`**, **`TURN_USERNAME`**, **`TURN_CREDENTIAL`**.
+   - Nếu chưa đặt secret nào, endpoint vẫn trả về STUN mặc định kèm `turn_configured: false` (không lỗi 500).
 
 ---
 

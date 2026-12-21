@@ -6,6 +6,53 @@ const {
   isGoogleClientConfigured,
 } = require("../config/app-config");
 
+const DEFAULT_REMOTE_ICE_SERVERS = Object.freeze([
+  Object.freeze({ urls: "stun:stun.cloudflare.com:3478" }),
+  Object.freeze({ urls: "stun:stun.l.google.com:19302" }),
+]);
+const ICE_CACHE_SAFETY_MARGIN_MS = 60 * 1000;
+const ICE_CACHE_MAX_TTL_MS = 50 * 60 * 1000;
+const ICE_CACHE_FALLBACK_TTL_MS = 5 * 60 * 1000;
+
+function cloneIceServers(list) {
+  return (Array.isArray(list) ? list : []).map((entry) => {
+    const out = {
+      urls: Array.isArray(entry.urls) ? [...entry.urls] : entry.urls,
+    };
+    if (entry.username) out.username = entry.username;
+    if (entry.credential) out.credential = entry.credential;
+    return out;
+  });
+}
+
+function normalizeRemoteIceServers(raw) {
+  if (!Array.isArray(raw)) return null;
+  const out = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const rawUrls = Array.isArray(entry.urls)
+      ? entry.urls
+      : typeof entry.urls === "string"
+        ? [entry.urls]
+        : [];
+    const urls = rawUrls
+      .map((u) => (typeof u === "string" ? u.trim() : ""))
+      .filter(Boolean);
+    if (urls.length === 0) continue;
+    const normalized = {
+      urls: Array.isArray(entry.urls) ? urls : urls[0],
+    };
+    if (typeof entry.username === "string" && entry.username.trim()) {
+      normalized.username = entry.username.trim();
+    }
+    if (typeof entry.credential === "string" && entry.credential.trim()) {
+      normalized.credential = entry.credential.trim();
+    }
+    out.push(normalized);
+  }
+  return out.length > 0 ? out : null;
+}
+
 function toBase64Url(buffer) {
   return Buffer.from(buffer)
     .toString("base64")
@@ -34,6 +81,113 @@ class AuthSyncService {
     this.bridgeUrl = this._explicitBridgeUrl || BRIDGE_BASE_URL;
     this.fetchImpl = options.fetchImpl || fetch;
     this.oauthPopupRunner = options.oauthPopupRunner || null;
+    this.nowFn = options.nowFn || (() => Date.now());
+    this._iceServersCache = null;
+  }
+
+  clearRemoteIceServersCache() {
+    this._iceServersCache = null;
+  }
+
+  async fetchRemoteIceServers({ forceRefresh = false } = {}) {
+    const token = this.accountStore && typeof this.accountStore.getActiveSessionToken === "function"
+      ? this.accountStore.getActiveSessionToken()
+      : "";
+    if (!token) {
+      return {
+        ok: false,
+        iceServers: cloneIceServers(DEFAULT_REMOTE_ICE_SERVERS),
+        turnConfigured: false,
+        provider: "stun_fallback",
+        cached: false,
+        error: "not_signed_in",
+      };
+    }
+
+    const nowMs = this.nowFn();
+    if (
+      !forceRefresh &&
+      this._iceServersCache &&
+      this._iceServersCache.token === token &&
+      this._iceServersCache.expiresAtMs > nowMs
+    ) {
+      return {
+        ok: true,
+        iceServers: cloneIceServers(this._iceServersCache.iceServers),
+        turnConfigured: this._iceServersCache.turnConfigured,
+        provider: this._iceServersCache.provider,
+        cached: true,
+      };
+    }
+
+    try {
+      const res = await this.fetchImpl(`${this.getBridgeUrl()}/api/remote/ice-servers`, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res || !res.ok) {
+        return {
+          ok: false,
+          status: res ? res.status : 0,
+          iceServers: cloneIceServers(DEFAULT_REMOTE_ICE_SERVERS),
+          turnConfigured: false,
+          provider: "stun_fallback",
+          cached: false,
+        };
+      }
+      const json = await res.json().catch(() => null);
+      const iceServers = normalizeRemoteIceServers(json && json.iceServers);
+      if (!iceServers) {
+        return {
+          ok: false,
+          status: res.status,
+          iceServers: cloneIceServers(DEFAULT_REMOTE_ICE_SERVERS),
+          turnConfigured: false,
+          provider: "stun_fallback",
+          cached: false,
+        };
+      }
+
+      const rawTtlSec = Number(json && json.ttl_sec);
+      let cacheTtlMs = ICE_CACHE_FALLBACK_TTL_MS;
+      if (Number.isFinite(rawTtlSec) && rawTtlSec > 0) {
+        const rawMs = rawTtlSec * 1000;
+        cacheTtlMs = rawMs > ICE_CACHE_SAFETY_MARGIN_MS * 2
+          ? Math.min(ICE_CACHE_MAX_TTL_MS, rawMs - ICE_CACHE_SAFETY_MARGIN_MS)
+          : Math.max(1000, Math.floor(rawMs * 0.8));
+      }
+      const turnConfigured = Boolean(json && json.turn_configured);
+      const provider = typeof (json && json.provider) === "string" && json.provider.trim()
+        ? json.provider.trim()
+        : turnConfigured
+          ? "turn"
+          : "stun_only";
+
+      this._iceServersCache = {
+        token,
+        iceServers: cloneIceServers(iceServers),
+        turnConfigured,
+        provider,
+        expiresAtMs: nowMs + cacheTtlMs,
+      };
+      return {
+        ok: true,
+        iceServers: cloneIceServers(iceServers),
+        turnConfigured,
+        provider,
+        ttlSec: Number.isFinite(rawTtlSec) && rawTtlSec > 0 ? rawTtlSec : Math.round(cacheTtlMs / 1000),
+        cached: false,
+      };
+    } catch {
+      return {
+        ok: false,
+        status: 0,
+        iceServers: cloneIceServers(DEFAULT_REMOTE_ICE_SERVERS),
+        turnConfigured: false,
+        provider: "stun_fallback",
+        cached: false,
+      };
+    }
   }
 
   getBridgeUrl() {
@@ -467,6 +621,7 @@ class AuthSyncService {
   }
 
   async logoutActiveAccount() {
+    this.clearRemoteIceServersCache();
     const token = this.accountStore.getActiveSessionToken();
     const active = this.accountStore.getActiveAccount();
     if (!active) {
@@ -482,6 +637,7 @@ class AuthSyncService {
   }
 
   async deleteActiveAccount() {
+    this.clearRemoteIceServersCache();
     const token = this.accountStore.getActiveSessionToken();
     const active = this.accountStore.getActiveAccount();
     if (!active || !token) {
@@ -503,4 +659,5 @@ module.exports = {
   AuthSyncService,
   createPkcePair,
   formatMaskedTokenError,
+  DEFAULT_REMOTE_ICE_SERVERS,
 };

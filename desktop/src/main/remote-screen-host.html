@@ -16,14 +16,19 @@
         maxHeight: 720,
         maxFrameRate: 18,
         maxBitrateBps: 1800000,
-        iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
+        iceServers: [
+          { urls: "stun:stun.cloudflare.com:3478" },
+          { urls: "stun:stun.l.google.com:19302" },
+        ],
+        iceTransportPolicy: "all",
       };
       let pendingCandidates = [];
       let remoteDescriptionSet = false;
+      let iceRestartAttempted = false;
 
-      function report(status, detail = "") {
+      function report(status, detail = "", extra = {}) {
         if (window.pineRemoteHost && window.pineRemoteHost.reportState) {
-          window.pineRemoteHost.reportState({ status, detail, sessionId: activeSessionId });
+          window.pineRemoteHost.reportState({ status, detail, sessionId: activeSessionId, ...extra });
         }
       }
 
@@ -39,15 +44,112 @@
       function closePeerOnly() {
         pendingCandidates = [];
         remoteDescriptionSet = false;
+        iceRestartAttempted = false;
         if (peer) {
           try {
             peer.onicecandidate = null;
+            peer.oniceconnectionstatechange = null;
             peer.onconnectionstatechange = null;
             peer.close();
           } catch {
             // ignore
           }
           peer = null;
+        }
+      }
+
+      async function detectConnectionPath(pc) {
+        if (!pc || typeof pc.getStats !== "function") return "unknown";
+        try {
+          const stats = await pc.getStats();
+          let selectedPair = null;
+          const byId = new Map();
+          stats.forEach((entry) => {
+            if (entry && entry.id) byId.set(entry.id, entry);
+          });
+          stats.forEach((entry) => {
+            if (!selectedPair && entry && entry.type === "transport" && entry.selectedCandidatePairId) {
+              selectedPair = byId.get(entry.selectedCandidatePairId) || null;
+            }
+          });
+          if (!selectedPair) {
+            stats.forEach((entry) => {
+              if (
+                !selectedPair &&
+                entry &&
+                entry.type === "candidate-pair" &&
+                entry.state === "succeeded" &&
+                (entry.selected || entry.nominated)
+              ) {
+                selectedPair = entry;
+              }
+            });
+          }
+          if (!selectedPair) return "unknown";
+          const localCand = byId.get(selectedPair.localCandidateId);
+          const remoteCand = byId.get(selectedPair.remoteCandidateId);
+          if (
+            (localCand && localCand.candidateType === "relay") ||
+            (remoteCand && remoteCand.candidateType === "relay")
+          ) {
+            return "relay";
+          }
+          if (localCand || remoteCand) {
+            return "direct";
+          }
+          return "unknown";
+        } catch {
+          return "unknown";
+        }
+      }
+
+      async function triggerIceRestartOnce(sessionId) {
+        if (!peer || sessionId !== activeSessionId || iceRestartAttempted) return;
+        iceRestartAttempted = true;
+        report("reconnecting", "Mạng vừa gián đoạn, đang tự thử kết nối lại...");
+        try {
+          if (typeof peer.restartIce === "function") {
+            peer.restartIce();
+          }
+          const offer = await peer.createOffer({
+            iceRestart: true,
+            offerToReceiveVideo: false,
+            offerToReceiveAudio: false,
+          });
+          if (!peer || sessionId !== activeSessionId) return;
+          await peer.setLocalDescription(offer);
+          sendSignal("offer", { sdp: offer.sdp, type: offer.type, iceRestart: true }, sessionId);
+        } catch {
+          report("failed", "Kết nối bị gián đoạn — hãy bấm Kết nối lại.");
+        }
+      }
+
+      function handlePeerStateSnapshot(sessionId, sourceState) {
+        if (!peer || sessionId !== activeSessionId) return;
+        if (sourceState === "connected" || sourceState === "completed") {
+          iceRestartAttempted = false;
+          const activePeer = peer;
+          detectConnectionPath(activePeer).then((connectionPath) => {
+            if (!peer || sessionId !== activeSessionId) return;
+            const detail = connectionPath === "relay"
+              ? "Đã kết nối qua chuyển tiếp với điện thoại"
+              : connectionPath === "direct"
+                ? "Đã kết nối trực tiếp với điện thoại"
+                : "Đã kết nối điện thoại";
+            report("connected", detail, { connectionPath });
+          });
+        } else if (sourceState === "checking" || sourceState === "connecting" || sourceState === "new") {
+          report("connecting", "Đang thiết lập kết nối với điện thoại...");
+        } else if (sourceState === "disconnected") {
+          report("connecting", "Tín hiệu tạm gián đoạn, đang chờ khôi phục...");
+        } else if (sourceState === "failed") {
+          if (!iceRestartAttempted) {
+            triggerIceRestartOnce(sessionId);
+          } else {
+            report("failed", "Kết nối bị gián đoạn — hãy bấm Kết nối lại.");
+          }
+        } else if (sourceState === "closed") {
+          report("waiting", "Đang chờ điện thoại kết nối...");
         }
       }
 
@@ -87,14 +189,15 @@
         return mediaStream;
       }
 
-      async function createOfferForSession(sessionId, iceServersOverride) {
+      async function createOfferForSession(sessionId, iceServersOverride, iceTransportPolicyOverride) {
         closePeerOnly();
         activeSessionId = sessionId;
         const stream = await ensureScreenStream(activeConfig);
         const iceServers = Array.isArray(iceServersOverride) && iceServersOverride.length > 0
           ? iceServersOverride
           : activeConfig.iceServers;
-        peer = new RTCPeerConnection({ iceServers });
+        const iceTransportPolicy = iceTransportPolicyOverride || activeConfig.iceTransportPolicy || "all";
+        peer = new RTCPeerConnection({ iceServers, iceTransportPolicy });
 
         for (const track of stream.getVideoTracks()) {
           const sender = peer.addTrack(track, stream);
@@ -116,12 +219,13 @@
             sendSignal("ice", { candidate: ev.candidate.toJSON ? ev.candidate.toJSON() : ev.candidate }, sessionId);
           }
         };
+        peer.oniceconnectionstatechange = () => {
+          if (!peer) return;
+          handlePeerStateSnapshot(sessionId, peer.iceConnectionState);
+        };
         peer.onconnectionstatechange = () => {
           if (!peer) return;
-          const st = peer.connectionState;
-          if (st === "connected") report("connected", "Đã kết nối điện thoại");
-          else if (st === "connecting" || st === "new") report("connecting", "Đang kết nối điện thoại...");
-          else if (st === "disconnected" || st === "failed" || st === "closed") report("waiting", "Đang chờ điện thoại...");
+          handlePeerStateSnapshot(sessionId, peer.connectionState);
         };
 
         const offer = await peer.createOffer({ offerToReceiveVideo: false, offerToReceiveAudio: false });
@@ -163,11 +267,34 @@
           try {
             if (!cmd || !cmd.type) return;
             if (cmd.type === "start") {
-              activeConfig = { ...activeConfig, ...cmd };
+              activeConfig = { ...activeConfig, ...cmd, iceTransportPolicy: cmd.iceTransportPolicy || "all" };
               await ensureScreenStream(activeConfig);
               report("waiting", "Đang chờ điện thoại kết nối...");
+            } else if (cmd.type === "update_ice_servers") {
+              if (Array.isArray(cmd.iceServers) && cmd.iceServers.length > 0) {
+                activeConfig.iceServers = cmd.iceServers;
+              }
+              activeConfig.iceTransportPolicy = cmd.iceTransportPolicy || "all";
+              if (cmd.restart && peer && activeSessionId) {
+                try {
+                  if (typeof peer.setConfiguration === "function") {
+                    peer.setConfiguration({
+                      iceServers: activeConfig.iceServers,
+                      iceTransportPolicy: activeConfig.iceTransportPolicy,
+                    });
+                  }
+                } catch {
+                  // Continue with iceRestart offer even if setConfiguration fails on current peer state
+                }
+                iceRestartAttempted = false;
+                await triggerIceRestartOnce(activeSessionId);
+              }
             } else if (cmd.type === "request_offer") {
-              await createOfferForSession(cmd.session_id, cmd.payload && cmd.payload.iceServers);
+              await createOfferForSession(
+                cmd.session_id,
+                cmd.payload && cmd.payload.iceServers,
+                cmd.payload && cmd.payload.iceTransportPolicy
+              );
             } else if (cmd.type === "answer") {
               await handleRemoteAnswer(cmd.session_id, cmd.payload);
             } else if (cmd.type === "ice") {
