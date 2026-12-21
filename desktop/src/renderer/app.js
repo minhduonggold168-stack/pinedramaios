@@ -1126,9 +1126,23 @@
     }
   }
 
-  function handleAiResultPayload(res) {
+  function handleAiResultPayload(res, opts = {}) {
     if (!res) return;
     if (res.spotlightResults) {
+      if (opts.fromChatDrawer && !res.allowSpotlightFromDrawer) {
+        const msg =
+          res.text ||
+          "Mình là Trợ lý trò chuyện — nếu bạn muốn tìm video/nhạc, hãy nói rõ ví dụ: \"tìm video ... trên YouTube\".";
+        appendChatMessage({
+          role: "assistant",
+          kind: "chat",
+          sourceLabel: "Trên máy",
+          text: msg,
+        });
+        setDrawerContent(msg);
+        openDrawer("Trả lời từ Trợ lý");
+        return;
+      }
       renderSpotlight(res.spotlightResults);
       return;
     }
@@ -1769,6 +1783,13 @@
       const inp = $("drawerFollowupInput");
       const q = inp.value.trim();
       if (!q || state.aiBusy) return;
+      const history = state.chatMessages
+        .filter((m) => (m.role === "user" || m.kind === "chat") && m.text)
+        .slice(-8)
+        .map((m) => ({
+          role: m.role === "user" ? "user" : "assistant",
+          content: String(m.text).slice(0, 1500),
+        }));
       inp.value = "";
       appendChatMessage({ role: "user", text: q });
       openDrawer();
@@ -1778,20 +1799,24 @@
           q,
           $("drawerResultText").value,
           $("drawerModeSelect").value,
-          state.chatBrainMode
+          state.chatBrainMode,
+          history
         );
         if (res && res.needsSetup) $("drawerSendGeminiWebBtn").classList.remove("hidden");
         if (res) {
-          handleAiResultPayload({ ...res, openDrawer: true });
+          handleAiResultPayload({ ...res, openDrawer: true }, { fromChatDrawer: true });
         }
       } catch (err) {
-        handleAiResultPayload({
-          ok: false,
-          openDrawer: true,
-          responseKind: "red_blocked",
-          sourceLabel: state.chatBrainMode === "cloud" ? "Trực tuyến" : "Trên máy",
-          text: err && err.message ? err.message : "Chưa xử lý được câu hỏi.",
-        });
+        handleAiResultPayload(
+          {
+            ok: false,
+            openDrawer: true,
+            responseKind: "red_blocked",
+            sourceLabel: state.chatBrainMode === "cloud" ? "Trực tuyến" : "Trên máy",
+            text: err && err.message ? err.message : "Chưa xử lý được câu hỏi.",
+          },
+          { fromChatDrawer: true }
+        );
       } finally {
         setAiBusyState(false);
       }

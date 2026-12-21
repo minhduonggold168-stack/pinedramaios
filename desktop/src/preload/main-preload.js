@@ -72,8 +72,8 @@ contextBridge.exposeInMainWorld("pineplay", {
   addAllowedWorkspace: () => ipcRenderer.invoke("settings:add-workspace"),
   removeAllowedWorkspace: (dirPath) => ipcRenderer.invoke("settings:remove-workspace", dirPath),
   summarizeActive: (mode) => ipcRenderer.invoke("ai:summarize-active", mode),
-  askFollowUp: (prompt, contextText, mode, chatBrainMode) =>
-    ipcRenderer.invoke("ai:followup", { prompt, contextText, mode, chatBrainMode }),
+  askFollowUp: (prompt, contextText, mode, chatBrainMode, history) =>
+    ipcRenderer.invoke("ai:followup", { prompt, contextText, mode, chatBrainMode, history }),
   triggerSnipScan: () => ipcRenderer.invoke("ai:snip-scan"),
   handoffToGeminiWeb: (promptText) => ipcRenderer.invoke("ai:handoff-gemini-web", promptText),
 

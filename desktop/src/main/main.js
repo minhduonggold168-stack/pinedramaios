@@ -1364,7 +1364,7 @@ function registerIpcHandlers() {
 
   ipcMain.handle("ai:summarize-active", (_ev, mode) => triggerSummarizeActive({ mode }));
 
-  ipcMain.handle("ai:followup", async (_ev, { prompt, contextText, mode, chatBrainMode }) => {
+  ipcMain.handle("ai:followup", async (_ev, { prompt, contextText, mode, chatBrainMode, history }) => {
     if (activeAiAbort) {
       try { activeAiAbort.abort(); } catch { /* ignore */ }
     }
@@ -1373,19 +1373,13 @@ function registerIpcHandlers() {
     const chosenBrain = chatBrainMode || accountStore.getPublicSettings().chatBrainMode || "auto";
     emitToShell("ai:progress", { busy: true, chatBrainMode: chosenBrain });
     try {
-      if (chosenBrain === "cloud") {
-        return await geminiClient.generate({
-          mode: mode || accountStore.getPublicSettings().aiMode || "fast",
-          prompt: contextText
-            ? `Ngữ cảnh trước đó:\n${String(contextText || "").slice(0, 4000)}\n\nCâu hỏi tiếp theo:\n${prompt}`
-            : String(prompt || ""),
-          onDelta: (_d, full) => emitToShell("ai:stream-delta", { text: full }),
-        });
-      }
       return await toolsRouter.handleInput({
         text: String(prompt || ""),
         activePlatform: currentRoute,
         triggerSource: "keyboard",
+        fromChatDrawer: true,
+        contextText: String(contextText || ""),
+        history: Array.isArray(history) ? history : [],
         mode: mode || accountStore.getPublicSettings().aiMode || "fast",
         chatBrainMode: chosenBrain,
         signal: abortCtrl.signal,

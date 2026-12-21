@@ -710,12 +710,13 @@ body.update-banner-open .ai-drawer { top: 82px; }
 }
 
 .drawer-header {
-  padding: 10px 12px;
+  padding: 8px 12px;
   border-bottom: 1px solid var(--border-subtle);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px 8px;
 }
 
 .drawer-title {
@@ -731,6 +732,8 @@ body.update-banner-open .ai-drawer { top: 82px; }
   border-radius: 999px;
   padding: 2px 8px;
   white-space: nowrap;
+  flex-shrink: 0;
+  max-width: 150px;
   overflow: hidden;
   text-overflow: ellipsis;
 }

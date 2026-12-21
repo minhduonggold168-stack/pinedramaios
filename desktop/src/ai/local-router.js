@@ -98,6 +98,27 @@ function detectLocalBrainStatus(models = [], ollamaAvailable = false) {
 
 const PC_ACTION_OR_CODE_RE =
   /\b(?:viet ham|viet code|tao ham|lap trinh|sua file|sua tep|doc file|doc tep|xoa file|xoa tep|mo file|liet ke|tim trong|git|commit|diff|status|powershell|python|script|thu muc|folder|clipboard|tat may|dong tab|clear cache|don ram|mo nhac|youtube music)\b/;
+const EXPLICIT_MEDIA_SEARCH_RE =
+  /\b(?:tim|tim kiem|search|kiem)\b.*\b(?:video|nhac|bai hat|clip|phim|shorts|youtube|ytb|tiktok|facebook|fb|discord|kenh|mv|karaoke)\b/;
+const PC_ACTION_REQUEST_RE =
+  /\b(?:sua|patch|doc|liet ke|xem file|xem tep|xoa|di chuyen|chuyen file|tao file|ghi file|git|commit|diff|status|checkout|restore|powershell|python|script|npm test|ollama ps|ram|vram|gpu|tien trinh|process|dong app|mo app|mo ung dung|thu muc|folder|clipboard|don ram|don bo nho|tat tieng|am luong|pip|cua so noi|tam dung|phat tiep|bai tiep|video tiep|che do nhe|tai video|studio|tom tat|boc tach)\b/;
+const FILE_PATH_LIKE_RE = /(?:[a-z]:\\|\/(?:users|home|projects|tmp|var|etc)\/|\.(?:js|ts|py|swift|json|md|txt|html|css|yml|yaml|sql)\b)/i;
+
+function isExplicitMediaSearchQuery(userText) {
+  const noAcc = stripAccents(userText);
+  if (!noAcc) return false;
+  return EXPLICIT_MEDIA_SEARCH_RE.test(noAcc);
+}
+
+function looksLikePcActionRequest(userText) {
+  const raw = String(userText || "").trim();
+  const noAcc = stripAccents(raw);
+  if (!noAcc) return false;
+  if (FILE_PATH_LIKE_RE.test(raw)) return true;
+  if (PC_ACTION_REQUEST_RE.test(noAcc)) return true;
+  if (isPureNegation(raw) && /\b(?:chay|xoa|sua|tao|ghi|mo|dong|tai|commit|don)\b/.test(noAcc)) return true;
+  return false;
+}
 const PURE_MATH_OR_BITRATE_RE =
   /\b(?:bitrate|mbps|kbps|gbps|dung luong\s+(?:video|dau ra|file|tep|xap xi|la)|kv\s*cache|doi don vi|quy doi|bao nhieu\s+(?:mb|gb|gib|mib|kb|byte|phut|giay))\b/;
 const PURE_ARITHMETIC_RE = /^[0-9+\-*/().%\s^]+$/;
@@ -937,11 +958,12 @@ class LocalRouter {
     return results;
   }
 
-  async chatLocalCodeMath(promptText, { signal = null, targetModel = "" } = {}) {
+  async chatLocalCodeMath(promptText, { signal = null, targetModel = "", history = [], contextText = "" } = {}) {
     const tags = await this.probeTags();
     const status = detectLocalBrainStatus(tags.models, tags.reachable);
-    const chosenModel = targetModel || status.proBrainModel || PRO_BRAIN_V2_MODEL;
-    if (!tags.reachable || (!targetModel && !status.hasProBrain)) {
+    const fallback8b = (Array.isArray(tags.models) ? tags.models : []).find((m) => isEightBillionModel(m)) || "";
+    const chosenModel = targetModel || status.proBrainModel || fallback8b || PRO_BRAIN_V2_MODEL;
+    if (!tags.reachable || (!targetModel && !status.hasProBrain && !fallback8b)) {
       return { ok: false, error: "Mô hình nâng cao trên máy hiện chưa sẵn sàng." };
     }
 
@@ -955,16 +977,33 @@ class LocalRouter {
     const timer = setTimeout(() => controller.abort(), Math.max(this.timeoutMs, 45000));
     const t0 = performance.now();
     try {
+      const messages = [
+        {
+          role: "system",
+          content:
+            "Bạn là Trợ lý PinePlay chạy trực tiếp trên máy tính. Hãy trò chuyện tự nhiên bằng tiếng Việt, lắng nghe, tiếp nhận và ghi nhớ thông tin người dùng cung cấp trong phiên trò chuyện để trả lời ngắn gọn, rõ ràng, hữu ích. Nếu có mã nguồn hãy bọc trong khối markdown.",
+        },
+      ];
+      const safeHistory = Array.isArray(history) ? history.slice(-8) : [];
+      for (const turn of safeHistory) {
+        if (!turn || typeof turn.content !== "string") continue;
+        const content = turn.content.trim().slice(0, 1500);
+        if (!content) continue;
+        messages.push({ role: turn.role === "assistant" ? "assistant" : "user", content });
+      }
+      const cleanCtx = String(contextText || "").trim().slice(0, 2000);
+      if (cleanCtx && safeHistory.length === 0) {
+        messages.push({ role: "system", content: `Ngữ cảnh hiện tại:\n${cleanCtx}` });
+      }
+      messages.push({ role: "user", content: String(promptText || "").trim() });
+
       const resp = await this.fetchImpl(`${baseUrl}/api/chat`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         signal: controller.signal,
         body: JSON.stringify({
           model: chosenModel,
-          messages: [
-            { role: "system", content: "Bạn là Trợ lý PinePlay chạy trực tiếp trên máy. Trả lời rõ ràng, ngắn gọn bằng tiếng Việt; nếu có code hãy bọc trong khối markdown." },
-            { role: "user", content: String(promptText || "").trim() },
-          ],
+          messages,
           stream: false,
           think: false,
           keep_alive: "2m",
@@ -1455,6 +1494,8 @@ module.exports = {
   loadRouterSystemV2Prompt,
   detectLocalBrainStatus,
   isPureMathOrBitrateQuery,
+  isExplicitMediaSearchQuery,
+  looksLikePcActionRequest,
   trySafeMathOrBitrateCalc,
   getDefaultLogDir,
   stripAccents,

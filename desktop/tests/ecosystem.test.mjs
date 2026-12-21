@@ -1021,3 +1021,165 @@ test("AuthSyncService & RemoteScreenHost load dynamic iceServers with TTL cache,
   assert.match(hostHtml, /onconnectionstatechange/);
   assert.match(hostHtml, /restartIce\s*\(/);
 });
+
+test("AI drawer chat routes greetings directly to conversational AI with history and never triggers Omnibox search", async () => {
+  const capturedBodies = [];
+  const proRouter = new LocalRouter({
+    skipLog: true,
+    getSettings: () => ({ allowedWorkspaces: ["D:\\Projects\\PinePlay"] }),
+    probeHardwareFn: async () => ({ platform: "win32", logicalCores: 12, totalRamMb: 16384, freeRamMb: 8000, vramTotalMb: 4096 }),
+    fetchImpl: async (url, init) => {
+      if (String(url).endsWith("/api/tags")) {
+        return new Response(JSON.stringify({ models: [{ name: "pineplay-brain-8b-v2:latest" }] }), { status: 200 });
+      }
+      capturedBodies.push(JSON.parse(String(init.body || "{}")));
+      return new Response(
+        JSON.stringify({ message: { content: "Chào bạn Minh! Mình đã ghi nhớ tên của bạn." } }),
+        { status: 200 }
+      );
+    },
+  });
+
+  let multiSearchCalls = 0;
+  const tools = new ToolsRouter({
+    accountStore: { getActiveAccount: () => null, putLocalSyncItem: () => {}, getCollectionItems: () => [] },
+    geminiClient: { hasAnyAiCredential: () => false },
+    localRouter: proRouter,
+    actions: {},
+  });
+  tools.runMultiSearch = async () => {
+    multiSearchCalls += 1;
+    return [{ platform: "youtube", title: "Should not trigger" }];
+  };
+
+  // 1. "hello" in local_pro mode goes directly to pineplay-brain-8b-v2 chat, never multiSearch
+  const helloRes = await tools.handleInput({
+    text: "hello",
+    fromChatDrawer: true,
+    chatBrainMode: "local_pro",
+    history: [{ role: "user", content: "Tôi tên Minh" }, { role: "assistant", content: "Chào Minh!" }],
+  });
+  assert.equal(multiSearchCalls, 0);
+  assert.equal(helloRes.ok, true);
+  assert.equal(helloRes.openDrawer, true);
+  assert.equal(helloRes.responseKind, "chat");
+  assert.equal(helloRes.sourceLabel, "Trên máy");
+  assert.equal(helloRes.spotlightResults, undefined);
+  assert.equal(capturedBodies.length, 1);
+  assert.equal(capturedBodies[0].model, "pineplay-brain-8b-v2:latest");
+  assert.equal(capturedBodies[0].messages.some((m) => m.content === "Tôi tên Minh"), true);
+
+  // 2. "chào bạn" in auto mode goes directly to local conversational AI, never multiSearch
+  const chaoRes = await tools.handleInput({
+    text: "chào bạn",
+    fromChatDrawer: true,
+    chatBrainMode: "auto",
+  });
+  assert.equal(multiSearchCalls, 0);
+  assert.equal(chaoRes.ok, true);
+  assert.equal(chaoRes.responseKind, "chat");
+  assert.equal(chaoRes.spotlightResults, undefined);
+
+  // 3. Without local models, "hello" from drawer falls back to Gemini Cloud or setup bubble (0 multiSearch)
+  const emptyRouter = new LocalRouter({
+    skipLog: true,
+    probeHardwareFn: async () => ({ platform: "win32", logicalCores: 8, totalRamMb: 8192, freeRamMb: 4000, vramTotalMb: 0 }),
+    fetchImpl: async () => new Response(JSON.stringify({ models: [] }), { status: 200 }),
+  });
+  let cloudCalls = 0;
+  const cloudTools = new ToolsRouter({
+    accountStore: { getActiveAccount: () => null, putLocalSyncItem: () => {}, getCollectionItems: () => [] },
+    geminiClient: {
+      hasAnyAiCredential: () => true,
+      generate: async () => {
+        cloudCalls += 1;
+        return { ok: true, text: "Xin chào! Mình đang lắng nghe bạn." };
+      },
+    },
+    localRouter: emptyRouter,
+    actions: {},
+  });
+  cloudTools.runMultiSearch = async () => {
+    multiSearchCalls += 1;
+    return [];
+  };
+  const fallbackCloudRes = await cloudTools.handleInput({ text: "hello", fromChatDrawer: true, chatBrainMode: "auto" });
+  assert.equal(multiSearchCalls, 0);
+  assert.equal(cloudCalls, 1);
+  assert.equal(fallbackCloudRes.sourceLabel, "Trực tuyến");
+  assert.equal(fallbackCloudRes.spotlightResults, undefined);
+
+  const offlineTools = new ToolsRouter({
+    accountStore: { getActiveAccount: () => null, putLocalSyncItem: () => {}, getCollectionItems: () => [] },
+    geminiClient: { hasAnyAiCredential: () => false },
+    localRouter: emptyRouter,
+    actions: {},
+  });
+  offlineTools.runMultiSearch = async () => {
+    multiSearchCalls += 1;
+    return [];
+  };
+  const offlineBubble = await offlineTools.handleInput({ text: "hello", fromChatDrawer: true, chatBrainMode: "auto" });
+  assert.equal(multiSearchCalls, 0);
+  assert.equal(offlineBubble.openDrawer, true);
+  assert.equal(offlineBubble.responseKind, "chat");
+  assert.equal(offlineBubble.spotlightResults, undefined);
+
+  // 4. Explicit media search still works when requested directly
+  const explicitSearchRes = await tools.handleInput({
+    text: "tìm video lofi trên youtube",
+    fromChatDrawer: true,
+    chatBrainMode: "auto",
+  });
+  assert.equal(multiSearchCalls, 1);
+  assert.equal(explicitSearchRes.allowSpotlightFromDrawer, true);
+  assert.ok(Array.isArray(explicitSearchRes.spotlightResults));
+
+  // 5. Red-tier block still fires from chat drawer
+  const redRes = await tools.handleInput({
+    text: "xóa C:\\Windows\\System32\\drivers",
+    fromChatDrawer: true,
+    chatBrainMode: "local_pro",
+  });
+  assert.equal(redRes.blocked, true);
+  assert.equal(redRes.responseKind, "red_blocked");
+
+  // 6. Guardrail 1 (read_before_edit) still works from chat drawer on file patch request
+  const rbeRouter = new LocalRouter({
+    skipLog: true,
+    getSettings: () => ({ allowedWorkspaces: ["D:\\Projects\\PinePlay"] }),
+    probeHardwareFn: async () => ({ platform: "win32", logicalCores: 12, totalRamMb: 16384, freeRamMb: 8000, vramTotalMb: 4096 }),
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/api/tags")) {
+        return new Response(JSON.stringify({ models: [{ name: "pineplay-brain-8b-v2:latest" }] }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({
+          message: {
+            content: JSON.stringify({
+              action: "fs_patch_file",
+              args: { path: "D:\\Projects\\PinePlay\\local-router.js", old_text: "timeout: 15000", new_text: "timeout: 45000" },
+              requires_confirm: true,
+            }),
+          },
+        }),
+        { status: 200 }
+      );
+    },
+  });
+  const rbeTools = new ToolsRouter({
+    accountStore: { getActiveAccount: () => null, putLocalSyncItem: () => {}, getCollectionItems: () => [] },
+    geminiClient: { hasAnyAiCredential: () => false },
+    localRouter: rbeRouter,
+    actions: {
+      executePcAction: async (action) => ({ ok: true, text: `ran ${action}` }),
+    },
+  });
+  const rbeRes = await rbeTools.handleInput({
+    text: "sửa timeout trong D:\\Projects\\PinePlay\\local-router.js thành 45000",
+    fromChatDrawer: true,
+    chatBrainMode: "local_pro",
+  });
+  assert.equal(rbeRes.actionName, "fs_read_file");
+  assert.equal(rbeRes.downgradedReason, "read_before_edit");
+});

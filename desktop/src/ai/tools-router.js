@@ -6,6 +6,8 @@ const {
   isContrastive,
   isCodeOrMathPrompt,
   isPureMathOrBitrateQuery,
+  isExplicitMediaSearchQuery,
+  looksLikePcActionRequest,
   trySafeMathOrBitrateCalc,
 } = require("./local-router");
 const { ALL_NEW_ACTIONS, YELLOW_ACTIONS, formatYellowConfirmDetails } = require("../main/pc-executor");
@@ -144,11 +146,122 @@ class ToolsRouter {
     return results;
   }
 
+  async _replyConversational({
+    text = "",
+    mode = "fast",
+    chatBrainMode = "auto",
+    history = [],
+    contextText = "",
+    signal = null,
+    onDelta = null,
+    triggerSource = "keyboard",
+  }) {
+    const cleanText = String(text || "").trim();
+    const safeHistory = Array.isArray(history) ? history.slice(-8) : [];
+    const historyBlock = safeHistory
+      .filter((t) => t && typeof t.content === "string" && t.content.trim())
+      .map((t) => `${t.role === "assistant" ? "Trợ lý" : "Người dùng"}: ${t.content.trim().slice(0, 1200)}`)
+      .join("\n");
+    const cloudPrompt = historyBlock
+      ? `Lịch sử trò chuyện:\n${historyBlock}\n\nNgười dùng: ${cleanText}`
+      : contextText
+        ? `Ngữ cảnh hiện tại:\n${String(contextText).slice(0, 3000)}\n\nNgười dùng: ${cleanText}`
+        : cleanText;
+
+    const callCloud = async () => {
+      const aiRes = await this.geminiClient.generate({
+        mode: mode === "deep" ? "deep" : "fast",
+        prompt: cloudPrompt,
+        systemInstruction:
+          "Bạn là Trợ lý PinePlay trực tuyến. Trò chuyện tự nhiên bằng tiếng Việt, lắng nghe và tiếp nhận thông tin người dùng cung cấp trong cuộc trò chuyện, trả lời ngắn gọn, rõ ràng, không dùng thuật ngữ kỹ thuật thừa.",
+        onDelta,
+      });
+      return {
+        ok: Boolean(aiRes.ok !== false),
+        openDrawer: true,
+        responseKind: "chat",
+        sourceLabel: "Trực tuyến",
+        route: "cloud_chat",
+        speakResponse: triggerSource === "voice",
+        needsSetup: Boolean(aiRes.needsSetup),
+        text: aiRes.text || "Chưa nhận được phản hồi trực tuyến.",
+      };
+    };
+
+    if (chatBrainMode === "cloud") {
+      if (this.geminiClient.hasAnyAiCredential()) {
+        return await callCloud();
+      }
+      return {
+        ok: false,
+        openDrawer: true,
+        responseKind: "chat",
+        sourceLabel: "Trực tuyến",
+        route: "cloud_unconfigured",
+        needsSetup: true,
+        rawExcerpt: cleanText,
+        text: "Bạn chưa đăng nhập Google đồng bộ hoặc chưa gắn khóa riêng. Hãy bấm mở Gemini Web để trò chuyện trực tuyến ngay.",
+      };
+    }
+
+    if (
+      this.localRouter &&
+      this.localRouter.enabled &&
+      (chatBrainMode === "local_pro" || chatBrainMode === "auto") &&
+      typeof this.localRouter.chatLocalCodeMath === "function"
+    ) {
+      const chatRes = await this.localRouter.chatLocalCodeMath(cleanText, {
+        signal,
+        history: safeHistory,
+        contextText,
+      });
+      if (chatRes && chatRes.ok) {
+        return {
+          ok: true,
+          openDrawer: true,
+          responseKind: "chat",
+          sourceLabel: "Trên máy",
+          route: "local_chat",
+          speakResponse: triggerSource === "voice",
+          text: chatRes.text,
+        };
+      }
+      if (chatRes && chatRes.aborted) {
+        return {
+          ok: false,
+          openDrawer: true,
+          responseKind: "chat",
+          sourceLabel: "Trên máy",
+          route: "cancelled",
+          text: "Đã dừng yêu cầu.",
+        };
+      }
+    }
+
+    if (this.geminiClient.hasAnyAiCredential()) {
+      return await callCloud();
+    }
+
+    return {
+      ok: false,
+      openDrawer: true,
+      responseKind: "chat",
+      sourceLabel: "Trên máy",
+      route: "chat_unavailable",
+      needsSetup: true,
+      rawExcerpt: cleanText,
+      text: "Trợ lý trên máy hiện chưa sẵn sàng. Hãy bật mô hình trên máy, đăng nhập Google để dùng chế độ Trực tuyến, hoặc bấm mở Gemini Web nhé.",
+    };
+  }
+
   async handleInput({
     text = "",
     audio = null,
     activePlatform = "youtube",
     triggerSource = "keyboard",
+    fromChatDrawer = false,
+    contextText = "",
+    history = [],
     sourceDevice = "pc",
     mode = "fast",
     chatBrainMode = "auto",
@@ -215,8 +328,20 @@ class ToolsRouter {
       });
     }
 
-    // Explicit Cloud mode -> Gemini Cloud (via pineplay-bridge or personal key)
+    // Explicit Cloud mode -> Gemini Cloud (conversational, never hijacked by Omnibox search)
     if (chosenBrainMode === "cloud" && trimmedText) {
+      if (fromChatDrawer) {
+        return this._replyConversational({
+          text: trimmedText,
+          mode,
+          chatBrainMode: "cloud",
+          history,
+          contextText,
+          signal,
+          onDelta,
+          triggerSource,
+        });
+      }
       if (this.geminiClient.hasAnyAiCredential()) {
         const aiRes = await this.geminiClient.generate({
           mode: mode === "deep" ? "deep" : "fast",
@@ -293,6 +418,97 @@ class ToolsRouter {
         rawExcerpt: trimmedText,
         text: `Câu hỏi tính toán nhiều bước nên được xử lý trực tuyến để tránh sai số.\n\nGợi ý hỏi Gemini Web:\n${trimmedText}`,
       };
+    }
+
+    // Strict chat drawer isolation: NEVER fall through to Omnibox multiSearch unless user explicitly asks to search media
+    if (fromChatDrawer && trimmedText) {
+      const explicitMediaSearch = isExplicitMediaSearchQuery(trimmedText);
+      const localCmd = !contrastive ? parseLocalCommand(trimmedText, activePlatform) : null;
+      if (localCmd && localCmd.blockedBySafety) {
+        return this.executeLocalResult(localCmd, {
+          triggerSource,
+          activePlatform,
+          mode,
+          onDelta,
+          sourceDevice,
+          originalText: trimmedText,
+        });
+      }
+      if (explicitMediaSearch && localCmd && localCmd.tool === "multiSearch") {
+        const res = await this.executeLocalResult(localCmd, {
+          triggerSource,
+          activePlatform,
+          mode,
+          onDelta,
+          sourceDevice,
+          originalText: trimmedText,
+        });
+        return { ...res, allowSpotlightFromDrawer: true };
+      }
+      if (localCmd && localCmd.tool !== "multiSearch") {
+        return this.executeLocalResult(localCmd, {
+          triggerSource,
+          activePlatform,
+          mode,
+          onDelta,
+          sourceDevice,
+          originalText: trimmedText,
+        });
+      }
+      if (hasLocalRouter && pre.decision) {
+        const routed = await this.localRouter.route(trimmedText, {
+          sessionId: activePlatform || null,
+          sourceApp: sourceDevice === "mobile" ? "pineplay-ios" : "pineplay-desktop",
+          sourceDevice,
+          chatBrainMode: chosenBrainMode,
+          signal,
+          extra: { activePlatform, triggerSource, mode, chatBrainMode: chosenBrainMode },
+        });
+        const gateRes = await this.executeLocalRouterDecision(routed.decision, routed.meta, {
+          triggerSource,
+          activePlatform,
+          mode,
+          chatBrainMode: chosenBrainMode,
+          signal,
+          onDelta,
+          sourceDevice,
+          originalText: trimmedText,
+        });
+        if (gateRes) return gateRes;
+      }
+      if (hasLocalRouter && (looksLikePcActionRequest(trimmedText) || contrastive)) {
+        const routed = await this.localRouter.route(trimmedText, {
+          sessionId: activePlatform || null,
+          sourceApp: sourceDevice === "mobile" ? "pineplay-ios" : "pineplay-desktop",
+          sourceDevice,
+          chatBrainMode: chosenBrainMode,
+          signal,
+          extra: { activePlatform, triggerSource, mode, chatBrainMode: chosenBrainMode },
+        });
+        if (routed.decision && routed.decision.action !== "clarify") {
+          const actionRes = await this.executeLocalRouterDecision(routed.decision, routed.meta, {
+            triggerSource,
+            activePlatform,
+            mode,
+            chatBrainMode: chosenBrainMode,
+            signal,
+            onDelta,
+            sourceDevice,
+            originalText: trimmedText,
+          });
+          if (actionRes) return actionRes;
+        }
+      }
+      return this._replyConversational({
+        text: trimmedText,
+        mode,
+        chatBrainMode: chosenBrainMode,
+        history,
+        contextText,
+        signal,
+        onDelta,
+        triggerSource,
+      });
     }
 
     if (hasLocalRouter && pre.decision) {
