@@ -163,6 +163,7 @@ struct PineAssistantSheet: View {
     @State private var replyText = ""
     @State private var isThinking = false
     @State private var feedbackSent: String? = nil
+    @State private var showRemotePCControl = false
 
     var body: some View {
         NavigationStack {
@@ -203,6 +204,19 @@ struct PineAssistantSheet: View {
                     .background(PineTheme.surface, in: RoundedRectangle(cornerRadius: 10))
                     .padding(.horizontal)
                 }
+
+                Button {
+                    PineHaptics.light()
+                    showRemotePCControl = true
+                } label: {
+                    Label("Điều khiển PC (Xem màn hình)", systemImage: "display")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                }
+                .buttonStyle(.bordered)
+                .tint(PineTheme.lavenderButton)
+                .padding(.horizontal)
 
                 ForEach(vault.pendingRemoteCommands) { cmd in
                     VStack(alignment: .leading, spacing: 8) {
@@ -339,6 +353,9 @@ struct PineAssistantSheet: View {
         .task {
             await vault.fetchPCStatus()
             await vault.fetchPendingRemoteCommands()
+        }
+        .fullScreenCover(isPresented: $showRemotePCControl) {
+            RemotePCControlView(vault: vault)
         }
     }
 

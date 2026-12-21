@@ -53,6 +53,60 @@ class AuthSyncService {
     return Boolean(settings.mobilePairingEnabled && settings.cloudSyncEnabled);
   }
 
+  hasActiveSession() {
+    return Boolean(this.accountStore && typeof this.accountStore.getActiveSessionToken === "function" && this.accountStore.getActiveSessionToken());
+  }
+
+  async fetchPendingRemoteCommandsV2() {
+    const token = this.accountStore.getActiveSessionToken();
+    if (!token) return [];
+    const res = await this.fetchImpl(`${this.getBridgeUrl()}/api/remote/pending`, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res || !res.ok) return [];
+    const json = await res.json().catch(() => null);
+    return Array.isArray(json?.commands) ? json.commands : [];
+  }
+
+  async ackRemoteCommand(payload = {}) {
+    const token = this.accountStore.getActiveSessionToken();
+    if (!token || !payload.command_id) return { ok: false, skipped: true };
+    const res = await this.fetchImpl(`${this.getBridgeUrl()}/api/remote/ack`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify(payload),
+    });
+    const json = await res.json().catch(() => null);
+    return { ok: Boolean(res && res.ok), status: res ? res.status : 0, command: json ? json.command : null };
+  }
+
+  async postRemoteSignal(payload = {}) {
+    const token = this.accountStore.getActiveSessionToken();
+    if (!token || !payload.kind || !payload.session_id) return { ok: false, skipped: true };
+    const res = await this.fetchImpl(`${this.getBridgeUrl()}/api/remote/signal`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify(payload),
+    });
+    const json = await res.json().catch(() => null);
+    return { ok: Boolean(res && res.ok), status: res ? res.status : 0, data: json };
+  }
+
+  async pollRemoteSignals({ target = "pc", sessionId = "", consume = true } = {}) {
+    const token = this.accountStore.getActiveSessionToken();
+    if (!token) return [];
+    const qs = new URLSearchParams({ target, consume: consume ? "1" : "0" });
+    if (sessionId) qs.set("session_id", sessionId);
+    const res = await this.fetchImpl(`${this.getBridgeUrl()}/api/remote/signal?${qs.toString()}`, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res || !res.ok) return [];
+    const json = await res.json().catch(() => null);
+    return Array.isArray(json?.signals) ? json.signals : [];
+  }
+
   async publishDeviceStatus(profile = {}) {
     if (!this.isCloudSyncOptIn()) return { ok: false, skipped: true, reason: "cloud_sync_disabled" };
     const token = this.accountStore.getActiveSessionToken();

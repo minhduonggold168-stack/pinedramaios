@@ -875,6 +875,18 @@ body.update-banner-open .ai-drawer { top: 82px; }
   white-space: nowrap;
 }
 
+.drawer-remote-btn.active {
+  color: #86efac;
+  border-color: rgba(34, 197, 94, 0.45);
+  background: rgba(34, 197, 94, 0.12);
+}
+
+.drawer-remote-btn.waiting {
+  color: #fde68a;
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.12);
+}
+
 .drawer-busy-bar {
   display: flex;
   align-items: center;

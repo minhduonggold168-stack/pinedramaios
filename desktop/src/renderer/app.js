@@ -33,6 +33,7 @@
     aiBusy: false,
     chatMessages: [],
     activeChatStreamIndex: -1,
+    remoteScreen: { enabled: false, status: "off", statusText: "Đang tắt" },
     hwProfile: null,
     modelStatus: null,
     recorder: null,
@@ -146,6 +147,57 @@
       syncBrainModeControls();
     } catch {
       syncBrainModeControls();
+    }
+  }
+
+  function renderRemoteScreenStatus(nextStatus) {
+    if (nextStatus && typeof nextStatus === "object") {
+      state.remoteScreen = nextStatus;
+    }
+    const rs = state.remoteScreen || { enabled: false, status: "off", statusText: "Đang tắt" };
+    const toggle = $("setRemoteScreenToggle");
+    const statusEl = $("remoteScreenStatusText");
+    const drawerBtn = $("drawerRemoteScreenBtn");
+    if (toggle) toggle.checked = Boolean(rs.enabled);
+    if (statusEl) {
+      statusEl.textContent = rs.enabled
+        ? rs.statusText || "Đang chờ điện thoại kết nối..."
+        : rs.status === "error" && rs.statusText
+          ? rs.statusText
+          : "Đang tắt — bật khi bạn muốn xem màn hình từ iPhone.";
+    }
+    if (drawerBtn) {
+      drawerBtn.classList.remove("active", "waiting");
+      if (!rs.enabled) {
+        drawerBtn.textContent = "Màn hình từ xa: Tắt";
+      } else if (rs.status === "connected") {
+        drawerBtn.classList.add("active");
+        drawerBtn.textContent = "Đã kết nối ĐT";
+      } else {
+        drawerBtn.classList.add("waiting");
+        drawerBtn.textContent = "Chờ điện thoại...";
+      }
+    }
+  }
+
+  async function refreshRemoteScreenStatus() {
+    if (!window.pineplay || typeof window.pineplay.getRemoteScreenStatus !== "function") return;
+    try {
+      const rs = await window.pineplay.getRemoteScreenStatus();
+      renderRemoteScreenStatus(rs);
+    } catch {
+      renderRemoteScreenStatus();
+    }
+  }
+
+  async function setRemoteScreenEnabled(enabled) {
+    if (!window.pineplay || typeof window.pineplay.setRemoteScreenEnabled !== "function") return;
+    const res = await window.pineplay.setRemoteScreenEnabled(Boolean(enabled));
+    renderRemoteScreenStatus(res);
+    if (res && res.ok === false && res.error) {
+      showToast(res.error);
+    } else {
+      showToast(enabled ? "Đã bật chia sẻ màn hình cho điện thoại." : "Đã tắt chia sẻ màn hình.");
     }
   }
 
@@ -773,6 +825,7 @@
       await refreshStorageStats();
       await refreshAiHardwareAndModelStatus();
       await refreshBrainStatus();
+      await refreshRemoteScreenStatus();
     }
   }
 
@@ -1652,6 +1705,16 @@
         }
       });
     }
+    if ($("drawerRemoteScreenBtn")) {
+      $("drawerRemoteScreenBtn").addEventListener("click", async () => {
+        await setRemoteScreenEnabled(!(state.remoteScreen && state.remoteScreen.enabled));
+      });
+    }
+    if ($("setRemoteScreenToggle")) {
+      $("setRemoteScreenToggle").addEventListener("change", async (e) => {
+        await setRemoteScreenEnabled(Boolean(e.target.checked));
+      });
+    }
     $("pinDrawerBtn").addEventListener("click", () => {
       state.drawerPinned = !state.drawerPinned;
       $("pinDrawerBtn").style.opacity = state.drawerPinned ? "1" : "0.6";
@@ -2166,6 +2229,10 @@
       }
     });
 
+    window.pineplay.onEvent("remote-screen:status-changed", (rs) => {
+      renderRemoteScreenStatus(rs);
+    });
+
     window.pineplay.onEvent("ai:stream-delta", (p) => {
       if (p && p.text) {
         if (state.activeChatStreamIndex >= 0 && state.chatMessages[state.activeChatStreamIndex]) {
@@ -2239,6 +2306,7 @@
       setDrawerContent("");
       syncRouterDrawerBars();
       refreshBrainStatus();
+      refreshRemoteScreenStatus();
       updateSidebarNavActive();
       syncOverlayToMain();
       renderAccountHeaderAndList();

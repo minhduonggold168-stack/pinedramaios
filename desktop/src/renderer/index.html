@@ -365,6 +365,13 @@
             <button id="setLogoutBtn">Đăng xuất</button>
             <button id="setDeleteAccBtn" class="danger">Xóa tài khoản & dữ liệu</button>
           </div>
+          <div class="row-between" style="margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border-subtle);">
+            <div>
+              <strong>Chia sẻ màn hình cho điện thoại</strong>
+              <div id="remoteScreenStatusText" class="muted">Đang tắt — bật khi bạn muốn xem màn hình từ iPhone.</div>
+            </div>
+            <label class="switch"><input id="setRemoteScreenToggle" type="checkbox" /><span class="slider"></span></label>
+          </div>
         </div>
 
         <div class="card">
@@ -578,6 +585,7 @@
         <option value="local_pro">Nâng cao trên máy</option>
         <option value="cloud">Trực tuyến</option>
       </select>
+      <button id="drawerRemoteScreenBtn" class="drawer-remote-btn" title="Bật hoặc tắt chia sẻ màn hình cho điện thoại">Màn hình từ xa: Tắt</button>
       <button id="drawerFreeMemBtn" title="Giải phóng bộ nhớ mô hình trên máy">Dọn RAM</button>
     </div>
     <div id="drawerConfirmBar" class="drawer-confirm-bar hidden">

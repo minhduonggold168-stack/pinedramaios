@@ -103,6 +103,242 @@ const SYNC_MAX_ITEM_BYTES = 32 * 1024;
 const AI_MAX_BODY_BYTES = 4 * 1024 * 1024;
 const AI_RATE_LIMIT_MAX = 30;
 const AI_RATE_LIMIT_WINDOW_MS = 60 * 1000;
+const SIGNAL_TTL_MS = 60 * 1000;
+const SIGNAL_MAX_BODY_BYTES = 16 * 1024;
+const SIGNAL_FALLBACK_COLLECTION = "_webrtc_signal";
+const ALLOWED_SIGNAL_KINDS = new Set(["offer", "answer", "ice", "request_offer", "hangup", "pc_ready"]);
+const ALLOWED_SIGNAL_ENDPOINTS = new Set(["pc", "mobile"]);
+const ALLOWED_ACK_STATUSES = new Set(["done", "pending_confirm", "blocked", "cancelled", "error"]);
+const MEDIA_FRAME_FORBIDDEN_RE = /data:(?:image|video)\//i;
+
+function isNoSuchTableError(err) {
+  return /no such table/i.test(String((err && err.message) || err || ""));
+}
+
+function parseJsonSafe(raw, fallback = {}) {
+  try {
+    const parsed = JSON.parse(raw || "{}");
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function serializeRemoteCommandArgs(baseArgs, meta = {}) {
+  const cleanArgs = baseArgs && typeof baseArgs === "object" && !Array.isArray(baseArgs) ? { ...baseArgs } : {};
+  const envelope = {
+    args: cleanArgs,
+    _meta: {
+      user_text: meta.user_text ? String(meta.user_text).slice(0, 600) : "",
+      chat_brain_mode: meta.chat_brain_mode ? String(meta.chat_brain_mode) : "auto",
+      resolved_action: meta.resolved_action ? String(meta.resolved_action) : "",
+      pending_action: meta.pending_action && typeof meta.pending_action === "object" ? meta.pending_action : null,
+      confirm_details: meta.confirm_details ? String(meta.confirm_details).slice(0, 4000) : "",
+      source_label: meta.source_label ? String(meta.source_label).slice(0, 80) : "",
+      downgraded_reason: meta.downgraded_reason ? String(meta.downgraded_reason).slice(0, 80) : null,
+      approved_by: meta.approved_by ? String(meta.approved_by).slice(0, 32) : null,
+    },
+  };
+  return JSON.stringify(envelope);
+}
+
+function formatRemoteCommandRow(row) {
+  if (!row) return null;
+  const parsed = parseJsonSafe(row.args_json, {});
+  const hasWrapped = Object.prototype.hasOwnProperty.call(parsed, "_meta") && Object.prototype.hasOwnProperty.call(parsed, "args");
+  const args = hasWrapped && parsed.args && typeof parsed.args === "object" && !Array.isArray(parsed.args) ? parsed.args : parsed;
+  const meta = hasWrapped && parsed._meta && typeof parsed._meta === "object" ? parsed._meta : {};
+  return {
+    command_id: row.command_id,
+    user_id: row.user_id,
+    schema_version: Number(row.schema_version || CONTRACT_SCHEMA_VERSION),
+    source_device: row.source_device || "mobile",
+    action: row.action,
+    args,
+    risk_tier: row.risk_tier || "green",
+    requires_confirm: Boolean(row.requires_confirm),
+    status: row.status || "queued",
+    result_text: row.result_text ?? null,
+    user_text: meta.user_text || "",
+    chat_brain_mode: meta.chat_brain_mode || "auto",
+    resolved_action: meta.resolved_action || "",
+    pending_action: meta.pending_action || null,
+    confirm_details: meta.confirm_details || "",
+    source_label: meta.source_label || "",
+    downgraded_reason: meta.downgraded_reason || null,
+    approved_by: meta.approved_by || null,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
+
+async function purgeExpiredSignals(env, nowMs) {
+  try {
+    await env.DB.prepare("DELETE FROM remote_webrtc_signals WHERE expires_at <= ?1").bind(nowMs).run();
+    return "table";
+  } catch (err) {
+    if (!isNoSuchTableError(err)) throw err;
+    return "fallback";
+  }
+}
+
+async function deleteSessionSignals(env, userId, sessionId, storeMode) {
+  if (storeMode === "table") {
+    await env.DB.prepare("DELETE FROM remote_webrtc_signals WHERE user_id = ?1 AND session_id = ?2")
+      .bind(userId, sessionId)
+      .run();
+    return;
+  }
+  const existing = await env.DB.prepare(
+    "SELECT collection, item_id, payload_json, updated_at, deleted FROM user_sync_items WHERE user_id = ?1 AND collection = ?2 ORDER BY updated_at ASC LIMIT 500"
+  )
+    .bind(userId, SIGNAL_FALLBACK_COLLECTION)
+    .all();
+  for (const row of (existing && existing.results) || []) {
+    if (row.deleted) continue;
+    const p = parseJsonSafe(row.payload_json, {});
+    if (p.session_id === sessionId) {
+      await env.DB.prepare(
+        "INSERT INTO user_sync_items (user_id, collection, item_id, payload_json, updated_at, deleted) " +
+          "VALUES (?1, ?2, ?3, ?4, ?5, ?6) " +
+          "ON CONFLICT(user_id, collection, item_id) DO UPDATE SET " +
+          "payload_json = excluded.payload_json, updated_at = excluded.updated_at, deleted = excluded.deleted"
+      )
+        .bind(userId, SIGNAL_FALLBACK_COLLECTION, row.item_id, "{}", new Date().toISOString(), 1)
+        .run();
+    }
+  }
+}
+
+async function insertSignalRecord(env, rec, storeMode) {
+  if (storeMode === "table") {
+    await env.DB.prepare(
+      "INSERT INTO remote_webrtc_signals (signal_id, user_id, session_id, sender, target, kind, payload_json, expires_at, created_at) " +
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
+    )
+      .bind(
+        rec.signal_id,
+        rec.user_id,
+        rec.session_id,
+        rec.sender,
+        rec.target,
+        rec.kind,
+        rec.payload_json,
+        rec.expires_at,
+        rec.created_at
+      )
+      .run();
+    return;
+  }
+  await env.DB.prepare(
+    "INSERT INTO user_sync_items (user_id, collection, item_id, payload_json, updated_at, deleted) " +
+      "VALUES (?1, ?2, ?3, ?4, ?5, ?6) " +
+      "ON CONFLICT(user_id, collection, item_id) DO UPDATE SET " +
+      "payload_json = excluded.payload_json, updated_at = excluded.updated_at, deleted = excluded.deleted"
+  )
+    .bind(
+      rec.user_id,
+      SIGNAL_FALLBACK_COLLECTION,
+      rec.signal_id,
+      JSON.stringify({
+        signal_id: rec.signal_id,
+        session_id: rec.session_id,
+        sender: rec.sender,
+        target: rec.target,
+        kind: rec.kind,
+        payload: parseJsonSafe(rec.payload_json, {}),
+        expires_at: rec.expires_at,
+        created_at: rec.created_at,
+      }),
+      rec.created_at,
+      0
+    )
+    .run();
+}
+
+async function fetchSignalRecords(env, { userId, target, sessionId, nowMs, consume, storeMode }) {
+  if (storeMode === "table") {
+    const queryRes = sessionId
+      ? await env.DB.prepare(
+          "SELECT signal_id, user_id, session_id, sender, target, kind, payload_json, expires_at, created_at " +
+            "FROM remote_webrtc_signals WHERE user_id = ?1 AND target = ?2 AND session_id = ?3 AND expires_at > ?4 " +
+            "ORDER BY created_at ASC LIMIT 50"
+        )
+          .bind(userId, target, sessionId, nowMs)
+          .all()
+      : await env.DB.prepare(
+          "SELECT signal_id, user_id, session_id, sender, target, kind, payload_json, expires_at, created_at " +
+            "FROM remote_webrtc_signals WHERE user_id = ?1 AND target = ?2 AND expires_at > ?3 " +
+            "ORDER BY created_at ASC LIMIT 50"
+        )
+          .bind(userId, target, nowMs)
+          .all();
+    const rows = (queryRes && queryRes.results) || [];
+    if (consume && rows.length > 0) {
+      for (const row of rows) {
+        await env.DB.prepare("DELETE FROM remote_webrtc_signals WHERE signal_id = ?1 AND user_id = ?2")
+          .bind(row.signal_id, userId)
+          .run();
+      }
+    }
+    return rows.map((row) => ({
+      signal_id: row.signal_id,
+      session_id: row.session_id,
+      sender: row.sender,
+      target: row.target,
+      kind: row.kind,
+      payload: parseJsonSafe(row.payload_json, {}),
+      expires_at: Number(row.expires_at),
+      created_at: row.created_at,
+    }));
+  }
+
+  const listRes = await env.DB.prepare(
+    "SELECT collection, item_id, payload_json, updated_at, deleted FROM user_sync_items WHERE user_id = ?1 AND collection = ?2 ORDER BY updated_at ASC LIMIT 500"
+  )
+    .bind(userId, SIGNAL_FALLBACK_COLLECTION)
+    .all();
+  const out = [];
+  for (const row of (listRes && listRes.results) || []) {
+    if (row.deleted) continue;
+    const item = parseJsonSafe(row.payload_json, {});
+    if (!Number.isFinite(Number(item.expires_at)) || Number(item.expires_at) <= nowMs) {
+      await env.DB.prepare(
+        "INSERT INTO user_sync_items (user_id, collection, item_id, payload_json, updated_at, deleted) " +
+          "VALUES (?1, ?2, ?3, ?4, ?5, ?6) " +
+          "ON CONFLICT(user_id, collection, item_id) DO UPDATE SET " +
+          "payload_json = excluded.payload_json, updated_at = excluded.updated_at, deleted = excluded.deleted"
+      )
+        .bind(userId, SIGNAL_FALLBACK_COLLECTION, row.item_id, "{}", new Date(nowMs).toISOString(), 1)
+        .run();
+      continue;
+    }
+    if (item.target !== target) continue;
+    if (sessionId && item.session_id !== sessionId) continue;
+    out.push({
+      signal_id: item.signal_id || row.item_id,
+      session_id: item.session_id || "",
+      sender: item.sender || "",
+      target: item.target || target,
+      kind: item.kind || "",
+      payload: item.payload && typeof item.payload === "object" ? item.payload : {},
+      expires_at: Number(item.expires_at),
+      created_at: item.created_at || row.updated_at,
+    });
+    if (consume) {
+      await env.DB.prepare(
+        "INSERT INTO user_sync_items (user_id, collection, item_id, payload_json, updated_at, deleted) " +
+          "VALUES (?1, ?2, ?3, ?4, ?5, ?6) " +
+          "ON CONFLICT(user_id, collection, item_id) DO UPDATE SET " +
+          "payload_json = excluded.payload_json, updated_at = excluded.updated_at, deleted = excluded.deleted"
+      )
+        .bind(userId, SIGNAL_FALLBACK_COLLECTION, row.item_id, "{}", new Date(nowMs).toISOString(), 1)
+        .run();
+    }
+    if (out.length >= 50) break;
+  }
+  return out;
+}
 
 let jwksCache = { keys: [], expiresAt: 0 };
 const aiRateLimitState = new Map();
@@ -859,6 +1095,16 @@ export async function handleRequest(request, env = {}, options = {}) {
       env.DB.prepare("DELETE FROM user_sync_items WHERE user_id = ?1").bind(session.userId),
       env.DB.prepare("DELETE FROM users WHERE id = ?1").bind(session.userId),
     ]);
+    try {
+      await env.DB.prepare("DELETE FROM remote_device_commands WHERE user_id = ?1").bind(session.userId).run();
+    } catch {
+      // Ignore if optional table is absent in legacy test mocks
+    }
+    try {
+      await env.DB.prepare("DELETE FROM remote_webrtc_signals WHERE user_id = ?1").bind(session.userId).run();
+    } catch {
+      // Ignore if optional table is absent before migration 0003
+    }
 
     return jsonResponse(request, { ok: true, deleted_user_id: session.userId }, 200);
   }
@@ -1482,6 +1728,434 @@ export async function handleRequest(request, env = {}, options = {}) {
         .run();
       return jsonResponse(request, { ok: true, status: payload }, 200);
     }
+    return jsonResponse(request, { error: "Method Not Allowed" }, 405);
+  }
+
+  // --- Remote PC Screen Signaling & Command Queue (/api/remote/*) ---
+  if (pathname === "/api/remote/command") {
+    if (method !== "POST") {
+      return jsonResponse(request, { error: "Method Not Allowed" }, 405);
+    }
+    let session;
+    try {
+      session = await requireAuthenticatedSession(request, env, nowMs);
+    } catch (err) {
+      return jsonResponse(request, { error: err.message }, err.status || 500);
+    }
+    if (!session) {
+      return jsonResponse(request, { error: "Unauthorized" }, 401);
+    }
+    let body;
+    try {
+      body = await readJsonWithLimit(request, 64 * 1024);
+    } catch (err) {
+      return jsonResponse(request, { error: err.message }, err.status || 400);
+    }
+
+    const userText = String(body?.text || body?.user_text || "").trim().slice(0, 600);
+    const rawAction = String(body?.action || "").trim();
+    const action = rawAction || (userText ? "chat_command" : "");
+    if (!action) {
+      return jsonResponse(request, { error: "Missing text or action" }, 400);
+    }
+
+    const args = body?.args && typeof body.args === "object" && !Array.isArray(body.args) ? body.args : {};
+    const sourceDevice = body?.source_device === "pc" ? "pc" : "mobile";
+    const chatBrainMode = ["auto", "local_fast", "local_pro", "cloud"].includes(body?.chat_brain_mode)
+      ? body.chat_brain_mode
+      : "auto";
+    const nowIso = new Date(nowMs).toISOString();
+    const commandId = String(body?.command_id || `rcmd_${crypto.randomUUID()}`).slice(0, 128);
+
+    // Hard red-tier protection before storing anything in D1
+    const isRed =
+      action === "unsupported" ||
+      hasRemoteRedPattern(JSON.stringify(args)) ||
+      hasRemoteRedPattern(userText);
+    if (isRed) {
+      const blockedReason = "Lệnh chạm tới đường dẫn bí mật hoặc thao tác hệ thống nguy hiểm bị chặn cứng.";
+      return jsonResponse(
+        request,
+        {
+          ok: false,
+          blocked: true,
+          command_id: commandId,
+          action: "unsupported",
+          risk_tier: "red",
+          requires_confirm: false,
+          status: "blocked",
+          error: blockedReason,
+        },
+        403
+      );
+    }
+
+    const isYellow = REMOTE_YELLOW_ACTIONS.has(action);
+    const riskTier = isYellow ? "yellow" : "green";
+    const requiresConfirm = isYellow ? 1 : 0;
+    const status = isYellow ? "pending_confirm" : "queued";
+    const argsJson = serializeRemoteCommandArgs(args, {
+      user_text: userText,
+      chat_brain_mode: chatBrainMode,
+      resolved_action: action === "chat_command" ? "" : action,
+    });
+
+    await env.DB.prepare(
+      "INSERT INTO remote_device_commands (command_id, user_id, schema_version, source_device, action, args_json, risk_tier, requires_confirm, status, result_text, created_at, updated_at) " +
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) " +
+        "ON CONFLICT(command_id) DO UPDATE SET " +
+        "action = excluded.action, args_json = excluded.args_json, risk_tier = excluded.risk_tier, " +
+        "requires_confirm = excluded.requires_confirm, status = excluded.status, result_text = excluded.result_text, updated_at = excluded.updated_at " +
+        "WHERE remote_device_commands.user_id = excluded.user_id"
+    )
+      .bind(
+        commandId,
+        session.userId,
+        CONTRACT_SCHEMA_VERSION,
+        sourceDevice,
+        action,
+        argsJson,
+        riskTier,
+        requiresConfirm,
+        status,
+        null,
+        nowIso,
+        nowIso
+      )
+      .run();
+
+    const row = formatRemoteCommandRow({
+      command_id: commandId,
+      user_id: session.userId,
+      schema_version: CONTRACT_SCHEMA_VERSION,
+      source_device: sourceDevice,
+      action,
+      args_json: argsJson,
+      risk_tier: riskTier,
+      requires_confirm: requiresConfirm,
+      status,
+      result_text: null,
+      created_at: nowIso,
+      updated_at: nowIso,
+    });
+    return jsonResponse(request, { ok: true, command_id: commandId, command: row }, 200);
+  }
+
+  const singleCmdMatch = pathname.match(/^\/api\/remote\/command\/([^/]+)$/);
+  if (singleCmdMatch) {
+    if (method !== "GET") {
+      return jsonResponse(request, { error: "Method Not Allowed" }, 405);
+    }
+    let session;
+    try {
+      session = await requireAuthenticatedSession(request, env, nowMs);
+    } catch (err) {
+      return jsonResponse(request, { error: err.message }, err.status || 500);
+    }
+    if (!session) {
+      return jsonResponse(request, { error: "Unauthorized" }, 401);
+    }
+    const commandId = decodeURIComponent(singleCmdMatch[1] || "").trim();
+    if (!commandId) {
+      return jsonResponse(request, { error: "Missing command_id" }, 400);
+    }
+    const row = await env.DB.prepare(
+      "SELECT command_id, user_id, schema_version, source_device, action, args_json, risk_tier, requires_confirm, status, result_text, created_at, updated_at " +
+        "FROM remote_device_commands WHERE command_id = ?1 AND user_id = ?2"
+    )
+      .bind(commandId, session.userId)
+      .first();
+    if (!row) {
+      return jsonResponse(request, { error: "Command not found" }, 404);
+    }
+    return jsonResponse(request, { ok: true, command: formatRemoteCommandRow(row) }, 200);
+  }
+
+  if (pathname === "/api/remote/pending") {
+    if (method !== "GET") {
+      return jsonResponse(request, { error: "Method Not Allowed" }, 405);
+    }
+    let session;
+    try {
+      session = await requireAuthenticatedSession(request, env, nowMs);
+    } catch (err) {
+      return jsonResponse(request, { error: err.message }, err.status || 500);
+    }
+    if (!session) {
+      return jsonResponse(request, { error: "Unauthorized" }, 401);
+    }
+    const wantAll = url.searchParams.get("all") === "1";
+    const statusFilter = (url.searchParams.get("status") || "").trim();
+    let res;
+    if (wantAll) {
+      res = await env.DB.prepare(
+        "SELECT command_id, user_id, schema_version, source_device, action, args_json, risk_tier, requires_confirm, status, result_text, created_at, updated_at " +
+          "FROM remote_device_commands WHERE user_id = ?1 ORDER BY created_at DESC LIMIT 40"
+      )
+        .bind(session.userId)
+        .all();
+      const rows = ((res && res.results) || []).map(formatRemoteCommandRow).reverse();
+      return jsonResponse(request, { ok: true, commands: rows }, 200);
+    }
+    if (statusFilter) {
+      res = await env.DB.prepare(
+        "SELECT command_id, user_id, schema_version, source_device, action, args_json, risk_tier, requires_confirm, status, result_text, created_at, updated_at " +
+          "FROM remote_device_commands WHERE user_id = ?1 AND status = ?2 ORDER BY created_at ASC LIMIT 30"
+      )
+        .bind(session.userId, statusFilter)
+        .all();
+    } else {
+      res = await env.DB.prepare(
+        "SELECT command_id, user_id, schema_version, source_device, action, args_json, risk_tier, requires_confirm, status, result_text, created_at, updated_at " +
+          "FROM remote_device_commands WHERE user_id = ?1 AND status IN ('queued', 'confirmed') ORDER BY created_at ASC LIMIT 30"
+      )
+        .bind(session.userId)
+        .all();
+    }
+    const commands = ((res && res.results) || []).map(formatRemoteCommandRow);
+    return jsonResponse(request, { ok: true, commands }, 200);
+  }
+
+  if (pathname === "/api/remote/ack") {
+    if (method !== "POST") {
+      return jsonResponse(request, { error: "Method Not Allowed" }, 405);
+    }
+    let session;
+    try {
+      session = await requireAuthenticatedSession(request, env, nowMs);
+    } catch (err) {
+      return jsonResponse(request, { error: err.message }, err.status || 500);
+    }
+    if (!session) {
+      return jsonResponse(request, { error: "Unauthorized" }, 401);
+    }
+    let body;
+    try {
+      body = await readJsonWithLimit(request, 32 * 1024);
+    } catch (err) {
+      return jsonResponse(request, { error: err.message }, err.status || 400);
+    }
+    const commandId = String(body?.command_id || "").trim();
+    if (!commandId) {
+      return jsonResponse(request, { error: "Missing command_id" }, 400);
+    }
+    const existingRow = await env.DB.prepare(
+      "SELECT command_id, user_id, schema_version, source_device, action, args_json, risk_tier, requires_confirm, status, result_text, created_at, updated_at " +
+        "FROM remote_device_commands WHERE command_id = ?1 AND user_id = ?2"
+    )
+      .bind(commandId, session.userId)
+      .first();
+    if (!existingRow) {
+      return jsonResponse(request, { error: "Command not found" }, 404);
+    }
+
+    const prev = formatRemoteCommandRow(existingRow);
+    const nowIso = new Date(nowMs).toISOString();
+    const actor = body?.source_device === "pc" ? "pc" : "mobile";
+
+    let nextStatus = prev.status;
+    let nextRiskTier = prev.risk_tier;
+    let nextRequiresConfirm = prev.requires_confirm ? 1 : 0;
+    let nextResultText = prev.result_text;
+    let nextAction = prev.action;
+    let nextArgs = prev.args;
+    const nextMeta = {
+      user_text: prev.user_text,
+      chat_brain_mode: prev.chat_brain_mode,
+      resolved_action: prev.resolved_action,
+      pending_action: prev.pending_action,
+      confirm_details: prev.confirm_details,
+      source_label: prev.source_label,
+      downgraded_reason: prev.downgraded_reason,
+      approved_by: prev.approved_by,
+    };
+
+    if (typeof body?.approved === "boolean") {
+      if (prev.risk_tier === "red" || prev.status === "blocked") {
+        return jsonResponse(
+          request,
+          { ok: false, blocked: true, error: "Lệnh Đỏ đã bị chặn cứng, không thể phê duyệt." },
+          403
+        );
+      }
+      if (body.approved) {
+        nextStatus = "confirmed";
+        nextMeta.approved_by = actor;
+      } else {
+        nextStatus = "cancelled";
+        nextResultText = body?.result_text ? String(body.result_text).slice(0, 4000) : "Đã hủy thao tác.";
+        nextMeta.approved_by = actor;
+      }
+    } else {
+      const requestedStatus = String(body?.status || "").trim();
+      if (!ALLOWED_ACK_STATUSES.has(requestedStatus)) {
+        return jsonResponse(request, { error: "Invalid ack status" }, 400);
+      }
+      nextStatus = requestedStatus;
+      if (nextStatus === "pending_confirm") {
+        nextRiskTier = "yellow";
+        nextRequiresConfirm = 1;
+      } else if (nextStatus === "blocked") {
+        nextRiskTier = "red";
+        nextRequiresConfirm = 0;
+      } else {
+        if (body?.risk_tier === "yellow" || body?.risk_tier === "red" || body?.risk_tier === "green") {
+          nextRiskTier = body.risk_tier;
+        }
+        nextRequiresConfirm = body?.requires_confirm ? 1 : 0;
+      }
+      if (typeof body?.result_text === "string") {
+        nextResultText = body.result_text.slice(0, 6000);
+      }
+      if (typeof body?.resolved_action === "string" && body.resolved_action.trim()) {
+        nextMeta.resolved_action = body.resolved_action.trim().slice(0, 80);
+      }
+      if (body?.pending_action && typeof body.pending_action === "object" && !Array.isArray(body.pending_action)) {
+        nextMeta.pending_action = body.pending_action;
+        if (typeof body.pending_action.action === "string" && body.pending_action.action.trim()) {
+          nextAction = body.pending_action.action.trim();
+        }
+        if (body.pending_action.args && typeof body.pending_action.args === "object") {
+          nextArgs = body.pending_action.args;
+        }
+      }
+      if (typeof body?.confirm_details === "string") {
+        nextMeta.confirm_details = body.confirm_details.slice(0, 4000);
+      }
+      if (typeof body?.source_label === "string") {
+        nextMeta.source_label = body.source_label.slice(0, 80);
+      }
+      if (typeof body?.downgraded_reason === "string" || body?.downgraded_reason === null) {
+        nextMeta.downgraded_reason = body.downgraded_reason;
+      }
+    }
+
+    const nextArgsJson = serializeRemoteCommandArgs(nextArgs, nextMeta);
+    await env.DB.prepare(
+      "UPDATE remote_device_commands SET action = ?1, args_json = ?2, risk_tier = ?3, requires_confirm = ?4, status = ?5, result_text = ?6, updated_at = ?7 " +
+        "WHERE command_id = ?8 AND user_id = ?9"
+    )
+      .bind(
+        nextAction,
+        nextArgsJson,
+        nextRiskTier,
+        nextRequiresConfirm,
+        nextStatus,
+        nextResultText,
+        nowIso,
+        commandId,
+        session.userId
+      )
+      .run();
+
+    const updated = formatRemoteCommandRow({
+      ...existingRow,
+      action: nextAction,
+      args_json: nextArgsJson,
+      risk_tier: nextRiskTier,
+      requires_confirm: nextRequiresConfirm,
+      status: nextStatus,
+      result_text: nextResultText,
+      updated_at: nowIso,
+    });
+    return jsonResponse(request, { ok: true, command: updated }, 200);
+  }
+
+  if (pathname === "/api/remote/signal") {
+    let session;
+    try {
+      session = await requireAuthenticatedSession(request, env, nowMs);
+    } catch (err) {
+      return jsonResponse(request, { error: err.message }, err.status || 500);
+    }
+    if (!session) {
+      return jsonResponse(request, { error: "Unauthorized" }, 401);
+    }
+
+    const storeMode = await purgeExpiredSignals(env, nowMs);
+
+    if (method === "POST") {
+      let body;
+      try {
+        body = await readJsonWithLimit(request, SIGNAL_MAX_BODY_BYTES);
+      } catch (err) {
+        return jsonResponse(request, { error: err.message }, err.status || 400);
+      }
+      const kind = String(body?.kind || "").trim();
+      const sender = body?.sender === "pc" ? "pc" : "mobile";
+      const target = ALLOWED_SIGNAL_ENDPOINTS.has(body?.target)
+        ? body.target
+        : sender === "pc"
+          ? "mobile"
+          : "pc";
+      const sessionId = String(body?.session_id || "").trim().slice(0, 80);
+      if (!ALLOWED_SIGNAL_KINDS.has(kind)) {
+        return jsonResponse(request, { error: "Invalid signal kind" }, 400);
+      }
+      if (!sessionId) {
+        return jsonResponse(request, { error: "Missing session_id" }, 400);
+      }
+      const payload = body?.payload && typeof body.payload === "object" && !Array.isArray(body.payload)
+        ? body.payload
+        : {};
+      const payloadJson = JSON.stringify(payload);
+      if (MEDIA_FRAME_FORBIDDEN_RE.test(payloadJson)) {
+        return jsonResponse(
+          request,
+          { error: "Video frames or screenshots are forbidden in signaling storage." },
+          400
+        );
+      }
+      if (kind === "hangup") {
+        await deleteSessionSignals(env, session.userId, sessionId, storeMode);
+      }
+      const signalId = `sig_${crypto.randomUUID()}`;
+      const expiresAt = nowMs + SIGNAL_TTL_MS;
+      const createdAt = new Date(nowMs).toISOString();
+      await insertSignalRecord(
+        env,
+        {
+          signal_id: signalId,
+          user_id: session.userId,
+          session_id: sessionId,
+          sender,
+          target,
+          kind,
+          payload_json: payloadJson,
+          expires_at: expiresAt,
+          created_at: createdAt,
+        },
+        storeMode
+      );
+      return jsonResponse(
+        request,
+        { ok: true, signal_id: signalId, expires_at: expiresAt, ttl_sec: 60 },
+        200
+      );
+    }
+
+    if (method === "GET") {
+      const target = String(url.searchParams.get("target") || "").trim();
+      if (!ALLOWED_SIGNAL_ENDPOINTS.has(target)) {
+        return jsonResponse(request, { error: "Invalid target (expected pc or mobile)" }, 400);
+      }
+      const sessionId = (url.searchParams.get("session_id") || "").trim().slice(0, 80);
+      const consume = url.searchParams.get("consume") !== "0";
+      const signals = await fetchSignalRecords(env, {
+        userId: session.userId,
+        target,
+        sessionId,
+        nowMs,
+        consume,
+        storeMode,
+      });
+      return jsonResponse(
+        request,
+        { ok: true, signals, server_time: new Date(nowMs).toISOString(), ttl_sec: 60 },
+        200
+      );
+    }
+
     return jsonResponse(request, { error: "Method Not Allowed" }, 405);
   }
 

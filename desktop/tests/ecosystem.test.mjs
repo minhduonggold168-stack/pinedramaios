@@ -679,3 +679,196 @@ test("desktop/config/router-system-v2.txt exists, is non-empty, and has zero per
     assert.equal(re.test(content), false, `Personal pattern ${re} found in router-system-v2.txt`);
   }
 });
+
+test("RemoteScreenHost stays off by default, picks primary screen, exchanges WebRTC signals, and hangs up cleanly on stop", async () => {
+  const { RemoteScreenHost } = require(path.join(SRC_ROOT, "main", "remote-screen.js"));
+  const sentToPeer = [];
+  const postedSignals = [];
+  let peerCreatedCount = 0;
+  let peerDestroyed = false;
+
+  const mockSignals = [
+    { session_id: "mob_1", kind: "request_offer", payload: {} },
+    { session_id: "mob_1", kind: "answer", payload: { type: "answer", sdp: "v=0-answer" } },
+    { session_id: "mob_1", kind: "ice", payload: { candidate: { candidate: "candidate:1" } } },
+  ];
+
+  const host = new RemoteScreenHost({
+    pollIntervalMs: 60_000,
+    authSync: {
+      hasActiveSession: () => true,
+      postRemoteSignal: async (sig) => {
+        postedSignals.push(sig);
+        return { ok: true };
+      },
+      pollRemoteSignals: async () => mockSignals.splice(0, mockSignals.length),
+    },
+    getDesktopSources: async () => [
+      { id: "screen:sec", display_id: "2", name: "Display 2" },
+      { id: "screen:main", display_id: "1", name: "Primary Display" },
+    ],
+    getPrimaryDisplayId: () => "1",
+    createPeerWindow: () => {
+      peerCreatedCount += 1;
+      return {
+        isDestroyed: () => peerDestroyed,
+        destroy: () => {
+          peerDestroyed = true;
+        },
+        webContents: {
+          send: (_ch, msg) => sentToPeer.push(msg),
+        },
+      };
+    },
+  });
+
+  // Off by default (no peer window allocated)
+  assert.equal(host.getStatus().enabled, false);
+  assert.equal(peerCreatedCount, 0);
+
+  // Start chooses primary display + emits pc_ready
+  const startRes = await host.start();
+  assert.equal(startRes.ok, true);
+  assert.equal(startRes.enabled, true);
+  assert.equal(peerCreatedCount, 1);
+  assert.equal(sentToPeer[0].type, "start");
+  assert.equal(sentToPeer[0].sourceId, "screen:main");
+  assert.equal(sentToPeer[0].maxWidth, 1280);
+  assert.equal(sentToPeer[0].maxFrameRate, 18);
+  assert.equal(postedSignals[0].kind, "pc_ready");
+
+  // Poll signaling forwards request_offer / answer / ice to peer window
+  await host.pollSignalsOnce();
+  assert.deepEqual(
+    sentToPeer.slice(1).map((m) => m.type),
+    ["request_offer", "answer", "ice"]
+  );
+  assert.equal(host.getStatus().activeSessionId, "mob_1");
+
+  // Relay SDP offer from peer back to signaling endpoint
+  await host.handleHostSignal({ session_id: "mob_1", kind: "offer", payload: { type: "offer", sdp: "v=0-offer" } });
+  assert.equal(postedSignals.some((s) => s.kind === "offer" && s.target === "mobile"), true);
+
+  // Stop sends hangup and destroys hidden peer window
+  const stopRes = await host.stop();
+  assert.equal(stopRes.enabled, false);
+  assert.equal(stopRes.status, "off");
+  assert.equal(peerDestroyed, true);
+  assert.equal(postedSignals.some((s) => s.kind === "hangup"), true);
+});
+
+test("processRemoteCommand routes mobile commands through LocalRouter & pc-executor (Green/Yellow/Red)", async () => {
+  const { processRemoteCommand } = require(path.join(SRC_ROOT, "main", "remote-screen.js"));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pineplay-remote-cmd-"));
+  const sampleFile = path.join(tmpDir, "note.txt");
+  fs.writeFileSync(sampleFile, "timeout=15000\n", "utf8");
+
+  try {
+    const acks = [];
+    const authSync = {
+      ackRemoteCommand: async (payload) => {
+        acks.push(payload);
+        return { ok: true, command: payload };
+      },
+    };
+    const pcExecutor = new PcExecutor({
+      getSettings: () => ({ mediaBaseDir: tmpDir, allowedWorkspaces: [tmpDir] }),
+      env: {},
+    });
+
+    // 1. Green action (fs_read_file) auto-executes and marks file read
+    const readRouter = new LocalRouter({
+      skipLog: true,
+      getSettings: () => ({ mediaBaseDir: tmpDir, allowedWorkspaces: [tmpDir] }),
+      probeHardwareFn: async () => ({ platform: "win32", logicalCores: 12, totalRamMb: 16384, freeRamMb: 8000, vramTotalMb: 4096 }),
+      fetchImpl: async (url) => {
+        if (String(url).endsWith("/api/tags")) {
+          return new Response(JSON.stringify({ models: [{ name: "pineplay-brain-8b-v2:latest" }] }), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify({
+            message: { content: JSON.stringify({ action: "fs_read_file", args: { path: sampleFile }, requires_confirm: false }) },
+          }),
+          { status: 200 }
+        );
+      },
+    });
+    const greenRes = await processRemoteCommand({
+      command: { command_id: "c_green", action: "chat_command", status: "queued", user_text: `đọc file ${sampleFile}` },
+      localRouter: readRouter,
+      pcExecutor,
+      authSync,
+    });
+    assert.equal(greenRes.status, "done");
+    assert.equal(acks.at(-1).status, "done");
+    assert.match(acks.at(-1).result_text, /timeout=15000/);
+
+    // 2. Yellow action (fs_patch_file after read) MUST wait for confirmation before modifying disk
+    const patchRouter = new LocalRouter({
+      skipLog: true,
+      getSettings: () => ({ mediaBaseDir: tmpDir, allowedWorkspaces: [tmpDir] }),
+      probeHardwareFn: async () => ({ platform: "win32", logicalCores: 12, totalRamMb: 16384, freeRamMb: 8000, vramTotalMb: 4096 }),
+      fetchImpl: async (url) => {
+        if (String(url).endsWith("/api/tags")) {
+          return new Response(JSON.stringify({ models: [{ name: "pineplay-brain-8b-v2:latest" }] }), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify({
+            message: {
+              content: JSON.stringify({
+                action: "fs_patch_file",
+                args: { path: sampleFile, old_text: "timeout=15000", new_text: "timeout=45000" },
+                requires_confirm: false,
+              }),
+            },
+          }),
+          { status: 200 }
+        );
+      },
+    });
+    patchRouter.markFileRead(sampleFile);
+    const yellowRes = await processRemoteCommand({
+      command: { command_id: "c_yellow", action: "chat_command", status: "queued", user_text: `sửa ${sampleFile}` },
+      localRouter: patchRouter,
+      pcExecutor,
+      authSync,
+    });
+    assert.equal(yellowRes.status, "pending_confirm");
+    assert.equal(acks.at(-1).risk_tier, "yellow");
+    assert.equal(acks.at(-1).requires_confirm, true);
+    assert.equal(fs.readFileSync(sampleFile, "utf8").includes("timeout=15000"), true);
+
+    // Execute after explicit confirmation
+    const yellowDone = await processRemoteCommand({
+      command: {
+        command_id: "c_yellow",
+        action: "fs_patch_file",
+        status: "confirmed",
+        args: { path: sampleFile, old_text: "timeout=15000", new_text: "timeout=45000" },
+      },
+      localRouter: patchRouter,
+      pcExecutor,
+      authSync,
+    });
+    assert.equal(yellowDone.status, "done");
+    assert.equal(fs.readFileSync(sampleFile, "utf8").includes("timeout=45000"), true);
+    assert.equal(fs.existsSync(`${sampleFile}.bak_8b`), true);
+
+    // 3. Red action MUST be hard-blocked even if forged as confirmed
+    const redRes = await processRemoteCommand({
+      command: {
+        command_id: "c_red",
+        action: "term_run_powershell",
+        status: "confirmed",
+        args: { command: "Remove-Item -Recurse C:\\Windows\\System32\\drivers" },
+      },
+      localRouter: readRouter,
+      pcExecutor,
+      authSync,
+    });
+    assert.equal(redRes.status, "blocked");
+    assert.equal(acks.at(-1).risk_tier, "red");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

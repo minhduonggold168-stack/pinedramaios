@@ -41,6 +41,8 @@ class MockD1Database {
     this.users = new Map();
     this.sessions = new Map();
     this.syncItems = new Map();
+    this.remoteCommands = new Map();
+    this.webrtcSignals = new Map();
     this.batchCalls = 0;
   }
 
@@ -80,6 +82,11 @@ class MockD1Database {
         picture: user.picture,
       };
     }
+    if (sql.includes("FROM remote_device_commands WHERE command_id = ?1 AND user_id = ?2")) {
+      const cmd = this.remoteCommands.get(b[0]);
+      if (!cmd || cmd.user_id !== b[1]) return null;
+      return { ...cmd };
+    }
     throw new Error(`Unsupported execFirst SQL in test mock: ${sql}`);
   }
 
@@ -115,6 +122,32 @@ class MockD1Database {
         })
         .sort((a, c) => a.updated_at.localeCompare(c.updated_at))
         .map((row) => ({ ...row }));
+    }
+    if (sql.includes("FROM remote_device_commands WHERE user_id = ?1")) {
+      const userId = b[0];
+      let rows = Array.from(this.remoteCommands.values()).filter((r) => r.user_id === userId);
+      if (sql.includes("AND status = ?2")) {
+        rows = rows.filter((r) => r.status === b[1]);
+      } else if (sql.includes("AND status IN ('queued', 'confirmed')")) {
+        rows = rows.filter((r) => r.status === "queued" || r.status === "confirmed");
+      }
+      if (sql.includes("ORDER BY created_at DESC")) {
+        rows.sort((a, c) => c.created_at.localeCompare(a.created_at));
+      } else {
+        rows.sort((a, c) => a.created_at.localeCompare(c.created_at));
+      }
+      return rows.map((r) => ({ ...r }));
+    }
+    if (sql.includes("FROM remote_webrtc_signals WHERE user_id = ?1 AND target = ?2")) {
+      const userId = b[0];
+      const target = b[1];
+      const hasSession = sql.includes("AND session_id = ?3");
+      const sessionId = hasSession ? b[2] : null;
+      const nowMs = hasSession ? b[3] : b[2];
+      return Array.from(this.webrtcSignals.values())
+        .filter((s) => s.user_id === userId && s.target === target && (!sessionId || s.session_id === sessionId) && s.expires_at > nowMs)
+        .sort((a, c) => a.created_at.localeCompare(c.created_at))
+        .map((s) => ({ ...s }));
     }
     throw new Error(`Unsupported execAll SQL in test mock: ${sql}`);
   }
@@ -178,6 +211,99 @@ class MockD1Database {
       ) {
         this.syncItems.set(key, { user_id, collection, item_id, payload_json, updated_at, deleted });
       }
+      return;
+    }
+    if (sql.startsWith("INSERT INTO remote_device_commands")) {
+      const [
+        command_id,
+        user_id,
+        schema_version,
+        source_device,
+        action,
+        args_json,
+        risk_tier,
+        requires_confirm,
+        status,
+        result_text,
+        created_at,
+        updated_at,
+      ] = b;
+      const existing = this.remoteCommands.get(command_id);
+      if (existing && existing.user_id !== user_id) return;
+      this.remoteCommands.set(command_id, {
+        command_id,
+        user_id,
+        schema_version,
+        source_device,
+        action,
+        args_json,
+        risk_tier,
+        requires_confirm,
+        status,
+        result_text,
+        created_at: existing ? existing.created_at : created_at,
+        updated_at,
+      });
+      return;
+    }
+    if (sql.startsWith("UPDATE remote_device_commands SET")) {
+      const [action, args_json, risk_tier, requires_confirm, status, result_text, updated_at, command_id, user_id] = b;
+      const existing = this.remoteCommands.get(command_id);
+      if (!existing || existing.user_id !== user_id) return;
+      this.remoteCommands.set(command_id, {
+        ...existing,
+        action,
+        args_json,
+        risk_tier,
+        requires_confirm,
+        status,
+        result_text,
+        updated_at,
+      });
+      return;
+    }
+    if (sql.startsWith("DELETE FROM remote_device_commands WHERE user_id = ?1")) {
+      for (const [k, v] of this.remoteCommands.entries()) {
+        if (v.user_id === b[0]) this.remoteCommands.delete(k);
+      }
+      return;
+    }
+    if (sql.startsWith("DELETE FROM remote_webrtc_signals WHERE expires_at <= ?1")) {
+      for (const [k, v] of this.webrtcSignals.entries()) {
+        if (v.expires_at <= b[0]) this.webrtcSignals.delete(k);
+      }
+      return;
+    }
+    if (sql.startsWith("DELETE FROM remote_webrtc_signals WHERE user_id = ?1 AND session_id = ?2")) {
+      for (const [k, v] of this.webrtcSignals.entries()) {
+        if (v.user_id === b[0] && v.session_id === b[1]) this.webrtcSignals.delete(k);
+      }
+      return;
+    }
+    if (sql.startsWith("DELETE FROM remote_webrtc_signals WHERE signal_id = ?1 AND user_id = ?2")) {
+      const sig = this.webrtcSignals.get(b[0]);
+      if (sig && sig.user_id === b[1]) this.webrtcSignals.delete(b[0]);
+      return;
+    }
+    if (sql.startsWith("DELETE FROM remote_webrtc_signals WHERE user_id = ?1")) {
+      for (const [k, v] of this.webrtcSignals.entries()) {
+        if (v.user_id === b[0]) this.webrtcSignals.delete(k);
+      }
+      return;
+    }
+    if (sql.startsWith("INSERT INTO remote_webrtc_signals")) {
+      const [signal_id, user_id, session_id, sender, target, kind, payload_json, expires_at, created_at] = b;
+      this.webrtcSignals.set(signal_id, {
+        signal_id,
+        user_id,
+        session_id,
+        sender,
+        target,
+        kind,
+        payload_json,
+        expires_at,
+        created_at,
+      });
       return;
     }
     throw new Error(`Unsupported execRun SQL in test mock: ${sql}`);
@@ -1181,4 +1307,315 @@ test("remote commands, router feedback, and device status enforce auth, red-tier
   const fbJson = await fbRes.json();
   assert.equal(fbJson.record.source_device, "mobile");
   assert.equal(fbJson.record.schema_version, 2);
+});
+
+test("/api/remote/* enforces G1 auth, user isolation, Xanh/Vang/Do command lifecycle, and WebRTC signaling TTL 60s without media frames", async () => {
+  _resetTestState();
+  const rsa = await createTestRsaIdentity("kid-api-remote");
+  const { db, env, fetchImpl } = createEnvAndFetch([rsa.publicJwk]);
+  const baseNow = Date.now();
+  const nowSec = Math.floor(baseNow / 1000);
+
+  // 1. All /api/remote/* endpoints MUST reject unauthenticated calls with 401
+  for (const [method, urlStr, body] of [
+    ["POST", "https://bridge.example/api/remote/command", { text: "kiểm tra ram" }],
+    ["GET", "https://bridge.example/api/remote/command/cmd_1", null],
+    ["GET", "https://bridge.example/api/remote/pending", null],
+    ["POST", "https://bridge.example/api/remote/ack", { command_id: "cmd_1", status: "done" }],
+    ["POST", "https://bridge.example/api/remote/signal", { session_id: "s1", kind: "request_offer" }],
+    ["GET", "https://bridge.example/api/remote/signal?target=pc", null],
+  ]) {
+    const res = await handleRequest(
+      new Request(urlStr, {
+        method,
+        headers: body ? { "Content-Type": "application/json" } : {},
+        body: body ? JSON.stringify(body) : undefined,
+      }),
+      env,
+      { fetchImpl, nowMs: baseNow }
+    );
+    assert.equal(res.status, 401, `${method} ${urlStr} should require auth`);
+  }
+
+  const signIn = async (sub, email) => {
+    const idToken = await signJwt(
+      rsa.keyPair.privateKey,
+      { alg: "RS256", kid: "kid-api-remote" },
+      {
+        iss: "https://accounts.google.com",
+        aud: "desktop-client-id.apps.googleusercontent.com",
+        sub,
+        email,
+        email_verified: true,
+        exp: nowSec + 3600,
+      }
+    );
+    const data = await (
+      await handleRequest(
+        new Request("https://bridge.example/auth/google", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id_token: idToken }),
+        }),
+        env,
+        { fetchImpl, nowMs: baseNow }
+      )
+    ).json();
+    return {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${data.session_token}`,
+    };
+  };
+
+  const headersA = await signIn("sub-g1", "g1@gmail.com");
+  const headersB = await signIn("sub-g2", "g2@gmail.com");
+
+  // 2. Red-tier blocked immediately (403)
+  const redRes = await handleRequest(
+    new Request("https://bridge.example/api/remote/command", {
+      method: "POST",
+      headers: headersA,
+      body: JSON.stringify({ text: "xóa C:\\Windows\\System32\\drivers" }),
+    }),
+    env,
+    { fetchImpl, nowMs: baseNow }
+  );
+  assert.equal(redRes.status, 403);
+  assert.equal((await redRes.json()).risk_tier, "red");
+
+  // 3. Green-tier command lifecycle + user isolation
+  const greenCreate = await (
+    await handleRequest(
+      new Request("https://bridge.example/api/remote/command", {
+        method: "POST",
+        headers: headersA,
+        body: JSON.stringify({ text: "kiểm tra ram máy tính", chat_brain_mode: "auto" }),
+      }),
+      env,
+      { fetchImpl, nowMs: baseNow }
+    )
+  ).json();
+  assert.equal(greenCreate.ok, true);
+  assert.equal(greenCreate.command.status, "queued");
+
+  // User B cannot see User A's command
+  const otherGet = await handleRequest(
+    new Request(`https://bridge.example/api/remote/command/${greenCreate.command_id}`, { headers: headersB }),
+    env,
+    { fetchImpl, nowMs: baseNow }
+  );
+  assert.equal(otherGet.status, 404);
+  const otherPending = await (
+    await handleRequest(new Request("https://bridge.example/api/remote/pending", { headers: headersB }), env, {
+      fetchImpl,
+      nowMs: baseNow,
+    })
+  ).json();
+  assert.equal(otherPending.commands.length, 0);
+
+  // PC polls and ACKs done
+  const pcPoll1 = await (
+    await handleRequest(new Request("https://bridge.example/api/remote/pending", { headers: headersA }), env, {
+      fetchImpl,
+      nowMs: baseNow + 1000,
+    })
+  ).json();
+  assert.equal(pcPoll1.commands.length, 1);
+  assert.equal(pcPoll1.commands[0].command_id, greenCreate.command_id);
+
+  const greenAck = await (
+    await handleRequest(
+      new Request("https://bridge.example/api/remote/ack", {
+        method: "POST",
+        headers: headersA,
+        body: JSON.stringify({
+          command_id: greenCreate.command_id,
+          status: "done",
+          result_text: "RAM trống 8120 MB",
+          source_label: "Trên máy",
+        }),
+      }),
+      env,
+      { fetchImpl, nowMs: baseNow + 2000 }
+    )
+  ).json();
+  assert.equal(greenAck.command.status, "done");
+  assert.equal(greenAck.command.result_text, "RAM trống 8120 MB");
+
+  // 4. Yellow-tier command waits for iPhone approval before PC executes
+  const yellowCreate = await (
+    await handleRequest(
+      new Request("https://bridge.example/api/remote/command", {
+        method: "POST",
+        headers: headersA,
+        body: JSON.stringify({ text: "git commit feat: test" }),
+      }),
+      env,
+      { fetchImpl, nowMs: baseNow + 3000 }
+    )
+  ).json();
+  const yellowPendingAck = await (
+    await handleRequest(
+      new Request("https://bridge.example/api/remote/ack", {
+        method: "POST",
+        headers: headersA,
+        body: JSON.stringify({
+          command_id: yellowCreate.command_id,
+          status: "pending_confirm",
+          pending_action: { action: "term_git_action", args: { op: "commit", args: ["-m", "feat: test"] } },
+          confirm_details: "[Từ điện thoại] git commit -m feat: test",
+        }),
+      }),
+      env,
+      { fetchImpl, nowMs: baseNow + 3500 }
+    )
+  ).json();
+  assert.equal(yellowPendingAck.command.status, "pending_confirm");
+  assert.equal(yellowPendingAck.command.risk_tier, "yellow");
+  assert.equal(yellowPendingAck.command.requires_confirm, true);
+
+  // User B cannot approve User A's command
+  const crossApprove = await handleRequest(
+    new Request("https://bridge.example/api/remote/ack", {
+      method: "POST",
+      headers: headersB,
+      body: JSON.stringify({ command_id: yellowCreate.command_id, approved: true }),
+    }),
+    env,
+    { fetchImpl, nowMs: baseNow + 4000 }
+  );
+  assert.equal(crossApprove.status, 404);
+
+  // User A approves on iPhone -> PC receives confirmed
+  const iosApprove = await (
+    await handleRequest(
+      new Request("https://bridge.example/api/remote/ack", {
+        method: "POST",
+        headers: headersA,
+        body: JSON.stringify({ command_id: yellowCreate.command_id, approved: true, source_device: "mobile" }),
+      }),
+      env,
+      { fetchImpl, nowMs: baseNow + 4500 }
+    )
+  ).json();
+  assert.equal(iosApprove.command.status, "confirmed");
+  const pcPoll2 = await (
+    await handleRequest(new Request("https://bridge.example/api/remote/pending", { headers: headersA }), env, {
+      fetchImpl,
+      nowMs: baseNow + 5000,
+    })
+  ).json();
+  assert.equal(pcPoll2.commands.some((c) => c.command_id === yellowCreate.command_id && c.status === "confirmed"), true);
+
+  // Blocked command can NEVER be approved
+  const blockedId = "rcmd_blocked_test";
+  await handleRequest(
+    new Request("https://bridge.example/api/remote/ack", {
+      method: "POST",
+      headers: headersA,
+      body: JSON.stringify({ command_id: yellowCreate.command_id, status: "blocked", result_text: "Blocked" }),
+    }),
+    env,
+    { fetchImpl, nowMs: baseNow + 5200 }
+  );
+  const reApproveBlocked = await handleRequest(
+    new Request("https://bridge.example/api/remote/ack", {
+      method: "POST",
+      headers: headersA,
+      body: JSON.stringify({ command_id: yellowCreate.command_id, approved: true }),
+    }),
+    env,
+    { fetchImpl, nowMs: baseNow + 5300 }
+  );
+  assert.equal(reApproveBlocked.status, 403);
+  assert.ok(blockedId);
+
+  // 5. WebRTC signaling rejects image/video data URLs, consumes once, isolates users, and expires after 60s
+  const frameReject = await handleRequest(
+    new Request("https://bridge.example/api/remote/signal", {
+      method: "POST",
+      headers: headersA,
+      body: JSON.stringify({
+        session_id: "sess_1",
+        sender: "pc",
+        target: "mobile",
+        kind: "offer",
+        payload: { frame: "data:image/jpeg;base64,/9j/4AAQ" },
+      }),
+    }),
+    env,
+    { fetchImpl, nowMs: baseNow }
+  );
+  assert.equal(frameReject.status, 400);
+
+  const reqOffer = await handleRequest(
+    new Request("https://bridge.example/api/remote/signal", {
+      method: "POST",
+      headers: headersA,
+      body: JSON.stringify({
+        session_id: "sess_1",
+        sender: "mobile",
+        target: "pc",
+        kind: "request_offer",
+        payload: {},
+      }),
+    }),
+    env,
+    { fetchImpl, nowMs: baseNow }
+  );
+  assert.equal(reqOffer.status, 200);
+  assert.equal((await reqOffer.json()).ttl_sec, 60);
+
+  // User B receives nothing
+  const bSignals = await (
+    await handleRequest(new Request("https://bridge.example/api/remote/signal?target=pc", { headers: headersB }), env, {
+      fetchImpl,
+      nowMs: baseNow + 1000,
+    })
+  ).json();
+  assert.equal(bSignals.signals.length, 0);
+
+  // PC consumes once -> second poll returns empty
+  const pcSig1 = await (
+    await handleRequest(new Request("https://bridge.example/api/remote/signal?target=pc&consume=1", { headers: headersA }), env, {
+      fetchImpl,
+      nowMs: baseNow + 1000,
+    })
+  ).json();
+  assert.equal(pcSig1.signals.length, 1);
+  assert.equal(pcSig1.signals[0].kind, "request_offer");
+  const pcSig2 = await (
+    await handleRequest(new Request("https://bridge.example/api/remote/signal?target=pc&consume=1", { headers: headersA }), env, {
+      fetchImpl,
+      nowMs: baseNow + 1200,
+    })
+  ).json();
+  assert.equal(pcSig2.signals.length, 0);
+
+  // Expired signal (> 60s) is purged automatically
+  await handleRequest(
+    new Request("https://bridge.example/api/remote/signal", {
+      method: "POST",
+      headers: headersA,
+      body: JSON.stringify({
+        session_id: "sess_exp",
+        sender: "pc",
+        target: "mobile",
+        kind: "offer",
+        payload: { type: "offer", sdp: "v=0\r\n" },
+      }),
+    }),
+    env,
+    { fetchImpl, nowMs: baseNow }
+  );
+  assert.equal(db.webrtcSignals.size, 1);
+  const expiredPoll = await (
+    await handleRequest(
+      new Request("https://bridge.example/api/remote/signal?target=mobile&session_id=sess_exp", { headers: headersA }),
+      env,
+      { fetchImpl, nowMs: baseNow + 61_000 }
+    )
+  ).json();
+  assert.equal(expiredPoll.signals.length, 0);
+  assert.equal(db.webrtcSignals.size, 0);
 });

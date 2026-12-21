@@ -80,6 +80,37 @@ struct RemotePendingCommand: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+struct RemoteCommandRecord: Codable, Identifiable, Equatable, Sendable {
+    var id: String { commandId }
+    let commandId: String
+    let action: String
+    let resolvedAction: String?
+    let userText: String?
+    let riskTier: String
+    let requiresConfirm: Bool
+    let status: String
+    let resultText: String?
+    let confirmDetails: String?
+    let sourceLabel: String?
+    let downgradedReason: String?
+    let updatedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case commandId = "command_id"
+        case action
+        case resolvedAction = "resolved_action"
+        case userText = "user_text"
+        case riskTier = "risk_tier"
+        case requiresConfirm = "requires_confirm"
+        case status
+        case resultText = "result_text"
+        case confirmDetails = "confirm_details"
+        case sourceLabel = "source_label"
+        case downgradedReason = "downgraded_reason"
+        case updatedAt = "updated_at"
+    }
+}
+
 struct VaultVideoItem: Codable, Identifiable, Equatable, Sendable {
     var id: String { key }
     let key: String
@@ -1137,6 +1168,201 @@ final class VaultService: ObservableObject {
             return (resp as? HTTPURLResponse).map { (200...299).contains($0.statusCode) } ?? false
         } catch {
             return false
+        }
+    }
+
+    // MARK: - Remote PC Screen & Command Queue (/api/remote/*)
+
+    private func remoteEndpoint(_ parts: String...) -> URL {
+        parts.reduce(AppConfig.bridgeBaseURL) { partial, seg in
+            partial.appendingPathComponent(seg)
+        }
+    }
+
+    func sendRemoteCommandText(_ text: String, chatBrainMode: String = "auto") async -> RemoteCommandRecord? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let token = activeSessionToken, !trimmed.isEmpty else { return nil }
+        var req = URLRequest(
+            url: remoteEndpoint("api", "remote", "command"),
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: 12
+        )
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "text": trimmed,
+            "source_device": "mobile",
+            "chat_brain_mode": chatBrainMode
+        ])
+        do {
+            let (data, resp) = try await session.data(for: req)
+            let statusCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if statusCode == 403 {
+                let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                let errMsg = (obj?["error"] as? String) ?? "Lệnh chạm vùng nguy hiểm đã bị chặn cứng."
+                return RemoteCommandRecord(
+                    commandId: (obj?["command_id"] as? String) ?? UUID().uuidString,
+                    action: "unsupported",
+                    resolvedAction: "unsupported",
+                    userText: trimmed,
+                    riskTier: "red",
+                    requiresConfirm: false,
+                    status: "blocked",
+                    resultText: errMsg,
+                    confirmDetails: nil,
+                    sourceLabel: "Bảo vệ",
+                    downgradedReason: nil,
+                    updatedAt: nil
+                )
+            }
+            guard (200...299).contains(statusCode),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let rawCmd = obj["command"] as? [String: Any],
+                  let cmdData = try? JSONSerialization.data(withJSONObject: rawCmd) else {
+                return nil
+            }
+            return try? JSONDecoder().decode(RemoteCommandRecord.self, from: cmdData)
+        } catch {
+            return nil
+        }
+    }
+
+    func fetchRemoteCommandStatus(commandId: String) async -> RemoteCommandRecord? {
+        guard let token = activeSessionToken, !commandId.isEmpty else { return nil }
+        var req = URLRequest(
+            url: remoteEndpoint("api", "remote", "command", commandId),
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: 10
+        )
+        req.httpMethod = "GET"
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let rawCmd = obj["command"] as? [String: Any],
+                  let cmdData = try? JSONSerialization.data(withJSONObject: rawCmd) else {
+                return nil
+            }
+            return try? JSONDecoder().decode(RemoteCommandRecord.self, from: cmdData)
+        } catch {
+            return nil
+        }
+    }
+
+    func fetchAllRemoteCommands() async -> [RemoteCommandRecord] {
+        guard let token = activeSessionToken,
+              var comps = URLComponents(
+                  url: remoteEndpoint("api", "remote", "pending"),
+                  resolvingAgainstBaseURL: false
+              ) else { return [] }
+        comps.queryItems = [URLQueryItem(name: "all", value: "1")]
+        guard let reqURL = comps.url else { return [] }
+        var req = URLRequest(url: reqURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        req.httpMethod = "GET"
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let rawCmds = obj["commands"] as? [[String: Any]],
+                  let cmdData = try? JSONSerialization.data(withJSONObject: rawCmds),
+                  let decoded = try? JSONDecoder().decode([RemoteCommandRecord].self, from: cmdData) else {
+                return []
+            }
+            return decoded
+        } catch {
+            return []
+        }
+    }
+
+    func ackRemoteCommand(commandId: String, approved: Bool) async -> RemoteCommandRecord? {
+        guard let token = activeSessionToken, !commandId.isEmpty else { return nil }
+        var req = URLRequest(
+            url: remoteEndpoint("api", "remote", "ack"),
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: 10
+        )
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "command_id": commandId,
+            "approved": approved,
+            "source_device": "mobile"
+        ])
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let rawCmd = obj["command"] as? [String: Any],
+                  let cmdData = try? JSONSerialization.data(withJSONObject: rawCmd) else {
+                return nil
+            }
+            let decoded = try? JSONDecoder().decode(RemoteCommandRecord.self, from: cmdData)
+            if !approved {
+                pendingRemoteCommands.removeAll { $0.commandId == commandId }
+            }
+            return decoded
+        } catch {
+            return nil
+        }
+    }
+
+    func postRemoteWebRTCSignal(sessionId: String, kind: String, payload: [String: Any]) async -> Bool {
+        guard let token = activeSessionToken, !sessionId.isEmpty, !kind.isEmpty else { return false }
+        var req = URLRequest(
+            url: remoteEndpoint("api", "remote", "signal"),
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: 10
+        )
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "session_id": sessionId,
+            "sender": "mobile",
+            "target": "pc",
+            "kind": kind,
+            "payload": payload
+        ])
+        do {
+            let (_, resp) = try await session.data(for: req)
+            return (resp as? HTTPURLResponse).map { (200...299).contains($0.statusCode) } ?? false
+        } catch {
+            return false
+        }
+    }
+
+    func pollRemoteWebRTCSignals(sessionId: String) async -> [[String: Any]] {
+        guard let token = activeSessionToken,
+              var comps = URLComponents(
+                  url: remoteEndpoint("api", "remote", "signal"),
+                  resolvingAgainstBaseURL: false
+              ) else { return [] }
+        var items = [
+            URLQueryItem(name: "target", value: "mobile"),
+            URLQueryItem(name: "consume", value: "1")
+        ]
+        if !sessionId.isEmpty {
+            items.append(URLQueryItem(name: "session_id", value: sessionId))
+        }
+        comps.queryItems = items
+        guard let reqURL = comps.url else { return [] }
+        var req = URLRequest(url: reqURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        req.httpMethod = "GET"
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let signals = obj["signals"] as? [[String: Any]] else {
+                return []
+            }
+            return signals
+        } catch {
+            return []
         }
     }
 

@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <title>PinePlay Remote Host</title>
+</head>
+<body style="margin:0;background:#000;overflow:hidden;">
+  <script>
+    (() => {
+      "use strict";
+      let mediaStream = null;
+      let peer = null;
+      let activeSessionId = "";
+      let activeConfig = {
+        maxWidth: 1280,
+        maxHeight: 720,
+        maxFrameRate: 18,
+        maxBitrateBps: 1800000,
+        iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
+      };
+      let pendingCandidates = [];
+      let remoteDescriptionSet = false;
+
+      function report(status, detail = "") {
+        if (window.pineRemoteHost && window.pineRemoteHost.reportState) {
+          window.pineRemoteHost.reportState({ status, detail, sessionId: activeSessionId });
+        }
+      }
+
+      function sendSignal(kind, payload = {}, sessionId = activeSessionId) {
+        if (!sessionId || !window.pineRemoteHost || !window.pineRemoteHost.sendSignal) return;
+        window.pineRemoteHost.sendSignal({
+          session_id: sessionId,
+          kind,
+          payload,
+        });
+      }
+
+      function closePeerOnly() {
+        pendingCandidates = [];
+        remoteDescriptionSet = false;
+        if (peer) {
+          try {
+            peer.onicecandidate = null;
+            peer.onconnectionstatechange = null;
+            peer.close();
+          } catch {
+            // ignore
+          }
+          peer = null;
+        }
+      }
+
+      function stopAll() {
+        closePeerOnly();
+        activeSessionId = "";
+        if (mediaStream) {
+          try {
+            for (const track of mediaStream.getTracks()) track.stop();
+          } catch {
+            // ignore
+          }
+          mediaStream = null;
+        }
+        report("off", "Đang tắt");
+      }
+
+      async function ensureScreenStream(cfg) {
+        if (mediaStream && mediaStream.getVideoTracks().some((t) => t.readyState === "live")) {
+          return mediaStream;
+        }
+        const width = Math.min(1920, Math.max(640, Number(cfg.maxWidth || 1280)));
+        const height = Math.min(1080, Math.max(360, Number(cfg.maxHeight || 720)));
+        const fps = Math.min(20, Math.max(5, Number(cfg.maxFrameRate || 18)));
+        mediaStream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: {
+            mandatory: {
+              chromeMediaSource: "desktop",
+              chromeMediaSourceId: cfg.sourceId,
+              maxWidth: width,
+              maxHeight: height,
+              maxFrameRate: fps,
+            },
+          },
+        });
+        return mediaStream;
+      }
+
+      async function createOfferForSession(sessionId, iceServersOverride) {
+        closePeerOnly();
+        activeSessionId = sessionId;
+        const stream = await ensureScreenStream(activeConfig);
+        const iceServers = Array.isArray(iceServersOverride) && iceServersOverride.length > 0
+          ? iceServersOverride
+          : activeConfig.iceServers;
+        peer = new RTCPeerConnection({ iceServers });
+
+        for (const track of stream.getVideoTracks()) {
+          const sender = peer.addTrack(track, stream);
+          if (sender && typeof sender.getParameters === "function" && typeof sender.setParameters === "function") {
+            try {
+              const params = sender.getParameters() || {};
+              params.encodings = Array.isArray(params.encodings) && params.encodings.length > 0 ? params.encodings : [{}];
+              params.encodings[0].maxBitrate = Math.min(2500000, Math.max(500000, Number(activeConfig.maxBitrateBps || 1800000)));
+              params.encodings[0].maxFramerate = Math.min(20, Math.max(5, Number(activeConfig.maxFrameRate || 18)));
+              await sender.setParameters(params);
+            } catch {
+              // Keep browser defaults if setParameters is unsupported
+            }
+          }
+        }
+
+        peer.onicecandidate = (ev) => {
+          if (ev && ev.candidate && activeSessionId === sessionId) {
+            sendSignal("ice", { candidate: ev.candidate.toJSON ? ev.candidate.toJSON() : ev.candidate }, sessionId);
+          }
+        };
+        peer.onconnectionstatechange = () => {
+          if (!peer) return;
+          const st = peer.connectionState;
+          if (st === "connected") report("connected", "Đã kết nối điện thoại");
+          else if (st === "connecting" || st === "new") report("connecting", "Đang kết nối điện thoại...");
+          else if (st === "disconnected" || st === "failed" || st === "closed") report("waiting", "Đang chờ điện thoại...");
+        };
+
+        const offer = await peer.createOffer({ offerToReceiveVideo: false, offerToReceiveAudio: false });
+        await peer.setLocalDescription(offer);
+        sendSignal("offer", { sdp: offer.sdp, type: offer.type }, sessionId);
+        report("connecting", "Đã gửi tín hiệu tới điện thoại...");
+      }
+
+      async function handleRemoteAnswer(sessionId, payload) {
+        if (!peer || sessionId !== activeSessionId || !payload || !payload.sdp) return;
+        await peer.setRemoteDescription(new RTCSessionDescription({ type: payload.type || "answer", sdp: payload.sdp }));
+        remoteDescriptionSet = true;
+        for (const cand of pendingCandidates) {
+          try {
+            await peer.addIceCandidate(new RTCIceCandidate(cand));
+          } catch {
+            // ignore stale candidate
+          }
+        }
+        pendingCandidates = [];
+      }
+
+      async function handleRemoteIce(sessionId, payload) {
+        const cand = payload && payload.candidate ? payload.candidate : null;
+        if (!cand || sessionId !== activeSessionId) return;
+        if (!peer || !remoteDescriptionSet) {
+          pendingCandidates.push(cand);
+          return;
+        }
+        try {
+          await peer.addIceCandidate(new RTCIceCandidate(cand));
+        } catch {
+          // ignore stale candidate
+        }
+      }
+
+      if (window.pineRemoteHost && window.pineRemoteHost.onCommand) {
+        window.pineRemoteHost.onCommand(async (cmd) => {
+          try {
+            if (!cmd || !cmd.type) return;
+            if (cmd.type === "start") {
+              activeConfig = { ...activeConfig, ...cmd };
+              await ensureScreenStream(activeConfig);
+              report("waiting", "Đang chờ điện thoại kết nối...");
+            } else if (cmd.type === "request_offer") {
+              await createOfferForSession(cmd.session_id, cmd.payload && cmd.payload.iceServers);
+            } else if (cmd.type === "answer") {
+              await handleRemoteAnswer(cmd.session_id, cmd.payload);
+            } else if (cmd.type === "ice") {
+              await handleRemoteIce(cmd.session_id, cmd.payload);
+            } else if (cmd.type === "hangup") {
+              if (!cmd.session_id || cmd.session_id === activeSessionId) {
+                closePeerOnly();
+                activeSessionId = "";
+                report("waiting", "Đang chờ điện thoại kết nối...");
+              }
+            } else if (cmd.type === "stop") {
+              stopAll();
+            }
+          } catch (err) {
+            report("error", err && err.message ? err.message : "Không thể chia sẻ màn hình.");
+          }
+        });
+      }
+    })();
+  </script>
+</body>
+</html>

@@ -16,6 +16,7 @@ const {
   session,
   shell,
   clipboard,
+  screen,
 } = require("electron");
 
 const { PLATFORMS, ensureMediaFolders } = require("../config/app-config");
@@ -27,6 +28,7 @@ const { MediaDownloader } = require("./downloader");
 const { StudioEngine } = require("./studio-engine");
 const { PipWindowController } = require("./pip-window");
 const { SnipOverlayController } = require("./snip-overlay");
+const { RemoteScreenHost, processRemoteCommand } = require("./remote-screen");
 const { GeminiClient, buildExtractionPrompt } = require("../ai/gemini-client");
 const { ContentScanner } = require("../ai/content-scanner");
 const { LocalRouter } = require("../ai/local-router");
@@ -85,12 +87,15 @@ let isQuitting = false;
 let hasShownMain = false;
 let pollTimer = null;
 let sweepTimer = null;
+let remoteCmdTimer = null;
+const inFlightRemoteCommandIds = new Set();
 
 let accountStore = null;
 let authSync = null;
 let modelManager = null;
 let pcExecutor = null;
 let localRouter = null;
+let remoteScreenHost = null;
 let activeAiAbort = null;
 let downloader = null;
 let studioEngine = null;
@@ -471,6 +476,13 @@ function quitCleanly(exitCode = null) {
   if (sweepTimer) {
     clearInterval(sweepTimer);
     sweepTimer = null;
+  }
+  if (remoteCmdTimer) {
+    clearInterval(remoteCmdTimer);
+    remoteCmdTimer = null;
+  }
+  if (remoteScreenHost) {
+    remoteScreenHost.stop().catch(() => null);
   }
   if (appUpdater) {
     appUpdater.stopPeriodicChecks();
@@ -1255,9 +1267,59 @@ function registerIpcHandlers() {
 
     // New 9 yellow-tier PC actions
     if (YELLOW_ACTIONS.has(action) && pcExecutor) {
-      return await pcExecutor.execute(action, args, { confirmed: true, sourceDevice });
+      const execRes = await pcExecutor.execute(action, args, { confirmed: true, sourceDevice });
+      if (pendingAction?.command_id && authSync && typeof authSync.ackRemoteCommand === "function") {
+        const finalStatus = execRes && execRes.blocked ? "blocked" : execRes && execRes.ok ? "done" : "error";
+        await authSync
+          .ackRemoteCommand({
+            command_id: String(pendingAction.command_id),
+            status: finalStatus,
+            risk_tier: finalStatus === "blocked" ? "red" : "yellow",
+            requires_confirm: false,
+            resolved_action: action,
+            result_text: (execRes && execRes.text) || "",
+            source_device: "pc",
+          })
+          .catch(() => null);
+      }
+      return execRes;
     }
     return { ok: false, text: `Không thể xác nhận hành động không hợp lệ: ${action}` };
+  });
+
+  ipcMain.handle("remote-screen:status", () =>
+    remoteScreenHost
+      ? remoteScreenHost.getStatus()
+      : { enabled: false, status: "off", statusText: "Đang tắt" }
+  );
+
+  ipcMain.handle("remote-screen:set-enabled", async (_ev, enabled) => {
+    if (!remoteScreenHost) return { ok: false, enabled: false, status: "off", statusText: "Đang tắt" };
+    if (enabled) {
+      return await remoteScreenHost.start();
+    }
+    return await remoteScreenHost.stop();
+  });
+
+  ipcMain.handle("remote-host:signal", async (ev, payload) => {
+    if (!remoteScreenHost || !remoteScreenHost.peerWindow || remoteScreenHost.peerWindow.isDestroyed()) {
+      return false;
+    }
+    if (ev.sender !== remoteScreenHost.peerWindow.webContents) {
+      return false;
+    }
+    return remoteScreenHost.handleHostSignal(payload);
+  });
+
+  ipcMain.handle("remote-host:state", (ev, payload) => {
+    if (!remoteScreenHost || !remoteScreenHost.peerWindow || remoteScreenHost.peerWindow.isDestroyed()) {
+      return false;
+    }
+    if (ev.sender !== remoteScreenHost.peerWindow.webContents) {
+      return false;
+    }
+    remoteScreenHost.handleHostState(payload);
+    return true;
   });
 
   ipcMain.handle("ai:get-hw-profile", async () => {
@@ -1425,6 +1487,23 @@ function initServices() {
     ollamaUrl: accountStore.getPublicSettings().ollamaUrl,
     getSettings: () => accountStore.getPublicSettings(),
     probeHardwareFn: () => probeHardware(),
+  });
+  remoteScreenHost = new RemoteScreenHost({
+    authSync,
+    preloadPath: path.join(PRELOAD_DIR, "remote-screen-preload.js"),
+    htmlPath: path.join(__dirname, "remote-screen-host.html"),
+    getDesktopSources: () =>
+      desktopCapturer.getSources({
+        types: ["screen"],
+        thumbnailSize: { width: 160, height: 90 },
+      }),
+    getPrimaryDisplayId: () => {
+      const primary = screen.getPrimaryDisplay();
+      return primary ? primary.id : "";
+    },
+    onStatusChange: (status) => {
+      emitToShell("remote-screen:status-changed", status);
+    },
   });
 
   toolsRouter = new ToolsRouter({
@@ -1740,6 +1819,34 @@ if (!isSmokeTest && !app.requestSingleInstanceLock()) {
     if (!isSmokeTest) {
       pollTimer = setInterval(() => pollYouTubePlaybackState(), 1400);
       sweepTimer = setInterval(() => runMemoryOptimizationSweep(false), 90 * 1000);
+      remoteCmdTimer = setInterval(() => {
+        if (!authSync || !authSync.hasActiveSession()) return;
+        const settings = accountStore ? accountStore.getPublicSettings() : {};
+        const shouldPoll = Boolean((remoteScreenHost && remoteScreenHost.enabled) || settings.mobilePairingEnabled);
+        if (!shouldPoll) return;
+        authSync
+          .fetchPendingRemoteCommandsV2()
+          .then(async (cmds) => {
+            for (const cmd of cmds) {
+              const key = `${cmd.command_id}:${cmd.status}`;
+              if (!cmd.command_id || inFlightRemoteCommandIds.has(key)) continue;
+              inFlightRemoteCommandIds.add(key);
+              try {
+                await processRemoteCommand({
+                  command: cmd,
+                  localRouter,
+                  pcExecutor,
+                  toolsRouter,
+                  authSync,
+                  onUiNotify: (payload) => emitToShell("ai:result", payload),
+                });
+              } finally {
+                inFlightRemoteCommandIds.delete(key);
+              }
+            }
+          })
+          .catch(() => null);
+      }, 2500);
       if (appUpdater) {
         appUpdater.startPeriodicChecks();
       }
@@ -1749,6 +1856,13 @@ if (!isSmokeTest && !app.requestSingleInstanceLock()) {
   app.on("before-quit", () => {
     if (!isQuitting) {
       isQuitting = true;
+      if (remoteCmdTimer) {
+        clearInterval(remoteCmdTimer);
+        remoteCmdTimer = null;
+      }
+      if (remoteScreenHost) {
+        remoteScreenHost.stop().catch(() => null);
+      }
       if (localRouter && typeof localRouter.unloadLocalBrains === "function") {
         localRouter.unloadLocalBrains(1200).catch(() => null);
       }

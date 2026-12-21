@@ -19,6 +19,7 @@ struct UnifiedSettingsView: View {
     @State private var diagnosticsNotice: String?
     @State private var showAdvancedConfig = false
     @State private var showYouTubeSignOutConfirm = false
+    @State private var showRemotePCControl = false
     @State private var personalKeyInput = ""
     @State private var cacheNotice: String?
     @State private var storageBytes: Int64 = 0
@@ -87,6 +88,9 @@ struct UnifiedSettingsView: View {
                 }
             } message: {
                 Text("Thao tác này xóa phiên đăng nhập Google/YouTube đang lưu trên trình xem của ứng dụng.")
+            }
+            .fullScreenCover(isPresented: $showRemotePCControl) {
+                RemotePCControlView(vault: vault)
             }
         }
         .preferredColorScheme(.dark)
@@ -257,6 +261,19 @@ struct UnifiedSettingsView: View {
             } label: {
                 HStack {
                     Label("Mở Trợ lý thông minh", systemImage: "sparkles")
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Button {
+                PineHaptics.light()
+                showRemotePCControl = true
+            } label: {
+                HStack {
+                    Label("Điều khiển PC từ xa", systemImage: "display")
                     Spacer()
                     Image(systemName: "chevron.right")
                         .font(.caption)
