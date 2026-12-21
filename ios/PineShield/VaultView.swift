@@ -209,8 +209,8 @@ struct PineAssistantSheet: View {
                         Text("Cần xác nhận trên điện thoại · \(cmd.action)")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(.orange)
-                        if !cmd.userText.isEmpty {
-                            Text(cmd.userText)
+                        if let userText = cmd.userText, !userText.isEmpty {
+                            Text(userText)
                                 .font(.caption)
                                 .foregroundStyle(.white)
                         }
@@ -284,14 +284,14 @@ struct PineAssistantSheet: View {
                                 }
                                 .font(.caption.weight(.semibold))
                                 .buttonStyle(.bordered)
-                                .tint(feedbackSent == "ok" ? PineTheme.emerald : .secondary)
+                                .tint(feedbackSent == "ok" ? PineTheme.emerald : Color.secondary)
 
                                 Button("👎 Chưa đúng") {
                                     sendFeedback("bad")
                                 }
                                 .font(.caption.weight(.semibold))
                                 .buttonStyle(.bordered)
-                                .tint(feedbackSent == "bad" ? .orange : .secondary)
+                                .tint(feedbackSent == "bad" ? Color.orange : Color.secondary)
                             }
                         }
                         .padding()

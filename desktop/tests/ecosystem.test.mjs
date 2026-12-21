@@ -464,3 +464,68 @@ test("router-regression.jsonl fixture cases all pass validator and router checks
     }
   }
 });
+
+test("FALLBACK_CONTRACT matches shared/sync-contract.json 1-to-1", () => {
+  const { FALLBACK_CONTRACT } = require(path.join(SRC_ROOT, "ai", "core-bridge.js"));
+  const sharedPath = path.resolve(DESKTOP_ROOT, "..", "shared", "sync-contract.json");
+  const sharedContract = JSON.parse(fs.readFileSync(sharedPath, "utf8"));
+  assert.deepEqual(FALLBACK_CONTRACT, sharedContract);
+});
+
+test("local-router sends think:false + JSON schema + repeat_penalty:1.15 for 8B ROUTER_JSON while keeping lightweight v0.7 defaults intact", async () => {
+  const { ROUTER_JSON_SCHEMA } = require(path.join(SRC_ROOT, "ai", "core-bridge.js"));
+  const captured8b = [];
+  const router8b = new LocalRouter({
+    skipLog: true,
+    model: "pineplay-brain-8b-v2",
+    probeHardwareFn: async () => ({ platform: "win32", logicalCores: 12, totalRamMb: 16384, freeRamMb: 8000, vramTotalMb: 4096 }),
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      if (u.endsWith("/api/tags")) {
+        return new Response(JSON.stringify({ models: [{ name: "pineplay-brain-8b-v2" }] }), { status: 200 });
+      }
+      captured8b.push(JSON.parse(String(init.body || "{}")));
+      return new Response(
+        JSON.stringify({
+          message: { content: '{"action":"sys_health","args":{"scope":"memory_gpu"},"requires_confirm":false}' },
+        }),
+        { status: 200 }
+      );
+    },
+  });
+  await router8b.route("kiểm tra tình trạng bộ nhớ của máy tính giúp mình", { skipLog: true });
+  assert.equal(captured8b.length, 1);
+  assert.equal(captured8b[0].stream, false);
+  assert.equal(captured8b[0].think, false);
+  assert.deepEqual(captured8b[0].format, ROUTER_JSON_SCHEMA);
+  assert.equal(captured8b[0].options.repeat_penalty, 1.15);
+  assert.equal(captured8b[0].options.repeat_last_n, 64);
+  assert.equal(captured8b[0].options.num_ctx, 2048);
+
+  const capturedLight = [];
+  const routerLight = new LocalRouter({
+    skipLog: true,
+    model: "pineplay-router-v07-lowvram",
+    probeHardwareFn: async () => ({ platform: "win32", logicalCores: 8, totalRamMb: 8192, freeRamMb: 4000, vramTotalMb: 2048 }),
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      if (u.endsWith("/api/tags")) {
+        return new Response(JSON.stringify({ models: [{ name: "pineplay-router-v07-lowvram" }] }), { status: 200 });
+      }
+      capturedLight.push(JSON.parse(String(init.body || "{}")));
+      return new Response(
+        JSON.stringify({
+          message: { content: '<think>ok</think>\n{"action":"sys_health","args":{"scope":"memory_gpu"},"requires_confirm":false}' },
+        }),
+        { status: 200 }
+      );
+    },
+  });
+  await routerLight.route("kiểm tra tình trạng bộ nhớ của máy tính giúp mình", { skipLog: true });
+  assert.equal(capturedLight.length, 1);
+  assert.equal(capturedLight[0].stream, false);
+  assert.equal("think" in capturedLight[0], false);
+  assert.equal("format" in capturedLight[0], false);
+  assert.equal(capturedLight[0].options.repeat_penalty, 1.0);
+  assert.equal(capturedLight[0].options.num_ctx, 2048);
+});

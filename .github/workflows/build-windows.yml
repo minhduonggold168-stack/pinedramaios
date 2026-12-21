@@ -38,6 +38,11 @@ jobs:
             Write-Host "::error::desktop/tests/desktop.test.mjs failed"
             exit 1
           }
+          node --test desktop/tests/ecosystem.test.mjs
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::desktop/tests/ecosystem.test.mjs failed"
+            exit 1
+          }
 
       - name: Install desktop dependencies
         working-directory: desktop

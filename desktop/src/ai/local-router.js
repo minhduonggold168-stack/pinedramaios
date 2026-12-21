@@ -24,6 +24,7 @@ const {
   resolveAllowedRoots,
 } = require("../main/pc-executor");
 const {
+  ROUTER_JSON_SCHEMA,
   SYNC_CONTRACT,
   canonicalizeDecision,
   normalizeEnvelope,
@@ -51,6 +52,16 @@ const ROUTER_JSON_OPTIONS = Object.freeze({
   stop: ["<|im_end|>", "<|endoftext|>"],
 });
 
+const ROUTER_8B_OPTIONS = Object.freeze({
+  temperature: 0.0,
+  top_k: 1,
+  repeat_penalty: 1.15,
+  repeat_last_n: 64,
+  num_predict: 256,
+  num_ctx: 2048,
+  stop: ["<|im_end|>", "<|endoftext|>"],
+});
+
 const CODE_MATH_OPTIONS = Object.freeze({
   temperature: 0.6,
   top_p: 0.95,
@@ -59,6 +70,10 @@ const CODE_MATH_OPTIONS = Object.freeze({
   num_predict: 1024,
   stop: ["<|im_end|>", "<|endoftext|>"],
 });
+
+function isEightBillionModel(modelName) {
+  return /(?:^|[-_])8b(?:[-_:]|$)/i.test(String(modelName || "").trim());
+}
 
 const LEGACY_CONFIRM_REQUIRED = new Set(["download_current", "clear_cache", "close_current_tab"]);
 const CONFIRM_REQUIRED = new Set([...LEGACY_CONFIRM_REQUIRED, ...YELLOW_ACTIONS]);
@@ -690,6 +705,8 @@ class LocalRouter {
       opts.brainEnabled !== undefined
         ? String(opts.brainEnabled)
         : process.env.PINEPLAY_BRAIN_ENABLED ?? "0";
+    this.think = opts.think;
+    this.jsonSchemaFormat = opts.jsonSchemaFormat;
     this.corePipeEndpoint = opts.corePipeEndpoint ?? getCorePipeEndpoint();
     this.tagsCache = { fetchedAt: 0, reachable: false, models: [] };
     this.tagsCacheTtlMs = Number(opts.tagsCacheTtlMs || 15000);
@@ -787,12 +804,44 @@ class LocalRouter {
 
   async _callOllama(promptText, { targetModel, brainMode, profile }, trace) {
     const baseUrl = this._getOllamaBaseUrl();
+    const is8b = isEightBillionModel(targetModel);
     const systemPrompt = brainMode === "CODE_MATH" ? CODE_MATH_SYSTEM : ROUTER_JSON_SYSTEM;
     const baseOpts =
       brainMode === "CODE_MATH"
-        ? { ...CODE_MATH_OPTIONS, num_ctx: profile.brainCtx || 4096 }
-        : { ...ROUTER_JSON_OPTIONS, num_ctx: profile.routerCtx || 2048 };
+        ? {
+            ...CODE_MATH_OPTIONS,
+            ...(is8b ? { repeat_penalty: 1.15, repeat_last_n: 64 } : {}),
+            num_ctx: profile.brainCtx || (is8b ? 2048 : 4096),
+          }
+        : is8b
+          ? { ...ROUTER_8B_OPTIONS, num_ctx: 2048 }
+          : { ...ROUTER_JSON_OPTIONS, num_ctx: profile.routerCtx || 2048 };
     const options = buildOllamaOptions(baseOpts, profile);
+
+    const requestBody = {
+      model: targetModel,
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: promptText },
+      ],
+      stream: false,
+      keep_alive: profile.keepAlive || this.keepAlive,
+      options,
+    };
+
+    const useThinkFalse = this.think === false || (this.think === undefined && is8b);
+    if (useThinkFalse) {
+      requestBody.think = false;
+    } else if (this.think === true) {
+      requestBody.think = true;
+    }
+
+    const useSchemaFormat =
+      brainMode === "ROUTER_JSON" &&
+      (this.jsonSchemaFormat === true || (this.jsonSchemaFormat === undefined && is8b));
+    if (useSchemaFormat) {
+      requestBody.format = ROUTER_JSON_SCHEMA;
+    }
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
@@ -802,16 +851,7 @@ class LocalRouter {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         signal: controller.signal,
-        body: JSON.stringify({
-          model: targetModel,
-          messages: [
-            { role: "system", content: systemPrompt },
-            { role: "user", content: promptText },
-          ],
-          stream: false,
-          keep_alive: profile.keepAlive || this.keepAlive,
-          options,
-        }),
+        body: JSON.stringify(requestBody),
       });
       if (!resp || !resp.ok) {
         throw new Error(`HTTP ${resp ? resp.status : 0}`);
@@ -1022,10 +1062,13 @@ module.exports = {
   ROUTER_JSON_SYSTEM,
   CODE_MATH_SYSTEM,
   ROUTER_JSON_OPTIONS,
+  ROUTER_8B_OPTIONS,
   CODE_MATH_OPTIONS,
+  ROUTER_JSON_SCHEMA,
   DEFAULT_MODEL,
   DEFAULT_BRAIN,
   FALLBACK_ROUTER_MODEL,
+  isEightBillionModel,
   getDefaultLogDir,
   stripAccents,
   isPureNegation,

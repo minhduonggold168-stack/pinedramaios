@@ -61,7 +61,7 @@ struct RemotePendingCommand: Codable, Identifiable, Equatable, Sendable {
     var id: String { commandId }
     let commandId: String
     let action: String
-    let userText: String
+    let userText: String?
     let riskTier: String
     let sourceDevice: String
     let requiresConfirm: Bool
