@@ -1018,3 +1018,167 @@ test("Worker sanitizes quoted secret, supports multiple GOOGLE_CLIENT_IDS + iOS 
   assert.equal(ytJson.items.length, 1);
   assert.equal(ytJson.items[0].id, "dQw4w9WgXcQ");
 });
+
+test("remote commands, router feedback, and device status enforce auth, red-tier block, forced yellow confirm, and backward compatibility", async () => {
+  _resetTestState();
+  const rsa = await createTestRsaIdentity("kid-remote");
+  const { env, fetchImpl } = createEnvAndFetch([rsa.publicJwk]);
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  // 1. Unauthenticated requests MUST fail with 401
+  for (const [method, pathUrl, body] of [
+    ["POST", "https://bridge.example/remote/command", { action: "sys_health" }],
+    ["GET", "https://bridge.example/remote/commands", null],
+    ["POST", "https://bridge.example/router/feedback", { log_id: "l1", feedback: "ok" }],
+    ["GET", "https://bridge.example/device/status", null],
+    ["POST", "https://bridge.example/device/status", { hw_tier: "light" }],
+  ]) {
+    const res = await handleRequest(
+      new Request(pathUrl, {
+        method,
+        headers: body ? { "Content-Type": "application/json" } : {},
+        body: body ? JSON.stringify(body) : undefined,
+      }),
+      env,
+      { fetchImpl }
+    );
+    assert.equal(res.status, 401, `${method} ${pathUrl} should require auth`);
+  }
+
+  // Sign in user
+  const idToken = await signJwt(
+    rsa.keyPair.privateKey,
+    { alg: "RS256", kid: "kid-remote" },
+    {
+      iss: "https://accounts.google.com",
+      aud: "desktop-client-id.apps.googleusercontent.com",
+      sub: "sub-remote-1",
+      email: "remote@gmail.com",
+      email_verified: true,
+      exp: nowSec + 3600,
+    }
+  );
+  const auth = await (
+    await handleRequest(
+      new Request("https://bridge.example/auth/google", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id_token: idToken, device_name: "iPhone" }),
+      }),
+      env,
+      { fetchImpl }
+    )
+  ).json();
+  const headers = {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${auth.session_token}`,
+  };
+
+  // 2. Red-tier commands blocked with 403 on BOTH /remote/command and /sync
+  const redRes = await handleRequest(
+    new Request("https://bridge.example/remote/command", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ action: "fs_read_file", args: { path: "D:\\Projects\\.env" } }),
+    }),
+    env,
+    { fetchImpl }
+  );
+  assert.equal(redRes.status, 403);
+  const redJson = await redRes.json();
+  assert.equal(redJson.blocked, true);
+  assert.equal(redJson.risk_tier, "red");
+
+  const redSyncRes = await handleRequest(
+    new Request("https://bridge.example/sync", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        items: [
+          {
+            collection: "remote_commands",
+            item_id: "bad-cmd",
+            payload: { action: "term_run_powershell", args: { command: "format D:" } },
+          },
+        ],
+      }),
+    }),
+    env,
+    { fetchImpl }
+  );
+  assert.equal(redSyncRes.status, 403);
+
+  // 3. Yellow-tier command forces requires_confirm: true even if client sends false & omits schema_version/source_device
+  const yellowRes = await handleRequest(
+    new Request("https://bridge.example/remote/command", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        action: "fs_patch_file",
+        args: { path: "D:\\Projects\\demo.js", old_text: "a", new_text: "b" },
+        requires_confirm: false,
+      }),
+    }),
+    env,
+    { fetchImpl }
+  );
+  assert.equal(yellowRes.status, 200);
+  const yellowJson = await yellowRes.json();
+  assert.equal(yellowJson.command.requires_confirm, true);
+  assert.equal(yellowJson.command.risk_tier, "yellow");
+  assert.equal(yellowJson.command.status, "pending_confirm");
+  assert.equal(yellowJson.command.schema_version, 2);
+  assert.equal(yellowJson.command.source_device, "mobile");
+
+  // Confirm pending command explicitly
+  const confirmRes = await handleRequest(
+    new Request("https://bridge.example/remote/confirm", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ command_id: yellowJson.command_id, approved: true, source_device: "mobile" }),
+    }),
+    env,
+    { fetchImpl }
+  );
+  assert.equal(confirmRes.status, 200);
+  assert.equal((await confirmRes.json()).command.status, "confirmed");
+
+  // 4. Device status + mobile feedback round-trip
+  const statusPost = await handleRequest(
+    new Request("https://bridge.example/device/status", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        hw_tier: "balanced_swap",
+        model_version: "v0.7",
+        status_label: "Trợ lý nhẹ trên máy",
+        free_ram_mb: 6400,
+        total_ram_mb: 16384,
+        has_router_model: true,
+      }),
+    }),
+    env,
+    { fetchImpl }
+  );
+  assert.equal(statusPost.status, 200);
+
+  const statusGet = await (
+    await handleRequest(new Request("https://bridge.example/device/status", { headers }), env, { fetchImpl })
+  ).json();
+  assert.equal(statusGet.status.hw_tier, "balanced_swap");
+  assert.equal(statusGet.status.model_version, "v0.7");
+
+  const fbRes = await handleRequest(
+    new Request("https://bridge.example/router/feedback", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ log_id: "log-123", feedback: "ok", source_device: "mobile" }),
+    }),
+    env,
+    { fetchImpl }
+  );
+  assert.equal(fbRes.status, 200);
+  const fbJson = await fbRes.json();
+  assert.equal(fbJson.record.source_device, "mobile");
+  assert.equal(fbJson.record.schema_version, 2);
+});

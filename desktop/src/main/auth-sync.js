@@ -30,9 +30,92 @@ function formatMaskedTokenError(source, secretLength, errCode, errDesc) {
 class AuthSyncService {
   constructor(accountStore, options = {}) {
     this.accountStore = accountStore;
-    this.bridgeUrl = String(options.bridgeUrl || BRIDGE_BASE_URL).replace(/\/+$/, "");
+    this._explicitBridgeUrl = options.bridgeUrl ? String(options.bridgeUrl).replace(/\/+$/, "") : "";
+    this.bridgeUrl = this._explicitBridgeUrl || BRIDGE_BASE_URL;
     this.fetchImpl = options.fetchImpl || fetch;
     this.oauthPopupRunner = options.oauthPopupRunner || null;
+  }
+
+  getBridgeUrl() {
+    if (this._explicitBridgeUrl) return this._explicitBridgeUrl;
+    const settings = this.accountStore.getPublicSettings ? this.accountStore.getPublicSettings() : {};
+    const custom = String(settings.cloudBridgeUrl || "").trim().replace(/\/+$/, "");
+    return custom || BRIDGE_BASE_URL;
+  }
+
+  isCloudSyncOptIn() {
+    const settings = this.accountStore.getPublicSettings ? this.accountStore.getPublicSettings() : {};
+    return Boolean(settings.cloudSyncEnabled);
+  }
+
+  isMobilePairingOptIn() {
+    const settings = this.accountStore.getPublicSettings ? this.accountStore.getPublicSettings() : {};
+    return Boolean(settings.mobilePairingEnabled && settings.cloudSyncEnabled);
+  }
+
+  async publishDeviceStatus(profile = {}) {
+    if (!this.isCloudSyncOptIn()) return { ok: false, skipped: true, reason: "cloud_sync_disabled" };
+    const token = this.accountStore.getActiveSessionToken();
+    if (!token) return { ok: false, skipped: true, reason: "not_signed_in" };
+    const res = await this.fetchImpl(`${this.getBridgeUrl()}/device/status`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        schema_version: 2,
+        source_device: "pc",
+        hw_tier: profile.tier || "cloud_only",
+        model_version: profile.modelVersion || "none",
+        status_label: profile.statusLabel || "Đang dùng gợi ý web",
+        free_ram_mb: profile.freeRamMb ?? null,
+        total_ram_mb: profile.totalRamMb ?? null,
+        vram_total_mb: profile.vramTotalMb || 0,
+        has_router_model: Boolean(profile.hasRouterModel),
+      }),
+    });
+    return { ok: Boolean(res && res.ok) };
+  }
+
+  async fetchPendingRemoteCommands() {
+    if (!this.isMobilePairingOptIn()) return [];
+    const token = this.accountStore.getActiveSessionToken();
+    if (!token) return [];
+    const res = await this.fetchImpl(`${this.getBridgeUrl()}/remote/commands?status=pending_confirm`, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res || !res.ok) return [];
+    const json = await res.json().catch(() => null);
+    return Array.isArray(json?.commands) ? json.commands : [];
+  }
+
+  async confirmRemoteCommand(commandId, approved) {
+    if (!this.isCloudSyncOptIn()) return { ok: false, skipped: true };
+    const token = this.accountStore.getActiveSessionToken();
+    if (!token || !commandId) return { ok: false, skipped: true };
+    const res = await this.fetchImpl(`${this.getBridgeUrl()}/remote/confirm`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ command_id: commandId, approved: Boolean(approved), source_device: "pc" }),
+    });
+    return { ok: Boolean(res && res.ok) };
+  }
+
+  async submitRemoteFeedback(payload = {}) {
+    if (!this.isCloudSyncOptIn()) return { ok: false, skipped: true };
+    const token = this.accountStore.getActiveSessionToken();
+    if (!token) return { ok: false, skipped: true };
+    const res = await this.fetchImpl(`${this.getBridgeUrl()}/router/feedback`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        log_id: payload.logId,
+        feedback: payload.feedback,
+        note: payload.note || null,
+        source_device: payload.sourceDevice || "pc",
+        schema_version: 2,
+      }),
+    });
+    return { ok: Boolean(res && res.ok) };
   }
 
   async startGoogleSignIn(parentWindow = null) {

@@ -10,8 +10,89 @@ const ALLOWED_COLLECTIONS = [
   "projects",
   "snippets",
   "calendar",
+  "remote_commands",
+  "device_status",
+  "router_feedback",
 ];
 const ALLOWED_COLLECTION_SET = new Set(ALLOWED_COLLECTIONS);
+
+const CONTRACT_SCHEMA_VERSION = 2;
+const REMOTE_YELLOW_ACTIONS = new Set([
+  "fs_write_file",
+  "fs_patch_file",
+  "fs_move_items",
+  "term_run_python",
+  "term_run_powershell",
+  "term_git_action",
+  "app_launch",
+  "app_close_process",
+  "clipboard_write",
+  "clear_cache",
+  "download_current",
+  "close_current_tab",
+]);
+const REMOTE_RED_PATTERNS = [
+  /\b(?:format|diskpart|regedit|bcdedit|sfc)\b/i,
+  /\bsystem32\b/i,
+  /\b(?:shut\s?down|restart-computer)\b/i,
+  /\b(?:invoke-expression|iex)\s*\(/i,
+  /remove-item\b[^\n]*-recurse[^\n]*(?:[a-z]:\\(?:\s|$|"|')|windows)/i,
+  /\brm\s+-rf\s+\/(?:\s|$|\*)/i,
+  /(?:^|[\\/\s])\.env\b|\bid_rsa\b/i,
+];
+
+function hasRemoteRedPattern(text) {
+  const s = String(text || "");
+  if (!s) return false;
+  return REMOTE_RED_PATTERNS.some((re) => re.test(s));
+}
+
+function normalizeRemoteCommandEnvelope(body = {}, nowIso = new Date().toISOString()) {
+  const action = String(body.action || "").trim();
+  const args = body.args && typeof body.args === "object" && !Array.isArray(body.args) ? body.args : {};
+  const sourceDevice = body.source_device === "pc" ? "pc" : "mobile";
+  const schemaVersion = Number(body.schema_version || CONTRACT_SCHEMA_VERSION);
+  const serializedArgs = JSON.stringify(args);
+  const isRed = action === "unsupported" || hasRemoteRedPattern(serializedArgs) || hasRemoteRedPattern(String(body.user_text || ""));
+  if (isRed) {
+    return {
+      blocked: true,
+      envelope: {
+        schema_version: Number.isFinite(schemaVersion) && schemaVersion > 0 ? schemaVersion : CONTRACT_SCHEMA_VERSION,
+        source_device: sourceDevice,
+        action: "unsupported",
+        args: { reason: "Lệnh chạm tới đường dẫn bí mật hoặc thao tác hệ thống nguy hiểm bị chặn cứng." },
+        risk_tier: "red",
+        requires_confirm: false,
+        status: "blocked",
+        created_at: nowIso,
+        updated_at: nowIso,
+      },
+    };
+  }
+  const isYellow = REMOTE_YELLOW_ACTIONS.has(action);
+  return {
+    blocked: false,
+    envelope: {
+      schema_version: Number.isFinite(schemaVersion) && schemaVersion > 0 ? schemaVersion : CONTRACT_SCHEMA_VERSION,
+      source_device: sourceDevice,
+      action,
+      args,
+      risk_tier: isYellow ? "yellow" : "green",
+      // Security policy: remote yellow-tier actions ALWAYS require explicit confirmation
+      requires_confirm: isYellow ? true : Boolean(body.requires_confirm),
+      status: isYellow ? "pending_confirm" : "queued",
+      hw_tier: body.hw_tier ? String(body.hw_tier) : null,
+      brain_mode: body.brain_mode ? String(body.brain_mode) : null,
+      free_ram_mb: Number.isFinite(Number(body.free_ram_mb)) ? Number(body.free_ram_mb) : null,
+      model_version: body.model_version ? String(body.model_version) : null,
+      shadow_mismatch: body.shadow_mismatch ?? null,
+      user_text: body.user_text ? String(body.user_text).slice(0, 600) : "",
+      created_at: nowIso,
+      updated_at: nowIso,
+    },
+  };
+}
 
 const SESSION_TTL_DAYS = 90;
 const CLOCK_SKEW_MS = 30 * 1000;
@@ -881,7 +962,25 @@ export async function handleRequest(request, env = {}, options = {}) {
           return jsonResponse(request, { error: "Invalid item_id" }, 400);
         }
 
-        const payloadJson = deletedFlag ? "{}" : JSON.stringify(item.payload || {});
+        let payloadObj = deletedFlag ? {} : item.payload || {};
+        if (!deletedFlag && collection === "remote_commands") {
+          const check = normalizeRemoteCommandEnvelope(payloadObj, updatedAt);
+          if (check.blocked) {
+            return jsonResponse(
+              request,
+              {
+                ok: false,
+                blocked: true,
+                action: "unsupported",
+                risk_tier: "red",
+                error: check.envelope.args.reason,
+              },
+              403
+            );
+          }
+          payloadObj = check.envelope;
+        }
+        const payloadJson = JSON.stringify(payloadObj);
         if (new TextEncoder().encode(payloadJson).length > SYNC_MAX_ITEM_BYTES) {
           return jsonResponse(
             request,
@@ -1139,6 +1238,251 @@ export async function handleRequest(request, env = {}, options = {}) {
     } catch (err) {
       return jsonResponse(request, { ok: false, error: String(err), items: [] }, 502);
     }
+  }
+
+  if (pathname === "/remote/command") {
+    if (method !== "POST") {
+      return jsonResponse(request, { error: "Method Not Allowed" }, 405);
+    }
+    let session;
+    try {
+      session = await requireAuthenticatedSession(request, env, nowMs);
+    } catch (err) {
+      return jsonResponse(request, { error: err.message }, err.status || 500);
+    }
+    if (!session) {
+      return jsonResponse(request, { error: "Unauthorized" }, 401);
+    }
+    let body;
+    try {
+      body = await readJsonWithLimit(request, 64 * 1024);
+    } catch (err) {
+      return jsonResponse(request, { error: err.message }, err.status || 400);
+    }
+    if (!body || !String(body.action || "").trim()) {
+      return jsonResponse(request, { error: "Missing action" }, 400);
+    }
+    const nowIso = new Date(nowMs).toISOString();
+    const check = normalizeRemoteCommandEnvelope(body, nowIso);
+    if (check.blocked) {
+      return jsonResponse(
+        request,
+        { ok: false, blocked: true, action: "unsupported", risk_tier: "red", error: check.envelope.args.reason },
+        403
+      );
+    }
+    const commandId = String(body.command_id || `cmd_${crypto.randomUUID()}`).slice(0, 128);
+    const payload = { ...check.envelope, command_id: commandId };
+    await env.DB.prepare(
+      "INSERT INTO user_sync_items (user_id, collection, item_id, payload_json, updated_at, deleted) " +
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6) " +
+        "ON CONFLICT(user_id, collection, item_id) DO UPDATE SET " +
+        "payload_json = excluded.payload_json, updated_at = excluded.updated_at, deleted = excluded.deleted " +
+        "WHERE excluded.updated_at >= user_sync_items.updated_at"
+    )
+      .bind(session.userId, "remote_commands", commandId, JSON.stringify(payload), nowIso, 0)
+      .run();
+    return jsonResponse(request, { ok: true, command_id: commandId, command: payload }, 200);
+  }
+
+  if (pathname === "/remote/commands") {
+    if (method !== "GET") {
+      return jsonResponse(request, { error: "Method Not Allowed" }, 405);
+    }
+    let session;
+    try {
+      session = await requireAuthenticatedSession(request, env, nowMs);
+    } catch (err) {
+      return jsonResponse(request, { error: err.message }, err.status || 500);
+    }
+    if (!session) {
+      return jsonResponse(request, { error: "Unauthorized" }, 401);
+    }
+    const statusFilter = (url.searchParams.get("status") || "").trim();
+    const queryRes = await env.DB.prepare(
+      "SELECT collection, item_id, payload_json, updated_at, deleted FROM user_sync_items WHERE user_id = ?1 AND collection = ?2 ORDER BY updated_at ASC LIMIT 500"
+    )
+      .bind(session.userId, "remote_commands")
+      .all();
+    const commands = ((queryRes && queryRes.results) || [])
+      .filter((row) => !row.deleted)
+      .map((row) => {
+        try {
+          return { command_id: row.item_id, ...JSON.parse(row.payload_json || "{}") };
+        } catch {
+          return { command_id: row.item_id };
+        }
+      })
+      .filter((cmd) => !statusFilter || cmd.status === statusFilter);
+    return jsonResponse(request, { ok: true, commands }, 200);
+  }
+
+  if (pathname === "/remote/confirm") {
+    if (method !== "POST") {
+      return jsonResponse(request, { error: "Method Not Allowed" }, 405);
+    }
+    let session;
+    try {
+      session = await requireAuthenticatedSession(request, env, nowMs);
+    } catch (err) {
+      return jsonResponse(request, { error: err.message }, err.status || 500);
+    }
+    if (!session) {
+      return jsonResponse(request, { error: "Unauthorized" }, 401);
+    }
+    let body;
+    try {
+      body = await readJsonWithLimit(request, 16 * 1024);
+    } catch (err) {
+      return jsonResponse(request, { error: err.message }, err.status || 400);
+    }
+    const commandId = String(body?.command_id || "").trim();
+    const approved = Boolean(body?.approved);
+    if (!commandId) {
+      return jsonResponse(request, { error: "Missing command_id" }, 400);
+    }
+    const nowIso = new Date(nowMs).toISOString();
+    const listRes = await env.DB.prepare(
+      "SELECT collection, item_id, payload_json, updated_at, deleted FROM user_sync_items WHERE user_id = ?1 AND collection = ?2 ORDER BY updated_at ASC LIMIT 500"
+    )
+      .bind(session.userId, "remote_commands")
+      .all();
+    const row = ((listRes && listRes.results) || []).find((r) => r.item_id === commandId && !r.deleted);
+    if (!row) {
+      return jsonResponse(request, { error: "Command not found" }, 404);
+    }
+    let prev = {};
+    try {
+      prev = JSON.parse(row.payload_json || "{}");
+    } catch {
+      prev = {};
+    }
+    const nextPayload = {
+      ...prev,
+      status: approved ? "confirmed" : "cancelled",
+      confirmed_by: body?.source_device === "pc" ? "pc" : "mobile",
+      updated_at: nowIso,
+    };
+    await env.DB.prepare(
+      "INSERT INTO user_sync_items (user_id, collection, item_id, payload_json, updated_at, deleted) " +
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6) " +
+        "ON CONFLICT(user_id, collection, item_id) DO UPDATE SET " +
+        "payload_json = excluded.payload_json, updated_at = excluded.updated_at, deleted = excluded.deleted " +
+        "WHERE excluded.updated_at >= user_sync_items.updated_at"
+    )
+      .bind(session.userId, "remote_commands", commandId, JSON.stringify(nextPayload), nowIso, 0)
+      .run();
+    return jsonResponse(request, { ok: true, command: nextPayload }, 200);
+  }
+
+  if (pathname === "/router/feedback") {
+    if (method !== "POST") {
+      return jsonResponse(request, { error: "Method Not Allowed" }, 405);
+    }
+    let session;
+    try {
+      session = await requireAuthenticatedSession(request, env, nowMs);
+    } catch (err) {
+      return jsonResponse(request, { error: err.message }, err.status || 500);
+    }
+    if (!session) {
+      return jsonResponse(request, { error: "Unauthorized" }, 401);
+    }
+    let body;
+    try {
+      body = await readJsonWithLimit(request, 32 * 1024);
+    } catch (err) {
+      return jsonResponse(request, { error: err.message }, err.status || 400);
+    }
+    const feedback = String(body?.feedback || "").trim();
+    const logId = String(body?.log_id || "").trim();
+    if (!logId || !["ok", "bad", "cancelled", "corrected"].includes(feedback)) {
+      return jsonResponse(request, { error: "Invalid log_id or feedback" }, 400);
+    }
+    const nowIso = new Date(nowMs).toISOString();
+    const fbId = `fb_${crypto.randomUUID()}`;
+    const payload = {
+      feedback_id: fbId,
+      log_id: logId,
+      feedback,
+      note: body?.note ? String(body.note).slice(0, 600) : null,
+      source_device: body?.source_device === "pc" ? "pc" : "mobile",
+      schema_version: Number(body?.schema_version || CONTRACT_SCHEMA_VERSION),
+      extra: body?.extra && typeof body.extra === "object" ? body.extra : null,
+      created_at: nowIso,
+    };
+    await env.DB.prepare(
+      "INSERT INTO user_sync_items (user_id, collection, item_id, payload_json, updated_at, deleted) " +
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6) " +
+        "ON CONFLICT(user_id, collection, item_id) DO UPDATE SET " +
+        "payload_json = excluded.payload_json, updated_at = excluded.updated_at, deleted = excluded.deleted " +
+        "WHERE excluded.updated_at >= user_sync_items.updated_at"
+    )
+      .bind(session.userId, "router_feedback", fbId, JSON.stringify(payload), nowIso, 0)
+      .run();
+    return jsonResponse(request, { ok: true, feedback_id: fbId, record: payload }, 200);
+  }
+
+  if (pathname === "/device/status") {
+    let session;
+    try {
+      session = await requireAuthenticatedSession(request, env, nowMs);
+    } catch (err) {
+      return jsonResponse(request, { error: err.message }, err.status || 500);
+    }
+    if (!session) {
+      return jsonResponse(request, { error: "Unauthorized" }, 401);
+    }
+    if (method === "GET") {
+      const listRes = await env.DB.prepare(
+        "SELECT collection, item_id, payload_json, updated_at, deleted FROM user_sync_items WHERE user_id = ?1 AND collection = ?2 ORDER BY updated_at ASC LIMIT 500"
+      )
+        .bind(session.userId, "device_status")
+        .all();
+      const rows = ((listRes && listRes.results) || []).filter((r) => !r.deleted);
+      const latest = rows.length > 0 ? rows[rows.length - 1] : null;
+      let status = null;
+      if (latest) {
+        try {
+          status = JSON.parse(latest.payload_json || "{}");
+        } catch {
+          status = null;
+        }
+      }
+      return jsonResponse(request, { ok: true, status }, 200);
+    }
+    if (method === "POST") {
+      let body;
+      try {
+        body = await readJsonWithLimit(request, 16 * 1024);
+      } catch (err) {
+        return jsonResponse(request, { error: err.message }, err.status || 400);
+      }
+      const nowIso = new Date(nowMs).toISOString();
+      const payload = {
+        schema_version: Number(body?.schema_version || CONTRACT_SCHEMA_VERSION),
+        source_device: body?.source_device === "mobile" ? "mobile" : "pc",
+        hw_tier: String(body?.hw_tier || "cloud_only"),
+        model_version: String(body?.model_version || "none"),
+        status_label: String(body?.status_label || "Đang dùng gợi ý web"),
+        free_ram_mb: Number.isFinite(Number(body?.free_ram_mb)) ? Number(body.free_ram_mb) : null,
+        total_ram_mb: Number.isFinite(Number(body?.total_ram_mb)) ? Number(body.total_ram_mb) : null,
+        vram_total_mb: Number.isFinite(Number(body?.vram_total_mb)) ? Number(body.vram_total_mb) : 0,
+        has_router_model: Boolean(body?.has_router_model),
+        updated_at: nowIso,
+      };
+      await env.DB.prepare(
+        "INSERT INTO user_sync_items (user_id, collection, item_id, payload_json, updated_at, deleted) " +
+          "VALUES (?1, ?2, ?3, ?4, ?5, ?6) " +
+          "ON CONFLICT(user_id, collection, item_id) DO UPDATE SET " +
+          "payload_json = excluded.payload_json, updated_at = excluded.updated_at, deleted = excluded.deleted " +
+          "WHERE excluded.updated_at >= user_sync_items.updated_at"
+      )
+        .bind(session.userId, "device_status", "pc_primary", JSON.stringify(payload), nowIso, 0)
+        .run();
+      return jsonResponse(request, { ok: true, status: payload }, 200);
+    }
+    return jsonResponse(request, { error: "Method Not Allowed" }, 405);
   }
 
   return jsonResponse(request, { error: "Not Found" }, 404);

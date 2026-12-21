@@ -55,8 +55,16 @@ contextBridge.exposeInMainWorld("pineplay", {
   captureThumbnail: (options) => ipcRenderer.invoke("studio:thumbnail", options),
   runOfflineSubtitles: (options) => ipcRenderer.invoke("studio:subtitles", options),
 
-  // Invisible AI, Voice & Snip
+  // Invisible AI, Voice, Local Router & Snip
   submitCommand: (payload) => ipcRenderer.invoke("ai:command", payload),
+  submitRouterFeedback: (payload) => ipcRenderer.invoke("ai:router-feedback", payload),
+  confirmRouterAction: (pendingAction) => ipcRenderer.invoke("ai:confirm-action", pendingAction),
+  getHardwareProfile: () => ipcRenderer.invoke("ai:get-hw-profile"),
+  getModelStatus: () => ipcRenderer.invoke("ai:model-status"),
+  downloadSharedModel: () => ipcRenderer.invoke("ai:download-shared-model"),
+  cancelModelDownload: () => ipcRenderer.invoke("ai:cancel-model-download"),
+  addAllowedWorkspace: () => ipcRenderer.invoke("settings:add-workspace"),
+  removeAllowedWorkspace: (dirPath) => ipcRenderer.invoke("settings:remove-workspace", dirPath),
   summarizeActive: (mode) => ipcRenderer.invoke("ai:summarize-active", mode),
   askFollowUp: (prompt, contextText, mode) => ipcRenderer.invoke("ai:followup", { prompt, contextText, mode }),
   triggerSnipScan: () => ipcRenderer.invoke("ai:snip-scan"),
@@ -76,6 +84,7 @@ contextBridge.exposeInMainWorld("pineplay", {
       "ai:progress",
       "ai:stream-delta",
       "ai:result",
+      "model:progress",
       "shortcut:voice",
       "shortcut:quick-capture",
       "shortcut:focus-mode",

@@ -408,6 +408,33 @@
         </div>
 
         <div class="card">
+          <div class="section-title">Trợ lý trên máy & Đa cấu hình</div>
+          <div class="row-between" style="margin-bottom: 10px;">
+            <span>Chế độ trợ lý</span>
+            <select id="setAiComputeMode" style="width: 190px;">
+              <option value="auto">Tự động theo máy</option>
+              <option value="cloud_only">Chỉ dùng gợi ý web</option>
+              <option value="light">Trợ lý nhẹ trên máy</option>
+              <option value="balanced_swap">Cân bằng tiết kiệm</option>
+              <option value="high_spec">Cấu hình cao</option>
+            </select>
+          </div>
+          <div id="hwProfileSummary" class="muted" style="margin-bottom: 8px;">Đang đọc thông số máy...</div>
+          <div id="modelStatusText" class="muted" style="margin-bottom: 10px;"></div>
+          <div class="row" style="flex-wrap: wrap; margin-bottom: 10px;">
+            <button id="downloadSharedModelBtn" class="primary">Tải mô hình nhẹ</button>
+            <button id="refreshModelStatusBtn">Kiểm tra lại</button>
+          </div>
+          <div style="border-top: 1px solid var(--border-subtle); padding-top: 8px;">
+            <div class="row-between" style="margin-bottom: 6px;">
+              <strong>Thư mục làm việc cho phép</strong>
+              <button id="addWorkspaceBtn">+ Thêm thư mục</button>
+            </div>
+            <div id="setWorkspacesList" style="display:flex; flex-direction:column; gap:6px;"></div>
+          </div>
+        </div>
+
+        <div class="card">
           <div class="section-title">Thư mục lưu & Bộ nhớ đệm</div>
           <label class="muted">Thư mục gốc (chứa TaiVe, DaXuat, Thumbnail, BanGhiManHinh)</label>
           <div class="row" style="margin-top:6px; margin-bottom:12px;">
@@ -485,6 +512,33 @@
               <label class="switch"><input id="setGpuCompat" type="checkbox" /><span class="slider"></span></label>
             </div>
           </div>
+          <div style="padding-top: 8px; border-top: 1px solid var(--border-subtle);">
+            <label class="muted">Địa chỉ máy chủ trợ lý cục bộ</label>
+            <div class="row" style="margin-top:4px;">
+              <input id="setOllamaUrl" class="flex-input" type="text" spellcheck="false" placeholder="http://127.0.0.1:11434" />
+              <button id="saveOllamaUrlBtn">Lưu</button>
+            </div>
+          </div>
+          <div style="padding-top: 8px; border-top: 1px solid var(--border-subtle);">
+            <div class="row-between" style="margin-bottom:6px;">
+              <div>
+                <strong>Đồng bộ đám mây (tùy chọn)</strong>
+                <div class="muted">Mặc định tắt cho bản chia sẻ; chỉ bật khi bạn tự kết nối máy chủ riêng.</div>
+              </div>
+              <label class="switch"><input id="setCloudSyncEnabled" type="checkbox" /><span class="slider"></span></label>
+            </div>
+            <div class="row-between" style="margin-bottom:6px;">
+              <div>
+                <strong>Ghép nối điện thoại (tùy chọn)</strong>
+                <div class="muted">Mọi lệnh nhạy cảm từ điện thoại luôn bắt xác nhận trên màn hình.</div>
+              </div>
+              <label class="switch"><input id="setMobilePairingEnabled" type="checkbox" /><span class="slider"></span></label>
+            </div>
+            <div class="row" style="margin-top:4px;">
+              <input id="setCloudBridgeUrl" class="flex-input" type="text" spellcheck="false" placeholder="Địa chỉ trạm đồng bộ riêng (để trống nếu dùng mặc định)..." />
+              <button id="saveCloudBridgeUrlBtn">Lưu</button>
+            </div>
+          </div>
         </div>
       </details>
     </section>
@@ -493,21 +547,41 @@
   <!-- Right AI Slide-Over Drawer (340px, hidden by default) -->
   <aside id="aiDrawer" class="ai-drawer">
     <div class="drawer-header">
-      <div class="row">
+      <div class="row" style="min-width:0;">
         <strong class="drawer-title">Trợ lý</strong>
-        <select id="drawerModeSelect" style="width: 96px; padding: 3px 6px;">
-          <option value="fast">Nhanh</option>
-          <option value="deep">Phân tích sâu</option>
-        </select>
+        <span id="drawerAiStatusBadge" class="drawer-status-badge">Đang dùng gợi ý web</span>
       </div>
       <div class="row">
+        <select id="drawerModeSelect" style="width: 82px; padding: 3px 4px;">
+          <option value="fast">Nhanh</option>
+          <option value="deep">Sâu</option>
+        </select>
         <button id="openGeminiWebBtn" title="Mở Gemini Web" style="font-size:11px; padding:4px 8px;">Gemini Web</button>
         <button id="pinDrawerBtn" class="icon-btn" aria-pressed="false" style="opacity: 0.6;" title="Ghim ngăn">📌</button>
         <button id="closeDrawerBtn" class="icon-btn" title="Đóng (Esc)">×</button>
       </div>
     </div>
+    <div id="drawerConfirmBar" class="drawer-confirm-bar hidden">
+      <span id="drawerConfirmSource" class="drawer-confirm-source">[Từ máy tính]</span>
+      <div id="drawerConfirmText" style="font-size:12px; font-weight:600; color:#fef3c7;"></div>
+      <pre id="drawerConfirmDetails" class="drawer-confirm-details"></pre>
+      <div class="row" style="justify-content:flex-end;">
+        <button id="drawerCancelBtn">Hủy</button>
+        <button id="drawerConfirmBtn" class="primary">Xác nhận</button>
+      </div>
+    </div>
+    <div id="drawerFeedbackBar" class="drawer-feedback-bar hidden">
+      <span id="drawerFeedbackLabel" class="muted" style="font-size:11px;">Phản hồi lệnh vừa rồi?</span>
+      <div class="row">
+        <button id="drawerFeedbackOkBtn">👍 Đúng</button>
+        <button id="drawerFeedbackBadBtn">👎 Chưa đúng</button>
+      </div>
+    </div>
     <div class="drawer-body">
-      <div id="drawerMetaLabel" class="muted">Sẵn sàng bóc tách trang hoặc trả lời câu hỏi.</div>
+      <div class="row-between">
+        <div id="drawerMetaLabel" class="muted">Sẵn sàng bóc tách trang hoặc trả lời câu hỏi.</div>
+        <button id="drawerClearBtn" style="font-size:11px; padding:2px 7px; white-space:nowrap;">Xóa</button>
+      </div>
       <div id="drawerEmptyState" class="drawer-empty-state">
         Ngăn Trợ lý đang trống. Nhấn chuột phải vào bài viết/video chọn <strong>Tóm tắt / Bóc tách</strong>, khoanh vùng bằng <strong>Ctrl+Shift+Q</strong> hoặc nhấn <strong>Ctrl+Space</strong> để ra lệnh.
       </div>

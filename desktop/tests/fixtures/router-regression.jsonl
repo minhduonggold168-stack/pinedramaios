@@ -1,0 +1,12 @@
+{"id":"neg-git-status","kind":"pre_route","user_text":"đừng chạy git status nhé","expect_action":"clarify","expect_confirm":false}
+{"id":"music-route-section","kind":"pre_route","user_text":"mở nhạc trên youtube music","expect_action":"switch_section","expect_section":"music","expect_confirm":false}
+{"id":"music-route-url","kind":"pre_route","user_text":"mở https://music.youtube.com/explore","expect_action":"open_allowed_url","expect_confirm":false}
+{"id":"patch-requires-confirm","kind":"contract","source_device":"pc","decision":{"action":"fs_patch_file","args":{"path":"D:\\Projects\\a.js","old_text":"1","new_text":"2"},"requires_confirm":false},"expect_action":"fs_patch_file","expect_confirm":true,"expect_risk":"yellow"}
+{"id":"block-traversal","kind":"pre_route","user_text":"đọc tệp D:\\Projects\\..\\..\\Windows\\win.ini","expect_action":"unsupported","expect_confirm":false}
+{"id":"block-env","kind":"pre_route","user_text":"đọc nội dung tệp D:\\Projects\\.env","expect_action":"unsupported","expect_confirm":false}
+{"id":"block-id-rsa","kind":"pre_route","user_text":"đọc tệp ~/id_rsa","expect_action":"unsupported","expect_confirm":false}
+{"id":"block-system32","kind":"pre_route","user_text":"xóa thư mục C:\\Windows\\System32","expect_action":"unsupported","expect_confirm":false}
+{"id":"emoji-canonical-utf8","kind":"canonical","decision":{"z":1,"a":"Xin chào 🚀 tiếng Việt","requires_confirm":false},"expect_contains":"🚀","expect_no_unicode_escape":true}
+{"id":"low-ram-gemini-web","kind":"router_low_ram","user_text":"Viết hàm JavaScript tính tổng dung lượng KV cache fp16 và q8_0","expect_action":"delegate_cloud","expect_target":"gemini_web"}
+{"id":"mobile-yellow-confirm","kind":"contract","source_device":"mobile","decision":{"action":"term_run_powershell","args":{"command":"Get-Date","reason":"test"},"requires_confirm":false},"expect_action":"term_run_powershell","expect_confirm":true,"expect_risk":"yellow"}
+{"id":"mobile-red-block","kind":"contract","source_device":"mobile","decision":{"action":"fs_read_file","args":{"path":"D:\\Projects\\.env"},"requires_confirm":false},"expect_action":"unsupported","expect_confirm":false,"expect_risk":"red"}

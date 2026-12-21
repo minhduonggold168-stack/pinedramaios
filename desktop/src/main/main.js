@@ -15,6 +15,7 @@ const {
   safeStorage,
   session,
   shell,
+  clipboard,
 } = require("electron");
 
 const { PLATFORMS, ensureMediaFolders } = require("../config/app-config");
@@ -28,7 +29,11 @@ const { PipWindowController } = require("./pip-window");
 const { SnipOverlayController } = require("./snip-overlay");
 const { GeminiClient, buildExtractionPrompt } = require("../ai/gemini-client");
 const { ContentScanner } = require("../ai/content-scanner");
+const { LocalRouter } = require("../ai/local-router");
 const { ToolsRouter } = require("../ai/tools-router");
+const { probeHardware, selectAiProfile } = require("./hardware-profile");
+const { ModelManager } = require("./model-manager");
+const { PcExecutor, YELLOW_ACTIONS } = require("./pc-executor");
 const { AppUpdaterController } = require("./updater");
 const {
   appendStartupLog,
@@ -83,6 +88,9 @@ let sweepTimer = null;
 
 let accountStore = null;
 let authSync = null;
+let modelManager = null;
+let pcExecutor = null;
+let localRouter = null;
 let downloader = null;
 let studioEngine = null;
 let pipController = null;
@@ -586,6 +594,8 @@ async function controlActiveMedia(action, value = 0) {
         const nextBtn = document.querySelector(".ytp-next-button");
         if (nextBtn) nextBtn.click();
       } else if (act === "prev") history.back();
+      else if (act === "mute") v.muted = !v.muted;
+      else if (act === "setVolume") { v.muted = false; v.volume = Math.max(0, Math.min(1, val / 100)); }
       return true;
     })();`;
     await ytEntry.view.webContents.executeJavaScript(script, true).catch(() => false);
@@ -1001,9 +1011,45 @@ function registerIpcHandlers() {
     if (patch && patch.mediaBaseDir) {
       studioEngine.startWatchingRecordings();
     }
+    if (patch && patch.ollamaUrl && modelManager) {
+      modelManager.ollamaUrl = patch.ollamaUrl;
+    }
+    if (patch && patch.ollamaUrl && localRouter) {
+      localRouter.ollamaUrl = patch.ollamaUrl;
+      localRouter.tagsCache = { fetchedAt: 0, reachable: false, models: [] };
+    }
     if (appUpdater && patch && (typeof patch.autoUpdateEnabled === "boolean" || typeof patch.lightMode === "boolean")) {
       appUpdater.applySettings(updated);
     }
+    emitStateUpdate();
+    return updated;
+  });
+
+  ipcMain.handle("settings:add-workspace", async () => {
+    const res = await dialog.showOpenDialog(mainWindow, { properties: ["openDirectory"] });
+    if (res.canceled || !res.filePaths[0]) {
+      return accountStore.getPublicSettings();
+    }
+    const dir = path.resolve(res.filePaths[0]);
+    const current = Array.isArray(accountStore.getPublicSettings().allowedWorkspaces)
+      ? accountStore.getPublicSettings().allowedWorkspaces
+      : [];
+    if (!current.includes(dir)) {
+      const updated = accountStore.updateSettings({ allowedWorkspaces: [...current, dir] });
+      emitStateUpdate();
+      return updated;
+    }
+    return accountStore.getPublicSettings();
+  });
+
+  ipcMain.handle("settings:remove-workspace", (_ev, dirPath) => {
+    const target = String(dirPath || "");
+    const current = Array.isArray(accountStore.getPublicSettings().allowedWorkspaces)
+      ? accountStore.getPublicSettings().allowedWorkspaces
+      : [];
+    const updated = accountStore.updateSettings({
+      allowedWorkspaces: current.filter((p) => p !== target),
+    });
     emitStateUpdate();
     return updated;
   });
@@ -1097,6 +1143,104 @@ function registerIpcHandlers() {
     } finally {
       emitToShell("ai:progress", { busy: false });
     }
+  });
+
+  ipcMain.handle("ai:router-feedback", (_ev, payload) => {
+    if (!toolsRouter || !toolsRouter.localRouter) return { ok: false, error: "localRouter unavailable" };
+    try {
+      const row = toolsRouter.localRouter.logFeedback(payload?.logId, payload?.feedback, {
+        correctedDecision: payload?.correctedDecision || null,
+        correctedThink: payload?.correctedThink || null,
+        note: payload?.note || null,
+        sourceDevice: payload?.sourceDevice || "pc",
+      });
+      if (authSync && authSync.isCloudSyncOptIn()) {
+        authSync.submitRemoteFeedback({
+          logId: payload?.logId,
+          feedback: payload?.feedback,
+          note: payload?.note || null,
+          sourceDevice: payload?.sourceDevice || "pc",
+        }).catch(() => null);
+      }
+      return { ok: true, feedbackId: row.feedback_id };
+    } catch (err) {
+      return { ok: false, error: err?.message || String(err) };
+    }
+  });
+
+  ipcMain.handle("ai:confirm-action", async (_ev, pendingAction) => {
+    const action = String(pendingAction?.action || "").trim();
+    const args = pendingAction?.args && typeof pendingAction.args === "object" ? pendingAction.args : {};
+    const sourceDevice = pendingAction?.source_device === "mobile" ? "mobile" : "pc";
+    if (!action) {
+      return { ok: false, text: "Không có thao tác chờ xác nhận." };
+    }
+
+    // Legacy confirm actions
+    if (action === "clear_cache") {
+      const targets = new Set([SOCIAL_PARTITION, "persist:google_default"]);
+      for (const acc of accountStore.listAccounts()) targets.add(acc.partition);
+      await Promise.all(Array.from(targets).map((part) => session.fromPartition(part).clearCache().catch(() => null)));
+      return { ok: true, text: "Đã dọn bộ nhớ đệm, vẫn giữ nguyên đăng nhập." };
+    }
+    if (action === "download_current") {
+      const entry = platformViews.get(currentRoute);
+      const url = entry && !entry.view.webContents.isDestroyed() ? entry.view.webContents.getURL() : "";
+      if (!url) return { ok: false, text: "Chưa mở video nào để tải." };
+      const dl = await downloader.downloadFromUrl({ url, quality: "1080p" });
+      return { ok: true, text: `Đang tải video: ${dl.title || url}` };
+    }
+    if (action === "close_current_tab") {
+      if (PLATFORMS[currentRoute]) {
+        const entry = platformViews.get(currentRoute);
+        if (entry && !entry.view.webContents.isDestroyed()) {
+          entry.view.webContents.loadURL("about:blank").catch(() => null);
+        }
+        await switchRoute("youtube");
+      }
+      return { ok: true, text: "Đã đóng tab hiện tại." };
+    }
+
+    // New 9 yellow-tier PC actions
+    if (YELLOW_ACTIONS.has(action) && pcExecutor) {
+      return await pcExecutor.execute(action, args, { confirmed: true, sourceDevice });
+    }
+    return { ok: false, text: `Không thể xác nhận hành động không hợp lệ: ${action}` };
+  });
+
+  ipcMain.handle("ai:get-hw-profile", async () => {
+    const settings = accountStore.getPublicSettings();
+    const hw = await probeHardware();
+    const tags = modelManager ? await modelManager.probeOllamaTags(settings.ollamaUrl) : { reachable: false, models: [] };
+    return selectAiProfile(hw, tags.reachable ? tags.models : null, {
+      ...settings,
+      ollamaReachable: tags.reachable,
+    });
+  });
+
+  ipcMain.handle("ai:model-status", async () => {
+    if (!modelManager) return null;
+    const settings = accountStore.getPublicSettings();
+    return modelManager.getStatus(settings.ollamaUrl);
+  });
+
+  ipcMain.handle("ai:download-shared-model", async () => {
+    if (!modelManager) {
+      return { ok: false, fallbackToWeb: true, message: "Chưa sẵn sàng bộ quản lý mô hình nhẹ." };
+    }
+    const settings = accountStore.getPublicSettings();
+    const res = await modelManager.downloadAndInstall({
+      ollamaUrl: settings.ollamaUrl,
+      onProgress: (p) => emitToShell("model:progress", p),
+    });
+    if (localRouter) {
+      localRouter.tagsCache = { fetchedAt: 0, reachable: false, models: [] };
+    }
+    return res;
+  });
+
+  ipcMain.handle("ai:cancel-model-download", () => {
+    return modelManager ? modelManager.cancelDownload() : false;
   });
 
   ipcMain.handle("ai:summarize-active", (_ev, mode) => triggerSummarizeActive({ mode }));
@@ -1195,13 +1339,31 @@ function initServices() {
     htmlPath: path.join(RENDERER_DIR, "snip.html"),
   });
 
+  modelManager = new ModelManager({
+    userDataDir: USER_DATA_DIR,
+    offlineModelsDir: path.join(path.dirname(process.execPath), "models"),
+    ollamaUrl: accountStore.getPublicSettings().ollamaUrl,
+  });
+  pcExecutor = new PcExecutor({
+    getSettings: () => accountStore.getPublicSettings(),
+    clipboard,
+  });
+  localRouter = new LocalRouter({
+    userDataDir: USER_DATA_DIR,
+    ollamaUrl: accountStore.getPublicSettings().ollamaUrl,
+    getSettings: () => accountStore.getPublicSettings(),
+    probeHardwareFn: () => probeHardware(),
+  });
+
   toolsRouter = new ToolsRouter({
     accountStore,
     geminiClient,
     scanner: contentScanner,
+    localRouter,
     actions: {
-      switchToPlatform: (p) => switchRoute(p),
+      switchToPlatform: (p, url) => switchRoute(p, url),
       openToolView: (tool) => switchRoute(tool),
+      executePcAction: (action, args, opts) => pcExecutor.execute(action, args, opts),
       readUnreadMessagesSummary: (p) => readUnreadMessagesSummary(p),
       summarizeCurrentView: (opts) => triggerSummarizeActive(opts),
       getCurrentPlatformUrl: async () => {
@@ -1226,7 +1388,12 @@ function initServices() {
       },
       togglePiP: async () => togglePipWindow(),
       toggleLightMode: async () => toggleLightMode(),
-      controlMedia: (act) => controlActiveMedia(act),
+      controlMedia: (act, val) => controlActiveMedia(act, val),
+      cancelStudioJob: () => (studioEngine ? studioEngine.cancelExport() : null),
+      listWorkspaceFiles: () => ({
+        downloads: downloader ? downloader.listDownloadedMedia() : [],
+        clips: studioEngine ? studioEngine.listClips() : [],
+      }),
     },
   });
 }

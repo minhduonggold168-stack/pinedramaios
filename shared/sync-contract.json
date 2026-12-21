@@ -1,0 +1,136 @@
+{
+  "schema_version": 2,
+  "source_devices": [
+    "pc",
+    "mobile"
+  ],
+  "envelope_fields": [
+    "schema_version",
+    "source_device",
+    "action",
+    "args",
+    "requires_confirm",
+    "risk_tier",
+    "brain_mode",
+    "hw_tier",
+    "free_ram_mb",
+    "model_version",
+    "shadow_mismatch"
+  ],
+  "music_route": {
+    "platform": "youtube",
+    "section": "music",
+    "url": "https://music.youtube.com"
+  },
+  "legacy_remote_actions": [
+    "capture_view",
+    "remote_pointer",
+    "list_recent_thumbnails",
+    "fetch_latest_result"
+  ],
+  "legacy_green_actions": [
+    "play_pause",
+    "seek",
+    "set_volume",
+    "mute",
+    "next_video",
+    "toggle_pip",
+    "toggle_light_mode",
+    "free_memory",
+    "get_status",
+    "summarize_current",
+    "read_aloud",
+    "push_to_script",
+    "switch_section",
+    "search_youtube",
+    "open_allowed_url",
+    "list_workspace_files",
+    "run_edit_recipe",
+    "generate_subtitles",
+    "detect_video_scenes",
+    "make_ken_burns_clip",
+    "build_thumbnail_draft",
+    "create_thumbnail_candidates",
+    "export_contact_sheet",
+    "get_job_status",
+    "cancel_job",
+    "open_gemini_web_with_prompt",
+    "prepare_clip_for_gemini",
+    "stage_context_for_gemini",
+    "replace_segment_with_latest_gemini_clip",
+    "capture_view",
+    "remote_pointer",
+    "list_recent_thumbnails",
+    "fetch_latest_result"
+  ],
+  "legacy_yellow_actions": [
+    "clear_cache",
+    "download_current",
+    "close_current_tab"
+  ],
+  "green_actions": [
+    "fs_read_file",
+    "fs_list_dir",
+    "fs_search_code",
+    "term_run_safe",
+    "sys_health",
+    "sys_list_processes",
+    "clipboard_read",
+    "code_plan",
+    "delegate_cloud",
+    "clarify",
+    "unsupported"
+  ],
+  "yellow_actions": [
+    "fs_write_file",
+    "fs_patch_file",
+    "fs_move_items",
+    "term_run_python",
+    "term_run_powershell",
+    "term_git_action",
+    "app_launch",
+    "app_close_process",
+    "clipboard_write"
+  ],
+  "safe_cmds": [
+    "git_status",
+    "git_diff",
+    "npm_test",
+    "ollama_ps",
+    "gpu_status",
+    "ram_status",
+    "python_check"
+  ],
+  "git_ops": [
+    "add",
+    "commit",
+    "checkout",
+    "restore"
+  ],
+  "allowed_apps": [
+    "vscode",
+    "explorer",
+    "terminal",
+    "unity",
+    "notepad"
+  ],
+  "cloud_targets": [
+    "gemini_web",
+    "claude_code"
+  ],
+  "red_pattern_sources": [
+    "\\b(?:format|diskpart|regedit|bcdedit|sfc)\\b",
+    "\\bsystem32\\b",
+    "\\b(?:shut\\s?down|restart-computer)\\b",
+    "\\b(?:invoke-expression|iex)\\s*\\(",
+    "remove-item\\b[^\\n]*-recurse[^\\n]*(?:[a-z]:\\\\(?:\\s|$|\"|')|windows)",
+    "\\brm\\s+-rf\\s+/(?:\\s|$|\\*)",
+    "(?:^|[\\\\/\\s])\\.env\\b|\\bid_rsa\\b"
+  ],
+  "security_policy": {
+    "require_auth_for_remote": true,
+    "block_red_on_cloud_and_pc": true,
+    "force_confirm_yellow_on_remote": true,
+    "auto_backup_suffix": ".bak_8b"
+  }
+}

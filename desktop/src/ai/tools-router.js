@@ -1,5 +1,7 @@
 const { parseLocalCommand, SAFE_AUTO_TOOLS } = require("./command-parser");
 const { buildExtractionPrompt, getGeminiToolsDeclaration } = require("./gemini-client");
+const { LocalRouter, stripAccents, isContrastive } = require("./local-router");
+const { ALL_NEW_ACTIONS, YELLOW_ACTIONS, formatYellowConfirmDetails } = require("../main/pc-executor");
 
 async function searchYouTubePublic(query) {
   const cleanQ = String(query || "").trim();
@@ -51,6 +53,7 @@ class ToolsRouter {
     this.geminiClient = deps.geminiClient;
     this.scanner = deps.scanner;
     this.actions = deps.actions;
+    this.localRouter = deps.localRouter || new LocalRouter();
   }
 
   async runMultiSearch(query, platforms = ["youtube", "tiktok", "facebook", "discord", "local"]) {
@@ -58,7 +61,6 @@ class ToolsRouter {
     if (!cleanQ) return [];
     const results = [];
 
-    // Save search query per Google account
     const active = this.accountStore.getActiveAccount();
     this.accountStore.putLocalSyncItem(
       "search_history",
@@ -135,8 +137,15 @@ class ToolsRouter {
     return results;
   }
 
-  async handleInput({ text = "", audio = null, activePlatform = "youtube", triggerSource = "keyboard", mode = "fast", onDelta = null }) {
-    // 1. Voice audio -> Gemini multimodal audio transcription + intent
+  async handleInput({
+    text = "",
+    audio = null,
+    activePlatform = "youtube",
+    triggerSource = "keyboard",
+    sourceDevice = "pc",
+    mode = "fast",
+    onDelta = null,
+  }) {
     if (audio && audio.data) {
       if (!this.geminiClient.hasAnyAiCredential()) {
         return {
@@ -153,11 +162,11 @@ class ToolsRouter {
         tools: getGeminiToolsDeclaration(),
       });
       if (audioRes.functionCall && SAFE_AUTO_TOOLS.includes(audioRes.functionCall.name)) {
-        return this.executeToolCall(audioRes.functionCall, { triggerSource, activePlatform, mode, onDelta });
+        return this.executeToolCall(audioRes.functionCall, { triggerSource, activePlatform, mode, onDelta, sourceDevice });
       }
       const parsedSpoken = parseLocalCommand(audioRes.text || "", activePlatform);
       if (parsedSpoken) {
-        return this.executeLocalResult(parsedSpoken, { triggerSource, activePlatform, mode, onDelta });
+        return this.executeLocalResult(parsedSpoken, { triggerSource, activePlatform, mode, onDelta, sourceDevice });
       }
       return {
         ok: true,
@@ -167,14 +176,55 @@ class ToolsRouter {
       };
     }
 
-    // 2. Tier-1 0ms deterministic local command router
-    const local = parseLocalCommand(text, activePlatform);
-    if (local) {
-      return this.executeLocalResult(local, { triggerSource, activePlatform, mode, onDelta, originalText: text });
+    const trimmedText = String(text || "").trim();
+    const hasLocalRouter = Boolean(this.localRouter && this.localRouter.enabled && trimmedText);
+    const pre = hasLocalRouter ? this.localRouter.preRoute(trimmedText) : { decision: null, route: null };
+    const contrastive = hasLocalRouter ? isContrastive(stripAccents(trimmedText)) : false;
+
+    if (hasLocalRouter && pre.decision) {
+      const routed = await this.localRouter.route(trimmedText, {
+        sessionId: activePlatform || null,
+        sourceApp: sourceDevice === "mobile" ? "pineplay-ios" : "pineplay-desktop",
+        sourceDevice,
+        extra: { activePlatform, triggerSource, mode },
+      });
+      const gateRes = await this.executeLocalRouterDecision(routed.decision, routed.meta, {
+        triggerSource,
+        activePlatform,
+        mode,
+        onDelta,
+        sourceDevice,
+        originalText: trimmedText,
+      });
+      if (gateRes) return gateRes;
     }
 
-    // 3. Fallback: if looks like a question/command sentence and Gemini available, use Function Calling
-    if (this.geminiClient.hasAnyAiCredential() && text.trim().split(/\s+/).length >= 4) {
+    if (!contrastive) {
+      const local = parseLocalCommand(text, activePlatform);
+      if (local) {
+        return this.executeLocalResult(local, { triggerSource, activePlatform, mode, onDelta, sourceDevice, originalText: text });
+      }
+    }
+
+    if (hasLocalRouter && (contrastive || trimmedText.split(/\s+/).filter(Boolean).length >= 3)) {
+      const routed = await this.localRouter.route(trimmedText, {
+        sessionId: activePlatform || null,
+        sourceApp: sourceDevice === "mobile" ? "pineplay-ios" : "pineplay-desktop",
+        sourceDevice,
+        extra: { activePlatform, triggerSource, mode },
+      });
+      const tier2Res = await this.executeLocalRouterDecision(routed.decision, routed.meta, {
+        triggerSource,
+        activePlatform,
+        mode,
+        onDelta,
+        sourceDevice,
+        originalText: trimmedText,
+      });
+      if (tier2Res) return tier2Res;
+    }
+
+    if (this.geminiClient.hasAnyAiCredential() && trimmedText.split(/\s+/).length >= 4) {
       const aiRes = await this.geminiClient.generate({
         mode,
         prompt: text,
@@ -184,7 +234,7 @@ class ToolsRouter {
         onDelta,
       });
       if (aiRes.functionCall && SAFE_AUTO_TOOLS.includes(aiRes.functionCall.name)) {
-        return this.executeToolCall(aiRes.functionCall, { triggerSource, activePlatform, mode, onDelta });
+        return this.executeToolCall(aiRes.functionCall, { triggerSource, activePlatform, mode, onDelta, sourceDevice });
       }
       return {
         ok: true,
@@ -194,7 +244,6 @@ class ToolsRouter {
       };
     }
 
-    // 4. Short plain text defaults to Spotlight multi-search
     const hits = await this.runMultiSearch(text);
     return {
       ok: true,
@@ -225,21 +274,10 @@ class ToolsRouter {
       await this.actions.switchToPlatform(platform);
       if ((platform === "messenger" || platform === "discord") && args.readUnread) {
         const summary = await this.actions.readUnreadMessagesSummary(platform);
-        return {
-          ok: true,
-          openDrawer: true,
-          speakResponse,
-          text: summary,
-        };
+        return { ok: true, openDrawer: true, speakResponse, text: summary };
       }
-      return {
-        ok: true,
-        openDrawer: false,
-        speakResponse,
-        text: `Đã chuyển sang ${platform}.`,
-      };
+      return { ok: true, openDrawer: false, speakResponse, text: `Đã chuyển sang ${platform}.` };
     }
-
     if (name === "multiSearch") {
       const hits = await this.runMultiSearch(args.query || "", args.platforms);
       return {
@@ -249,20 +287,14 @@ class ToolsRouter {
         text: `Đã tìm thấy ${hits.length} kết quả cho "${args.query}".`,
       };
     }
-
     if (name === "summarizeActiveContent") {
       const result = await this.actions.summarizeCurrentView({
         targetPlatform: args.targetPlatform || ctx.activePlatform,
         mode: ctx.mode || "fast",
         onDelta: ctx.onDelta,
       });
-      return {
-        ...result,
-        openDrawer: true,
-        speakResponse,
-      };
+      return { ...result, openDrawer: true, speakResponse };
     }
-
     if (name === "downloadCurrentVideo") {
       const url = await this.actions.getCurrentPlatformUrl();
       if (!url) {
@@ -276,22 +308,14 @@ class ToolsRouter {
         text: `Đang tải video không logo: ${dl.title || url}`,
       };
     }
-
     if (name === "sendClipToStudio") {
       await this.actions.openToolView("studio");
       return { ok: true, openDrawer: false, speakResponse, text: "Đã mở PinePlay Studio." };
     }
-
     if (name === "quickCapture") {
       const saved = await this.actions.saveQuickIdea(args.note || "");
-      return {
-        ok: true,
-        openDrawer: false,
-        speakResponse,
-        text: `Đã lưu nhanh ý tưởng: ${saved.note}`,
-      };
+      return { ok: true, openDrawer: false, speakResponse, text: `Đã lưu nhanh ý tưởng: ${saved.note}` };
     }
-
     if (name === "switchGoogleAccount") {
       const acc = await this.actions.switchAccount(args.target || "");
       return {
@@ -301,28 +325,256 @@ class ToolsRouter {
         text: acc ? `Đã chuyển sang tài khoản ${acc.name || acc.email}.` : "Không tìm thấy tài khoản khớp.",
       };
     }
-
     if (name === "togglePiP") {
       await this.actions.togglePiP();
       return { ok: true, openDrawer: false, speakResponse, text: "Đã bật tắt cửa sổ nổi." };
     }
-
     if (name === "toggleLightMode") {
       const next = await this.actions.toggleLightMode();
-      return {
-        ok: true,
-        openDrawer: false,
-        speakResponse,
-        text: next ? "Đã bật chế độ nhẹ." : "Đã tắt chế độ nhẹ.",
-      };
+      return { ok: true, openDrawer: false, speakResponse, text: next ? "Đã bật chế độ nhẹ." : "Đã tắt chế độ nhẹ." };
     }
-
     if (name === "mediaControl") {
       await this.actions.controlMedia(args.action || "toggle");
       return { ok: true, openDrawer: false, speakResponse, text: "Đã thực hiện điều khiển phát." };
     }
-
     return { ok: false, openDrawer: false, speakResponse, text: "" };
+  }
+
+  async executeLocalRouterDecision(decision, meta, ctx) {
+    const speakResponse = ctx.triggerSource === "voice";
+    const sourceDevice = ctx.sourceDevice === "mobile" ? "mobile" : "pc";
+    const action = decision.action;
+    const args = decision.args || {};
+    const base = {
+      logId: meta.log_id,
+      route: meta.route,
+      hwTier: meta.hw_tier,
+      brainMode: meta.brain_mode,
+      statusLabel: meta.status_label,
+      sourceDevice,
+      routerDecision: decision,
+      speakResponse,
+    };
+
+    if (action === "unsupported") {
+      return {
+        ...base,
+        ok: false,
+        blocked: true,
+        openDrawer: true,
+        text: args.reason || "Yêu cầu nằm ngoài phạm vi hỗ trợ của PinePlay.",
+      };
+    }
+
+    if (action === "clarify") {
+      if (meta.route === "llm_error") return null;
+      const noAcc = stripAccents(ctx.originalText || "");
+      const looksLikeQuestion =
+        (ctx.originalText || "").includes("?") ||
+        /\b(?:la gi|tai sao|vi sao|nhu the nao|o dau|khi nao|ai la|so sanh|giai thich)\b/.test(noAcc);
+      if (meta.route === "llm" && this.geminiClient.hasAnyAiCredential() && looksLikeQuestion) {
+        return null;
+      }
+      return {
+        ...base,
+        ok: false,
+        openDrawer: true,
+        text: args.question || "Mình chưa đọc rõ yêu cầu, bạn diễn đạt lại ngắn gọn hơn nhé.",
+      };
+    }
+
+    // Never auto-run yellow actions (legacy or new 9 yellow PC actions)
+    if (decision.requires_confirm || YELLOW_ACTIONS.has(action)) {
+      const confirmDetails = formatYellowConfirmDetails(action, args, sourceDevice);
+      const pendingAction = {
+        ...decision,
+        action,
+        args,
+        requires_confirm: true,
+        source_device: sourceDevice,
+      };
+      return {
+        ...base,
+        ok: true,
+        openDrawer: true,
+        requiresConfirm: true,
+        pendingAction,
+        confirmDetails,
+        text: confirmDetails,
+      };
+    }
+
+    // New green PC actions (auto-run via pc-executor when wired)
+    if (action === "delegate_cloud") {
+      const target = args.target === "claude_code" ? "claude_code" : "gemini_web";
+      const prepared = args.prepared_prompt || ctx.originalText || "";
+      if (target === "gemini_web") {
+        return {
+          ...base,
+          ok: true,
+          openDrawer: true,
+          needsSetup: true,
+          rawExcerpt: prepared,
+          text: `${args.reason || "Chuyển yêu cầu sang Gemini Web để giữ máy nhẹ."}\n\nGợi ý hỏi Gemini Web:\n${prepared}`,
+        };
+      }
+      return {
+        ...base,
+        ok: true,
+        openDrawer: true,
+        rawExcerpt: prepared,
+        text: `Đề xuất chuyển sang Claude Code: ${args.reason || ""}\n\nNội dung gợi ý:\n${prepared}`,
+      };
+    }
+
+    if (ALL_NEW_ACTIONS.has(action)) {
+      if (typeof this.actions.executePcAction === "function") {
+        const res = await this.actions.executePcAction(action, args, { confirmed: false, sourceDevice });
+        return {
+          ...base,
+          ...res,
+          openDrawer: true,
+        };
+      }
+      return {
+        ...base,
+        ok: false,
+        openDrawer: true,
+        text: `Đã nhận lệnh ${action}, nhưng bộ thực thi cục bộ chưa được nối.`,
+      };
+    }
+
+    if (action === "play_pause") {
+      await this.actions.controlMedia("toggle");
+      return { ...base, ok: true, openDrawer: false, text: "Đã tạm dừng / tiếp tục phát." };
+    }
+    if (action === "next_video") {
+      await this.actions.controlMedia("next");
+      return { ...base, ok: true, openDrawer: false, text: "Đã chuyển sang video tiếp theo." };
+    }
+    if (action === "seek") {
+      const sec = Number(args.seconds || 0);
+      await this.actions.controlMedia("seekRel", sec);
+      return { ...base, ok: true, openDrawer: false, text: `Đã tua ${sec >= 0 ? "+" : ""}${sec} giây.` };
+    }
+    if (action === "mute") {
+      await this.actions.controlMedia("mute");
+      return { ...base, ok: true, openDrawer: false, text: "Đã bật / tắt tiếng video." };
+    }
+    if (action === "set_volume") {
+      const pct = Math.max(0, Math.min(100, Number(args.percent ?? 100)));
+      await this.actions.controlMedia("setVolume", pct);
+      return { ...base, ok: true, openDrawer: false, text: `Đã đặt âm lượng ${pct}%.` };
+    }
+    if (action === "toggle_pip") {
+      const res = await this.executeToolCall({ name: "togglePiP", args: {} }, ctx);
+      return { ...base, ...res };
+    }
+    if (action === "toggle_light_mode") {
+      const res = await this.executeToolCall({ name: "toggleLightMode", args: {} }, ctx);
+      return { ...base, ...res };
+    }
+    if (action === "summarize_current") {
+      const res = await this.executeToolCall({ name: "summarizeActiveContent", args: {} }, ctx);
+      return { ...base, ...res };
+    }
+    if (action === "search_youtube") {
+      const res = await this.executeToolCall(
+        { name: "multiSearch", args: { query: args.query || ctx.originalText, platforms: ["youtube"] } },
+        ctx
+      );
+      return { ...base, ...res };
+    }
+    if (action === "push_to_script") {
+      const saved = await this.actions.saveQuickIdea(ctx.originalText || "");
+      return { ...base, ok: true, openDrawer: false, text: `Đã lưu ý tưởng sang mục kịch bản: ${saved.note || ""}` };
+    }
+    // Patch v0.6 (a): map "music" section to ("youtube", "https://music.youtube.com")
+    if (action === "switch_section") {
+      const sec = String(args.section || "youtube");
+      if (sec === "music") {
+        await this.actions.switchToPlatform("youtube", "https://music.youtube.com");
+      } else if (sec === "gemini_web") {
+        await this.actions.switchToPlatform("gemini");
+      } else if (sec === "studio") {
+        await this.actions.openToolView("studio");
+      } else if (sec === "script") {
+        await this.actions.openToolView("scripts");
+      } else if (sec === "downloads") {
+        await this.actions.openToolView("downloads");
+      } else {
+        await this.actions.switchToPlatform(sec);
+      }
+      return { ...base, ok: true, openDrawer: false, text: `Đã chuyển sang mục ${sec}.` };
+    }
+    // Patch v0.6 (a): map music.youtube.com to "youtube" and forward URL
+    if (action === "open_allowed_url") {
+      const url = String(args.url || "");
+      let target = "youtube";
+      try {
+        const h = new URL(url).hostname.toLowerCase();
+        if (h.includes("gemini.google.com")) target = "gemini";
+        else if (h.includes("music.youtube.com")) target = "youtube";
+        else if (h.includes("messenger.com")) target = "messenger";
+        else if (h.includes("facebook.com")) target = "facebook";
+        else if (h.includes("discord.com")) target = "discord";
+      } catch {
+        // fallback to youtube
+      }
+      await this.actions.switchToPlatform(target, url);
+      return { ...base, ok: true, openDrawer: false, text: `Đã mở ${target} (${url}).` };
+    }
+    if (action === "cancel_job") {
+      if (typeof this.actions.cancelStudioJob === "function") {
+        await this.actions.cancelStudioJob();
+        return { ...base, ok: true, openDrawer: false, text: "Đã gửi yêu cầu hủy tác vụ xuất video." };
+      }
+      return { ...base, ok: false, openDrawer: true, text: "Chưa nối handler hủy tác vụ render." };
+    }
+    if (action === "list_workspace_files" && typeof this.actions.listWorkspaceFiles === "function") {
+      const info = await this.actions.listWorkspaceFiles();
+      const dlCount = Array.isArray(info?.downloads) ? info.downloads.length : 0;
+      const clCount = Array.isArray(info?.clips) ? info.clips.length : 0;
+      return {
+        ...base,
+        ok: true,
+        openDrawer: true,
+        text: `Đang có ${dlCount} file tải về và ${clCount} clip trong Studio.`,
+      };
+    }
+    if (["open_gemini_web_with_prompt", "stage_context_for_gemini", "prepare_clip_for_gemini"].includes(action)) {
+      await this.actions.switchToPlatform("gemini");
+      const pp = args.prepared_prompt || ctx.originalText || "";
+      return {
+        ...base,
+        ok: true,
+        openDrawer: true,
+        rawExcerpt: pp,
+        text: `Đã mở Gemini Web (định tuyến: ${action}). Prompt sẵn dùng:\n${pp}`,
+      };
+    }
+    if (
+      [
+        "run_edit_recipe", "generate_subtitles", "detect_video_scenes",
+        "make_ken_burns_clip", "build_thumbnail_draft", "create_thumbnail_candidates",
+        "export_contact_sheet", "replace_segment_with_latest_gemini_clip",
+      ].includes(action)
+    ) {
+      await this.actions.openToolView("studio");
+      return {
+        ...base,
+        ok: true,
+        openDrawer: true,
+        text: `Đã định tuyến ${action} (${JSON.stringify(args)}) và mở PinePlay Studio.`,
+      };
+    }
+
+    return {
+      ...base,
+      ok: true,
+      openDrawer: true,
+      text: `Đã định tuyến lệnh ${action} (${JSON.stringify(args)}), nhưng thao tác này chưa có handler thực thi trên bản PC.`,
+    };
   }
 }
 

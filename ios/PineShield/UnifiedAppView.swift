@@ -592,6 +592,13 @@ struct UnifiedLibraryView: View {
     private var youtubeLinksListSection: some View {
         VStack(spacing: 0) {
             youtubeListRow(
+                title: "Nhạc (YouTube Music)",
+                icon: "music.note",
+                tint: PineTheme.crimson,
+                urlString: "https://music.youtube.com"
+            )
+            Divider().overlay(PineTheme.divider).padding(.leading, 50)
+            youtubeListRow(
                 title: "Kênh đăng ký",
                 icon: "bell.badge.fill",
                 tint: PineTheme.emerald,

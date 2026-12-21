@@ -162,17 +162,85 @@ struct PineAssistantSheet: View {
     @State private var mode = "fast"
     @State private var replyText = ""
     @State private var isThinking = false
+    @State private var feedbackSent: String? = nil
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 12) {
+                HStack(spacing: 8) {
+                    Label(vault.aiStatusDisplayLabel, systemImage: "cpu")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(PineTheme.emerald)
+                    Spacer()
+                    if let pc = vault.pcDeviceStatus {
+                        Text(pc.hasRouterModel ? "Mô hình nhẹ \(pc.modelVersion)" : "Gợi ý web")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(PineTheme.surface, in: RoundedRectangle(cornerRadius: 10))
+                .padding(.horizontal)
+                .padding(.top, 8)
+
+                if let pc = vault.pcDeviceStatus {
+                    HStack(spacing: 10) {
+                        Image(systemName: "desktopcomputer")
+                            .foregroundStyle(PineTheme.lavenderButton)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Máy tính đã kết nối")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                            let ramLabel = pc.freeRamMb.map { "\($0) MB trống" } ?? "Không rõ RAM"
+                            Text("\(pc.statusLabel) · \(ramLabel)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+                    .padding(10)
+                    .background(PineTheme.surface, in: RoundedRectangle(cornerRadius: 10))
+                    .padding(.horizontal)
+                }
+
+                ForEach(vault.pendingRemoteCommands) { cmd in
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Cần xác nhận trên điện thoại · \(cmd.action)")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.orange)
+                        if !cmd.userText.isEmpty {
+                            Text(cmd.userText)
+                                .font(.caption)
+                                .foregroundStyle(.white)
+                        }
+                        HStack(spacing: 10) {
+                            Button("Xác nhận") {
+                                Task { await vault.respondRemoteCommand(commandId: cmd.commandId, approved: true) }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(PineTheme.emerald)
+                            .font(.caption.weight(.semibold))
+
+                            Button("Hủy", role: .destructive) {
+                                Task { await vault.respondRemoteCommand(commandId: cmd.commandId, approved: false) }
+                            }
+                            .buttonStyle(.bordered)
+                            .font(.caption.weight(.semibold))
+                        }
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(PineTheme.surface, in: RoundedRectangle(cornerRadius: 12))
+                    .padding(.horizontal)
+                }
+
                 Picker("Chế độ phản hồi", selection: $mode) {
                     Text("Nhanh").tag("fast")
                     Text("Phân tích sâu").tag("deep")
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal)
-                .padding(.top, 8)
 
                 ScrollView {
                     if replyText.isEmpty && !isThinking {
@@ -199,12 +267,34 @@ struct PineAssistantSheet: View {
                         }
                         .padding(24)
                     } else {
-                        Text(replyText)
-                            .font(.subheadline)
-                            .foregroundStyle(.white)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
-                            .padding()
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text(replyText)
+                                .font(.subheadline)
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+
+                            HStack(spacing: 10) {
+                                Text("Phản hồi hữu ích?")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button("👍 Đúng") {
+                                    sendFeedback("ok")
+                                }
+                                .font(.caption.weight(.semibold))
+                                .buttonStyle(.bordered)
+                                .tint(feedbackSent == "ok" ? PineTheme.emerald : .secondary)
+
+                                Button("👎 Chưa đúng") {
+                                    sendFeedback("bad")
+                                }
+                                .font(.caption.weight(.semibold))
+                                .buttonStyle(.bordered)
+                                .tint(feedbackSent == "bad" ? .orange : .secondary)
+                            }
+                        }
+                        .padding()
                     }
                 }
                 .background(PineTheme.surface)
@@ -246,17 +336,31 @@ struct PineAssistantSheet: View {
             }
         }
         .preferredColorScheme(.dark)
+        .task {
+            await vault.fetchPCStatus()
+            await vault.fetchPendingRemoteCommands()
+        }
     }
 
     private func sendPrompt() {
         let trimmed = promptInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isThinking else { return }
         promptInput = ""
+        feedbackSent = nil
         isThinking = true
         Task {
             let answer = await vault.askAssistant(prompt: trimmed, contextText: initialContext, mode: mode)
+            vault.lastAssistantLogId = UUID().uuidString
             replyText = answer
             isThinking = false
+        }
+    }
+
+    private func sendFeedback(_ rating: String) {
+        let logId = vault.lastAssistantLogId ?? UUID().uuidString
+        feedbackSent = rating
+        Task {
+            _ = await vault.submitMobileRouterFeedback(logId: logId, feedback: rating)
         }
     }
 }

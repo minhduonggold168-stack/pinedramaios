@@ -1,0 +1,12 @@
+{
+  "id": "pineplay-router-v07-lowvram",
+  "fallbackIds": [
+    "pineplay-router-v06-lowvram"
+  ],
+  "displayName": "Trợ lý nhẹ PinePlay v0.7",
+  "version": "0.7.0",
+  "downloadUrl": "",
+  "sha256": "",
+  "approxSizeMb": 1150,
+  "modelfileTemplate": "FROM {{GGUF_PATH}}\nPARAMETER num_ctx 2048\nPARAMETER num_predict 256\nPARAMETER temperature 0.0\nPARAMETER top_k 1\n"
+}

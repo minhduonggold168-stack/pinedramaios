@@ -35,6 +35,51 @@ struct CloudGoogleAccount: Codable, Identifiable, Equatable, Sendable {
     let addedAt: String
 }
 
+struct PCDeviceStatusSnapshot: Codable, Equatable, Sendable {
+    let hwTier: String
+    let modelVersion: String
+    let statusLabel: String
+    let freeRamMb: Int?
+    let totalRamMb: Int?
+    let vramTotalMb: Int?
+    let hasRouterModel: Bool
+    let updatedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case hwTier = "hw_tier"
+        case modelVersion = "model_version"
+        case statusLabel = "status_label"
+        case freeRamMb = "free_ram_mb"
+        case totalRamMb = "total_ram_mb"
+        case vramTotalMb = "vram_total_mb"
+        case hasRouterModel = "has_router_model"
+        case updatedAt = "updated_at"
+    }
+}
+
+struct RemotePendingCommand: Codable, Identifiable, Equatable, Sendable {
+    var id: String { commandId }
+    let commandId: String
+    let action: String
+    let userText: String
+    let riskTier: String
+    let sourceDevice: String
+    let requiresConfirm: Bool
+    let status: String
+    let updatedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case commandId = "command_id"
+        case action
+        case userText = "user_text"
+        case riskTier = "risk_tier"
+        case sourceDevice = "source_device"
+        case requiresConfirm = "requires_confirm"
+        case status
+        case updatedAt = "updated_at"
+    }
+}
+
 struct VaultVideoItem: Codable, Identifiable, Equatable, Sendable {
     var id: String { key }
     let key: String
@@ -438,6 +483,25 @@ final class VaultService: ObservableObject {
     @Published var errorMessage: String?
     @Published var updateStatusMessage: String?
     @Published var hasAvailableUpdate: Bool = false
+    @Published var pcDeviceStatus: PCDeviceStatusSnapshot? = nil
+    @Published var pendingRemoteCommands: [RemotePendingCommand] = []
+    @Published var lastAssistantLogId: String? = nil
+
+    var aiStatusDisplayLabel: String {
+        guard let st = pcDeviceStatus else {
+            return "Đang dùng gợi ý web"
+        }
+        switch st.hwTier {
+        case "high_spec":
+            return st.hasRouterModel ? "Trợ lý nhẹ trên máy" : "Suy luận sâu"
+        case "balanced_swap":
+            return st.hasRouterModel ? "Trợ lý nhẹ trên máy · tiết kiệm" : "Đang dùng gợi ý web"
+        case "light":
+            return st.hasRouterModel ? "Trợ lý nhẹ trên máy" : "Đang dùng gợi ý web"
+        default:
+            return "Đang dùng gợi ý web"
+        }
+    }
 
     private let session: URLSession
     private let oauthCoordinator = GoogleOAuthSessionCoordinator()
@@ -969,6 +1033,111 @@ final class VaultService: ObservableObject {
         }
 
         return "Hãy đăng nhập tài khoản Google hoặc nhập khóa riêng trong Cài đặt → Tùy chọn nâng cao để dùng Trợ lý."
+    }
+
+    func fetchPCStatus() async {
+        guard let token = activeSessionToken else { return }
+        var req = URLRequest(
+            url: AppConfig.bridgeBaseURL.appendingPathComponent("device/status"),
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: 10
+        )
+        req.httpMethod = "GET"
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let rawStatus = obj["status"] as? [String: Any],
+                  let statusData = try? JSONSerialization.data(withJSONObject: rawStatus),
+                  let snap = try? JSONDecoder().decode(PCDeviceStatusSnapshot.self, from: statusData) else {
+                return
+            }
+            pcDeviceStatus = snap
+        } catch {
+            // Keep UI clean when PC status is unreachable
+        }
+    }
+
+    func fetchPendingRemoteCommands() async {
+        guard let token = activeSessionToken,
+              var comps = URLComponents(
+                  url: AppConfig.bridgeBaseURL.appendingPathComponent("remote/commands"),
+                  resolvingAgainstBaseURL: false
+              ) else { return }
+        comps.queryItems = [URLQueryItem(name: "status", value: "pending_confirm")]
+        guard let reqURL = comps.url else { return }
+        var req = URLRequest(url: reqURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        req.httpMethod = "GET"
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let rawCmds = obj["commands"] as? [[String: Any]],
+                  let cmdData = try? JSONSerialization.data(withJSONObject: rawCmds),
+                  let decoded = try? JSONDecoder().decode([RemotePendingCommand].self, from: cmdData) else {
+                return
+            }
+            pendingRemoteCommands = decoded
+        } catch {
+            // Ignore transient fetch errors
+        }
+    }
+
+    func respondRemoteCommand(commandId: String, approved: Bool) async {
+        guard let token = activeSessionToken, !commandId.isEmpty else { return }
+        var req = URLRequest(
+            url: AppConfig.bridgeBaseURL.appendingPathComponent("remote/confirm"),
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: 10
+        )
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "command_id": commandId,
+            "approved": approved,
+            "source_device": "mobile",
+            "schema_version": 2
+        ])
+        do {
+            let (_, resp) = try await session.data(for: req)
+            if let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+                pendingRemoteCommands.removeAll { $0.commandId == commandId }
+                syncStatusMessage = approved ? "Đã xác nhận thao tác gửi máy tính." : "Đã hủy thao tác chờ xác nhận."
+            }
+        } catch {
+            errorMessage = "Không gửi được phản hồi xác nhận lúc này."
+        }
+    }
+
+    func submitMobileRouterFeedback(logId: String, feedback: String, note: String? = nil) async -> Bool {
+        guard let token = activeSessionToken, !logId.isEmpty else { return false }
+        var req = URLRequest(
+            url: AppConfig.bridgeBaseURL.appendingPathComponent("router/feedback"),
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: 10
+        )
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        var body: [String: Any] = [
+            "log_id": logId,
+            "feedback": feedback,
+            "source_device": "mobile",
+            "schema_version": 2
+        ]
+        if let note, !note.isEmpty {
+            body["note"] = note
+        }
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        do {
+            let (_, resp) = try await session.data(for: req)
+            return (resp as? HTTPURLResponse).map { (200...299).contains($0.statusCode) } ?? false
+        } catch {
+            return false
+        }
     }
 
     func checkForAppUpdate() async {

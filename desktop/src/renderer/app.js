@@ -26,6 +26,10 @@
     updateBannerOpen: false,
     updateState: null,
     lastRawExcerpt: "",
+    lastRouterLogId: null,
+    pendingRouterAction: null,
+    hwProfile: null,
+    modelStatus: null,
     recorder: null,
     recordingStream: null,
     recordedChunks: [],
@@ -58,6 +62,170 @@
       hasActiveMedia: state.hasActiveMedia,
       updateBannerOpen: state.updateBannerOpen,
     });
+  }
+
+  function resetRouterFeedbackButtons() {
+    const okBtn = $("drawerFeedbackOkBtn");
+    const badBtn = $("drawerFeedbackBadBtn");
+    const lbl = $("drawerFeedbackLabel");
+    if (okBtn) okBtn.disabled = false;
+    if (badBtn) badBtn.disabled = false;
+    if (lbl) lbl.textContent = "Phản hồi lệnh vừa rồi?";
+  }
+
+  function syncRouterDrawerBars() {
+    const confirmBar = $("drawerConfirmBar");
+    const feedbackBar = $("drawerFeedbackBar");
+    const badge = $("drawerAiStatusBadge");
+
+    if (badge) {
+      const label =
+        (state.hwProfile && state.hwProfile.statusLabel) ||
+        (state.modelStatus && state.modelStatus.statusLabel) ||
+        "Đang dùng gợi ý web";
+      badge.textContent = label;
+    }
+
+    if (confirmBar) {
+      const pending = state.pendingRouterAction;
+      if (pending && pending.action) {
+        confirmBar.classList.remove("hidden");
+        const src = pending.source_device === "mobile" ? "[Từ điện thoại]" : "[Từ máy tính]";
+        $("drawerConfirmSource").textContent = src;
+        $("drawerConfirmText").textContent = `Xác nhận chạy: ${pending.action}`;
+        $("drawerConfirmDetails").textContent =
+          pending.confirmDetails ||
+          state.lastConfirmDetails ||
+          JSON.stringify(pending.args || {}, null, 2);
+      } else {
+        confirmBar.classList.add("hidden");
+        $("drawerConfirmText").textContent = "";
+        $("drawerConfirmDetails").textContent = "";
+      }
+    }
+
+    if (feedbackBar) {
+      if (state.lastRouterLogId) {
+        feedbackBar.classList.remove("hidden");
+      } else {
+        feedbackBar.classList.add("hidden");
+      }
+    }
+  }
+
+  async function sendRouterFeedback(feedback) {
+    if (!state.lastRouterLogId) return;
+    const okBtn = $("drawerFeedbackOkBtn");
+    const badBtn = $("drawerFeedbackBadBtn");
+    const lbl = $("drawerFeedbackLabel");
+    if (okBtn) okBtn.disabled = true;
+    if (badBtn) badBtn.disabled = true;
+    try {
+      const res = await window.pineplay.submitRouterFeedback({
+        logId: state.lastRouterLogId,
+        feedback,
+        sourceDevice: "pc",
+      });
+      if (res && res.ok) {
+        if (lbl) lbl.textContent = feedback === "ok" ? "Đã ghi nhận 👍" : "Đã ghi nhận để cải thiện 👎";
+        showToast("Cảm ơn bạn đã phản hồi.");
+      } else {
+        resetRouterFeedbackButtons();
+        showToast("Chưa gửi được phản hồi.");
+      }
+    } catch {
+      resetRouterFeedbackButtons();
+      showToast("Chưa gửi được phản hồi.");
+    }
+  }
+
+  async function handleConfirmPendingAction() {
+    const pending = state.pendingRouterAction;
+    if (!pending) return;
+    state.pendingRouterAction = null;
+    state.lastConfirmDetails = "";
+    syncRouterDrawerBars();
+    try {
+      const res = await window.pineplay.confirmRouterAction(pending);
+      if (res && res.text) {
+        setDrawerContent(res.text);
+      }
+      showToast(res && res.ok ? "Đã thực hiện thao tác." : (res && res.text) || "Không thể thực hiện thao tác.");
+    } catch (err) {
+      showToast(err && err.message ? err.message : "Thao tác thất bại.");
+    }
+  }
+
+  async function handleCancelPendingAction() {
+    const logId = state.lastRouterLogId;
+    state.pendingRouterAction = null;
+    state.lastConfirmDetails = "";
+    syncRouterDrawerBars();
+    if (logId) {
+      window.pineplay.submitRouterFeedback({ logId, feedback: "cancelled", sourceDevice: "pc" }).catch(() => null);
+    }
+    showToast("Đã hủy thao tác.");
+  }
+
+  function renderWorkspacesList() {
+    const host = $("setWorkspacesList");
+    if (!host) return;
+    host.textContent = "";
+    const list = Array.isArray(state.settings.allowedWorkspaces) ? state.settings.allowedWorkspaces : [];
+    if (list.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "muted";
+      empty.textContent = "Chưa thêm thư mục ngoài. Mặc định chỉ cho phép thư mục lưu video của ứng dụng.";
+      host.appendChild(empty);
+      return;
+    }
+    list.forEach((dirPath) => {
+      const row = document.createElement("div");
+      row.className = "workspace-chip-row";
+      const label = document.createElement("span");
+      label.className = "workspace-chip-path";
+      label.textContent = String(dirPath);
+      label.title = String(dirPath);
+      const delBtn = document.createElement("button");
+      delBtn.className = "danger";
+      delBtn.textContent = "Xóa";
+      delBtn.addEventListener("click", async () => {
+        const updated = await window.pineplay.removeAllowedWorkspace(dirPath);
+        state.settings = updated || state.settings;
+        renderWorkspacesList();
+      });
+      row.appendChild(label);
+      row.appendChild(delBtn);
+      host.appendChild(row);
+    });
+  }
+
+  async function refreshAiHardwareAndModelStatus() {
+    try {
+      const [hw, model] = await Promise.all([
+        window.pineplay.getHardwareProfile(),
+        window.pineplay.getModelStatus(),
+      ]);
+      state.hwProfile = hw || null;
+      state.modelStatus = model || null;
+      const hwEl = $("hwProfileSummary");
+      if (hwEl && hw) {
+        const gpuText = hw.gpuName ? `GPU: ${hw.gpuName} (${hw.vramTotalMb} MB)` : "GPU rời: Không có";
+        hwEl.textContent = `Cấu hình: RAM ${hw.freeRamMb}/${hw.totalRamMb} MB · ${gpuText} · Chế độ: ${hw.statusLabel}`;
+      }
+      const modEl = $("modelStatusText");
+      if (modEl && model) {
+        modEl.textContent = model.guidance || "";
+      }
+      const dlBtn = $("downloadSharedModelBtn");
+      if (dlBtn && model) {
+        dlBtn.textContent = model.hasRouterModel ? "Đã có mô hình nhẹ" : "Tải mô hình nhẹ";
+        dlBtn.disabled = Boolean(model.hasRouterModel);
+      }
+      syncRouterDrawerBars();
+    } catch {
+      // keep UI clean on transient failure
+    }
   }
 
   function setDrawerContent(text) {
@@ -158,7 +326,10 @@
     if (routeId === "studio") await refreshStudioClips();
     if (routeId === "scripts") await refreshScriptsView();
     if (routeId === "calendar") await refreshCalendarView();
-    if (routeId === "settings") await refreshStorageStats();
+    if (routeId === "settings") {
+      await refreshStorageStats();
+      await refreshAiHardwareAndModelStatus();
+    }
   }
 
   function renderAccountHeaderAndList() {
@@ -260,6 +431,12 @@
 
     $("setAiMode").value = s.aiMode || "fast";
     $("drawerModeSelect").value = s.aiMode || "fast";
+    if ($("setAiComputeMode")) $("setAiComputeMode").value = s.aiComputeMode || "auto";
+    if ($("setOllamaUrl")) $("setOllamaUrl").value = s.ollamaUrl || "http://127.0.0.1:11434";
+    if ($("setCloudSyncEnabled")) $("setCloudSyncEnabled").checked = Boolean(s.cloudSyncEnabled);
+    if ($("setMobilePairingEnabled")) $("setMobilePairingEnabled").checked = Boolean(s.mobilePairingEnabled);
+    if ($("setCloudBridgeUrl")) $("setCloudBridgeUrl").value = s.cloudBridgeUrl || "";
+    renderWorkspacesList();
     $("setWakeWord").checked = Boolean(s.wakeWordEnabled);
     $("setAutoStart").checked = Boolean(s.autoStartWindows);
     $("setAutoSleep").checked = s.autoSleepTabs !== false;
@@ -449,6 +626,23 @@
       return;
     }
     if (res.rawExcerpt) state.lastRawExcerpt = res.rawExcerpt;
+    if (res.logId) {
+      state.lastRouterLogId = res.logId;
+      resetRouterFeedbackButtons();
+    }
+    if (res.requiresConfirm && res.pendingAction) {
+      state.pendingRouterAction = {
+        ...res.pendingAction,
+        confirmDetails: res.confirmDetails || res.text || "",
+      };
+      state.lastConfirmDetails = res.confirmDetails || res.text || "";
+    } else if (!res.requiresConfirm && res.logId) {
+      state.pendingRouterAction = null;
+      state.lastConfirmDetails = "";
+    }
+    if (res.statusLabel && $("drawerAiStatusBadge")) {
+      $("drawerAiStatusBadge").textContent = res.statusLabel;
+    }
     if (res.needsSetup) {
       $("drawerSendGeminiWebBtn").classList.remove("hidden");
     } else {
@@ -457,6 +651,7 @@
     if (res.text) {
       setDrawerContent(res.text);
     }
+    syncRouterDrawerBars();
     if (res.openDrawer) {
       const metaText = res.meta && res.meta.title ? res.meta.title : "Kết quả từ Trợ lý";
       openDrawer(metaText);
@@ -884,6 +1079,21 @@
 
     // Drawer Controls
     $("closeDrawerBtn").addEventListener("click", () => closeDrawer(true));
+    if ($("drawerConfirmBtn")) $("drawerConfirmBtn").addEventListener("click", () => handleConfirmPendingAction());
+    if ($("drawerCancelBtn")) $("drawerCancelBtn").addEventListener("click", () => handleCancelPendingAction());
+    if ($("drawerFeedbackOkBtn")) $("drawerFeedbackOkBtn").addEventListener("click", () => sendRouterFeedback("ok"));
+    if ($("drawerFeedbackBadBtn")) $("drawerFeedbackBadBtn").addEventListener("click", () => sendRouterFeedback("bad"));
+    if ($("drawerClearBtn")) {
+      $("drawerClearBtn").addEventListener("click", () => {
+        state.lastRouterLogId = null;
+        state.pendingRouterAction = null;
+        state.lastConfirmDetails = "";
+        state.lastRawExcerpt = "";
+        resetRouterFeedbackButtons();
+        setDrawerContent("");
+        syncRouterDrawerBars();
+      });
+    }
     $("pinDrawerBtn").addEventListener("click", () => {
       state.drawerPinned = !state.drawerPinned;
       $("pinDrawerBtn").style.opacity = state.drawerPinned ? "1" : "0.6";
@@ -1170,6 +1380,62 @@
       $("drawerModeSelect").value = e.target.value;
       window.pineplay.updateSettings({ aiMode: e.target.value });
     });
+    if ($("setAiComputeMode")) {
+      $("setAiComputeMode").addEventListener("change", async (e) => {
+        await window.pineplay.updateSettings({ aiComputeMode: e.target.value });
+        await refreshAiHardwareAndModelStatus();
+      });
+    }
+    if ($("refreshModelStatusBtn")) {
+      $("refreshModelStatusBtn").addEventListener("click", () => refreshAiHardwareAndModelStatus());
+    }
+    if ($("downloadSharedModelBtn")) {
+      $("downloadSharedModelBtn").addEventListener("click", async () => {
+        const btn = $("downloadSharedModelBtn");
+        btn.disabled = true;
+        btn.textContent = "Đang chuẩn bị...";
+        try {
+          const res = await window.pineplay.downloadSharedModel();
+          $("modelStatusText").textContent = (res && res.message) || "Hoàn tất.";
+          showToast((res && res.message) || "Hoàn tất cài đặt mô hình nhẹ.");
+        } catch (err) {
+          showToast(err && err.message ? err.message : "Chưa tải được mô hình nhẹ.");
+        } finally {
+          await refreshAiHardwareAndModelStatus();
+        }
+      });
+    }
+    if ($("addWorkspaceBtn")) {
+      $("addWorkspaceBtn").addEventListener("click", async () => {
+        const updated = await window.pineplay.addAllowedWorkspace();
+        state.settings = updated || state.settings;
+        renderWorkspacesList();
+      });
+    }
+    if ($("saveOllamaUrlBtn")) {
+      $("saveOllamaUrlBtn").addEventListener("click", async () => {
+        const url = $("setOllamaUrl").value.trim() || "http://127.0.0.1:11434";
+        await window.pineplay.updateSettings({ ollamaUrl: url });
+        showToast("Đã lưu địa chỉ máy chủ trợ lý cục bộ.");
+        await refreshAiHardwareAndModelStatus();
+      });
+    }
+    if ($("setCloudSyncEnabled")) {
+      $("setCloudSyncEnabled").addEventListener("change", (e) => {
+        window.pineplay.updateSettings({ cloudSyncEnabled: e.target.checked });
+      });
+    }
+    if ($("setMobilePairingEnabled")) {
+      $("setMobilePairingEnabled").addEventListener("change", (e) => {
+        window.pineplay.updateSettings({ mobilePairingEnabled: e.target.checked });
+      });
+    }
+    if ($("saveCloudBridgeUrlBtn")) {
+      $("saveCloudBridgeUrlBtn").addEventListener("click", () => {
+        window.pineplay.updateSettings({ cloudBridgeUrl: $("setCloudBridgeUrl").value.trim() });
+        showToast("Đã lưu địa chỉ trạm đồng bộ riêng.");
+      });
+    }
     $("saveGeminiKeyBtn").addEventListener("click", async () => {
       const k = $("setGeminiKey").value.trim();
       await window.pineplay.setPersonalGeminiKey(k);
@@ -1309,6 +1575,13 @@
       $("aiProgressLine").classList.toggle("busy", Boolean(p && p.busy));
     });
 
+    window.pineplay.onEvent("model:progress", (p) => {
+      const el = $("modelStatusText");
+      if (el && p && p.stage) {
+        el.textContent = p.stage;
+      }
+    });
+
     window.pineplay.onEvent("ai:stream-delta", (p) => {
       if (p && p.text) {
         setDrawerContent(p.text);
@@ -1361,7 +1634,11 @@
       $("pinDrawerBtn").style.opacity = "0.6";
       $("pinDrawerBtn").setAttribute("aria-pressed", "false");
       $("aiDrawer").classList.remove("open");
+      state.lastRouterLogId = null;
+      state.pendingRouterAction = null;
+      state.lastConfirmDetails = "";
       setDrawerContent("");
+      syncRouterDrawerBars();
       updateSidebarNavActive();
       syncOverlayToMain();
       renderAccountHeaderAndList();
