@@ -1135,28 +1135,36 @@ final class VaultService: ObservableObject {
         }
 
         if let personalKey = KeychainTokenStore.loadPersonalGeminiKey(), !personalKey.isEmpty {
-            let model = mode == "deep" ? "gemini-2.5-pro" : "gemini-2.5-flash"
-            guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent") else {
-                return "Không kết nối được trợ lý lúc này."
-            }
+            let candidates = mode == "deep"
+                ? ["gemini-pro-latest", "gemini-flash-latest", "gemini-2.5-flash-lite"]
+                : ["gemini-flash-latest", "gemini-2.5-flash-lite", "gemini-2.0-flash"]
             do {
-                var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)
-                req.httpMethod = "POST"
-                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                req.setValue(personalKey, forHTTPHeaderField: "x-goog-api-key")
-                req.httpBody = try JSONSerialization.data(withJSONObject: [
-                    "contents": [["role": "user", "parts": [["text": combinedPrompt]]]],
-                    "systemInstruction": ["parts": [["text": "Trả lời bằng tiếng Việt ngắn gọn, rõ ràng."]]]
-                ])
-                let (data, resp) = try await session.data(for: req)
-                if let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
-                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   let cands = obj["candidates"] as? [[String: Any]],
-                   let first = cands.first,
-                   let content = first["content"] as? [String: Any],
-                   let parts = content["parts"] as? [[String: Any]] {
-                    let joined = parts.compactMap { $0["text"] as? String }.joined()
-                    if !joined.isEmpty { return joined }
+                for model in candidates {
+                    guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent") else {
+                        continue
+                    }
+                    var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)
+                    req.httpMethod = "POST"
+                    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                    req.setValue(personalKey, forHTTPHeaderField: "x-goog-api-key")
+                    req.httpBody = try JSONSerialization.data(withJSONObject: [
+                        "contents": [["role": "user", "parts": [["text": combinedPrompt]]]],
+                        "systemInstruction": ["parts": [["text": "Trả lời bằng tiếng Việt ngắn gọn, rõ ràng."]]]
+                    ])
+                    let (data, resp) = try await session.data(for: req)
+                    let statusCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                    if (200...299).contains(statusCode),
+                       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let cands = obj["candidates"] as? [[String: Any]],
+                       let first = cands.first,
+                       let content = first["content"] as? [String: Any],
+                       let parts = content["parts"] as? [[String: Any]] {
+                        let joined = parts.compactMap { $0["text"] as? String }.joined()
+                        if !joined.isEmpty { return joined }
+                    }
+                    if statusCode != 404 {
+                        break
+                    }
                 }
             } catch {
                 return "Trợ lý đang bận hoặc kết nối yếu. Hãy thử lại sau."

@@ -1,4 +1,4 @@
-const { AI_MODELS, BRIDGE_BASE_URL } = require("../config/app-config");
+const { AI_MODELS, AI_MODEL_FALLBACKS, BRIDGE_BASE_URL } = require("../config/app-config");
 const { SAFE_AUTO_TOOLS } = require("./command-parser");
 
 function buildExtractionPrompt(kind, meta = {}) {
@@ -141,6 +141,39 @@ class GeminiClient {
     return settings.aiModelFast || AI_MODELS.fast;
   }
 
+  getCandidateModels(mode = "fast") {
+    const kind = mode === "deep" ? "deep" : "fast";
+    const fallbacks = (AI_MODEL_FALLBACKS && AI_MODEL_FALLBACKS[kind]) || [AI_MODELS[kind]];
+    const preferred = this.getActiveModel(kind);
+    const out = [];
+    for (const m of [preferred, ...fallbacks]) {
+      const clean = String(m || "").trim();
+      if (clean && !out.includes(clean)) out.push(clean);
+    }
+    return out;
+  }
+
+  async _discoverAvailableModel(personalKey, mode = "fast") {
+    try {
+      const listRes = await this.fetchImpl("https://generativelanguage.googleapis.com/v1beta/models", {
+        method: "GET",
+        headers: { "x-goog-api-key": personalKey },
+      });
+      if (!listRes || !listRes.ok) return "";
+      const data = await listRes.json().catch(() => null);
+      const models = Array.isArray(data?.models) ? data.models : [];
+      const usable = models
+        .filter((m) => Array.isArray(m?.supportedGenerationMethods) && m.supportedGenerationMethods.includes("generateContent"))
+        .map((m) => String(m.name || "").replace(/^models\//, "").trim())
+        .filter(Boolean);
+      const wantPro = mode === "deep";
+      const preferredHit = usable.find((n) => (wantPro ? /pro/i.test(n) : /flash/i.test(n)) && !/image|tts|audio|embedding/i.test(n));
+      return preferredHit || usable.find((n) => !/image|tts|audio|embedding/i.test(n)) || "";
+    } catch {
+      return "";
+    }
+  }
+
   async generate({
     prompt = "",
     systemInstruction = "",
@@ -156,6 +189,7 @@ class GeminiClient {
       return {
         ok: false,
         needsSetup: true,
+        sourceLabel: "Trực tuyến",
         text: "Chưa gắn khóa Google AI Studio cá nhân và chưa đăng nhập tài khoản Google đồng bộ. Bạn có thể mở nhanh bằng Gemini Web chỉ với 1 bấm.",
       };
     }
@@ -192,12 +226,12 @@ class GeminiClient {
     }
 
     let response;
-    if (personalKey) {
-      const model = this.getActiveModel(mode);
+    let lastErrBody = "";
+    const callPersonalModel = async (modelName) => {
       const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-        model
+        modelName
       )}:streamGenerateContent?alt=sse`;
-      response = await this.fetchImpl(endpoint, {
+      return this.fetchImpl(endpoint, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -205,42 +239,85 @@ class GeminiClient {
         },
         body: JSON.stringify(payload),
       });
-    } else {
-      response = await this.fetchImpl(`${this.bridgeUrl}/ai/gemini`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${sessionToken}`,
-        },
-        body: JSON.stringify({
-          mode,
-          prompt,
-          images,
-          audio,
-          systemInstruction,
-          tools,
-        }),
-      });
+    };
+
+    try {
+      if (personalKey) {
+        const candidates = this.getCandidateModels(mode);
+        let triedDiscovery = false;
+        for (let i = 0; i < candidates.length; i += 1) {
+          response = await callPersonalModel(candidates[i]);
+          if (response && response.ok && response.body) break;
+          lastErrBody = response ? await response.text().catch(() => "") : "";
+          const isModelGone =
+            response &&
+            (response.status === 404 || /no longer available|not found/i.test(lastErrBody));
+          if (!isModelGone) break;
+          if (i === candidates.length - 1 && !triedDiscovery) {
+            triedDiscovery = true;
+            const discovered = await this._discoverAvailableModel(personalKey, mode);
+            if (discovered && !candidates.includes(discovered)) {
+              candidates.push(discovered);
+            }
+          }
+        }
+      } else {
+        response = await this.fetchImpl(`${this.bridgeUrl}/ai/gemini`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${sessionToken}`,
+          },
+          body: JSON.stringify({
+            mode,
+            prompt,
+            images,
+            audio,
+            systemInstruction,
+            tools,
+          }),
+        });
+        if (!response || !response.ok || !response.body) {
+          lastErrBody = response ? await response.text().catch(() => "") : "";
+        }
+      }
+    } catch {
+      return {
+        ok: false,
+        needsSetup: true,
+        sourceLabel: "Trực tuyến",
+        text: "Không kết nối được dịch vụ Trực tuyến lúc này. Bạn hãy thử lại, bấm Chuyển Gemini Web hoặc chọn Nâng cao trên máy.",
+      };
     }
 
-    if (!response.ok || !response.body) {
-      const errBody = await response.text().catch(() => "");
-      if (response.status === 429) {
+    if (!response || !response.ok || !response.body) {
+      const status = response ? response.status : 0;
+      if (status === 429) {
         return {
           ok: false,
           needsSetup: true,
           rateLimited: true,
+          sourceLabel: "Trực tuyến",
           text: "Bạn đang hỏi quá nhanh (chạm giới hạn tạm thời). Hãy đợi vài chục giây hoặc bấm Chuyển Gemini Web để tiếp tục miễn phí ngay.",
         };
       }
-      if (response.status === 503 || response.status === 401) {
+      if (status === 503 || status === 401 || status === 403) {
         return {
           ok: false,
           needsSetup: true,
+          sourceLabel: "Trực tuyến",
           text: "Trợ lý dùng chung tạm chưa sẵn sàng. Bấm Chuyển Gemini Web để phân tích trực tiếp bằng tài khoản của bạn hoặc gắn khóa cá nhân trong Tùy chọn nâng cao.",
         };
       }
-      throw new Error(`Không thể xử lý yêu cầu lúc này (${errBody.slice(0, 120) || response.status})`);
+      return {
+        ok: false,
+        needsSetup: true,
+        sourceLabel: "Trực tuyến",
+        text:
+          status === 404 || /no longer available|not found/i.test(lastErrBody)
+            ? "Dịch vụ Trực tuyến hiện không hỗ trợ mô hình hoặc khóa này. Hãy bấm Chuyển Gemini Web hoặc chọn chế độ Nâng cao trên máy."
+            : "Dịch vụ Trực tuyến đang gặp sự cố tạm thời. Hãy bấm Chuyển Gemini Web hoặc chọn chế độ Nâng cao trên máy.",
+      };
     }
 
     let fullText = "";

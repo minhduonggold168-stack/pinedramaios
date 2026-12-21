@@ -1405,33 +1405,46 @@ export async function handleRequest(request, env = {}, options = {}) {
     }
 
     const mode = body.mode === "deep" ? "deep" : "fast";
-    const model =
+    const preferredModel =
       mode === "deep"
-        ? (env.GEMINI_MODEL_DEEP || "gemini-2.5-pro").trim()
-        : (env.GEMINI_MODEL_FAST || "gemini-2.5-flash").trim();
+        ? (env.GEMINI_MODEL_DEEP || "gemini-pro-latest").trim()
+        : (env.GEMINI_MODEL_FAST || "gemini-flash-latest").trim();
+    const fallbackModels =
+      mode === "deep"
+        ? ["gemini-pro-latest", "gemini-flash-latest", "gemini-2.5-flash-lite"]
+        : ["gemini-flash-latest", "gemini-2.5-flash-lite", "gemini-2.0-flash"];
+    const candidateModels = [preferredModel, ...fallbackModels].filter(
+      (m, idx, arr) => Boolean(m) && arr.indexOf(m) === idx
+    );
 
-    const geminiEndpoint =
-      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`;
+    let upstream = null;
+    let errorText = "";
+    for (const model of candidateModels) {
+      const geminiEndpoint =
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`;
+      upstream = await fetchImpl(geminiEndpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": geminiApiKey,
+        },
+        body: JSON.stringify(geminiPayload),
+      });
+      if (upstream && upstream.ok) break;
+      errorText = upstream ? await upstream.text().catch(() => "") : "";
+      if (!upstream || upstream.status !== 404) break;
+    }
 
-    const upstream = await fetchImpl(geminiEndpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": geminiApiKey,
-      },
-      body: JSON.stringify(geminiPayload),
-    });
-
-    if (!upstream.ok) {
-      const errorText = await upstream.text();
+    if (!upstream || !upstream.ok) {
+      const status = upstream ? upstream.status : 502;
       return jsonResponse(
         request,
         {
           error: "Gemini upstream request failed",
-          status: upstream.status,
+          status,
           detail: errorText.slice(0, 500),
         },
-        upstream.status >= 400 && upstream.status < 600 ? upstream.status : 502
+        status >= 400 && status < 600 ? status : 502
       );
     }
 

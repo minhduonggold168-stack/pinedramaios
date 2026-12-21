@@ -7,8 +7,13 @@ const GOOGLE_DESKTOP_CLIENT_ID_PLACEHOLDER = "DAN_GOOGLE_DESKTOP_CLIENT_ID_VAO_D
 const GOOGLE_DESKTOP_CLIENT_ID = "741435256696-0mjedr8usr00cfjrf97ee87t3le3llrs.apps.googleusercontent.com";
 
 const AI_MODELS = {
-  fast: "gemini-2.5-flash",
-  deep: "gemini-2.5-pro",
+  fast: "gemini-flash-latest",
+  deep: "gemini-pro-latest",
+};
+
+const AI_MODEL_FALLBACKS = {
+  fast: ["gemini-flash-latest", "gemini-2.5-flash-lite", "gemini-2.0-flash"],
+  deep: ["gemini-pro-latest", "gemini-flash-latest", "gemini-2.5-flash-lite"],
 };
 
 const PLATFORMS = {
@@ -121,6 +126,7 @@ module.exports = {
   GOOGLE_DESKTOP_CLIENT_ID,
   GOOGLE_DESKTOP_CLIENT_ID_PLACEHOLDER,
   AI_MODELS,
+  AI_MODEL_FALLBACKS,
   PLATFORMS,
   SYNC_COLLECTIONS,
   isGoogleClientConfigured,

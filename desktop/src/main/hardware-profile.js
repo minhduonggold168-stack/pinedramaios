@@ -133,7 +133,7 @@ function selectAiProfile(hw = {}, installedModels = [], userPrefs = {}) {
 
   const routerCandidates = [preferredRouter, DEFAULT_ROUTER_MODEL, FALLBACK_ROUTER_MODEL];
   const installedRouterModel = matchInstalledModel(modelList, routerCandidates);
-  const installedBrainModel = matchInstalledModel(modelList, [preferredBrain, DEFAULT_BRAIN_MODEL]);
+  const installedBrainModel = matchInstalledModel(modelList, [preferredBrain, "pineplay-brain-8b-v2", DEFAULT_BRAIN_MODEL]);
   const hasRouterModel = Boolean(installedRouterModel);
   const hasBrainModel = Boolean(installedBrainModel);
   const minFreeRamForBrainMb = computeDynamicFreeRamFloor(totalRamMb);

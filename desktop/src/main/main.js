@@ -1170,6 +1170,15 @@ function registerIpcHandlers() {
         signal: abortCtrl.signal,
         onDelta: (_d, full) => emitToShell("ai:stream-delta", { text: full }),
       });
+    } catch {
+      return {
+        ok: false,
+        openDrawer: true,
+        responseKind: "chat",
+        sourceLabel: chatBrainMode === "cloud" ? "Trực tuyến" : "Trên máy",
+        needsSetup: true,
+        text: "Không thể xử lý yêu cầu lúc này. Bạn hãy thử lại, bấm Chuyển Gemini Web hoặc kiểm tra mô hình trên máy.",
+      };
     } finally {
       if (activeAiAbort === abortCtrl) activeAiAbort = null;
       emitToShell("ai:progress", { busy: false });
@@ -1385,6 +1394,15 @@ function registerIpcHandlers() {
         signal: abortCtrl.signal,
         onDelta: (_d, full) => emitToShell("ai:stream-delta", { text: full }),
       });
+    } catch {
+      return {
+        ok: false,
+        openDrawer: true,
+        responseKind: "chat",
+        sourceLabel: chosenBrain === "cloud" ? "Trực tuyến" : "Trên máy",
+        needsSetup: true,
+        text: "Không thể xử lý yêu cầu lúc này. Bạn hãy thử lại, bấm Chuyển Gemini Web hoặc kiểm tra mô hình trên máy.",
+      };
     } finally {
       if (activeAiAbort === abortCtrl) activeAiAbort = null;
       emitToShell("ai:progress", { busy: false });
@@ -1393,29 +1411,40 @@ function registerIpcHandlers() {
 
   ipcMain.handle("ai:snip-scan", () => handleSnipScan());
 
-  ipcMain.handle("ai:handoff-gemini-web", async (_ev, promptText) => {
-    await switchRoute("gemini");
-    const entry = platformViews.get("gemini");
-    if (entry && promptText) {
-      setTimeout(() => {
-        entry.view.webContents
-          .executeJavaScript(
-            `(() => {
-              const box = document.querySelector('rich-textarea [contenteditable="true"], textarea');
-              if (box) {
-                box.focus();
-                if ("value" in box) box.value = ${JSON.stringify(String(promptText))};
-                else box.textContent = ${JSON.stringify(String(promptText))};
-                box.dispatchEvent(new Event("input", { bubbles: true }));
-              }
-            })();`,
-            true
-          )
-          .catch(() => null);
-      }, 900);
-    }
-    return true;
-  });
+  ipcMain.handle("ai:handoff-gemini-web", (_ev, promptText) => handoffToGeminiWeb(promptText));
+}
+
+async function handoffToGeminiWeb(promptText, { autoSubmit = false } = {}) {
+  await switchRoute("gemini");
+  const entry = platformViews.get("gemini");
+  if (entry && promptText && !entry.view.webContents.isDestroyed()) {
+    setTimeout(() => {
+      if (!entry.view || entry.view.webContents.isDestroyed()) return;
+      entry.view.webContents
+        .executeJavaScript(
+          `(() => {
+            const box = document.querySelector('rich-textarea [contenteditable="true"], textarea');
+            if (!box) return false;
+            box.focus();
+            if ("value" in box) box.value = ${JSON.stringify(String(promptText))};
+            else box.textContent = ${JSON.stringify(String(promptText))};
+            box.dispatchEvent(new Event("input", { bubbles: true }));
+            const shouldSubmit = ${autoSubmit ? "true" : "false"};
+            const signInBtn = Array.from(document.querySelectorAll('a, button')).find((el) => /^\\s*(sign in|đăng nhập)\\s*$/i.test(el.textContent || ''));
+            if (shouldSubmit && !signInBtn) {
+              setTimeout(() => {
+                const sendBtn = document.querySelector('button[aria-label*="Send"], button[aria-label*="Gửi"], button.send-button');
+                if (sendBtn && !sendBtn.disabled) sendBtn.click();
+              }, 220);
+            }
+            return true;
+          })();`,
+          true
+        )
+        .catch(() => null);
+    }, 900);
+  }
+  return true;
 }
 
 function initServices() {
@@ -1545,6 +1574,7 @@ function initServices() {
         runMemoryOptimizationSweep(true);
       },
       controlMedia: (act, val) => controlActiveMedia(act, val),
+      handoffToGeminiWeb: (promptText, opts) => handoffToGeminiWeb(promptText, opts),
       cancelStudioJob: () => (studioEngine ? studioEngine.cancelExport() : null),
       listWorkspaceFiles: () => ({
         downloads: downloader ? downloader.listDownloadedMedia() : [],

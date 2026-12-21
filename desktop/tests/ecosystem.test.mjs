@@ -1248,3 +1248,84 @@ test("RemoteScreenHost queues request_offer until did-finish-load, disables back
   assert.equal(chatCalled, 1);
   assert.match(acks.at(-1).result_text, /Chào bạn/);
 });
+
+test("GeminiClient auto-falls back on retired 404 model without throwing raw JSON, and image requests hand off cleanly to Gemini Web", async () => {
+  const { GeminiClient } = require(path.join(SRC_ROOT, "ai", "gemini-client.js"));
+
+  // 1. 404 on first model falls back cleanly to next working model
+  const triedUrls = [];
+  const clientOk = new GeminiClient(
+    {
+      getPersonalGeminiKey: () => "demo-personal-key",
+      getActiveSessionToken: () => "",
+      getPublicSettings: () => ({ aiModelFast: "gemini-2.5-flash" }),
+    },
+    {
+      fetchImpl: async (url) => {
+        triedUrls.push(String(url));
+        if (String(url).includes("gemini-2.5-flash:")) {
+          return new Response(
+            JSON.stringify({ error: { code: 404, message: "This model models/gemini-2.5-flash is no longer available to new users." } }),
+            { status: 404 }
+          );
+        }
+        return new Response('data: {"candidates":[{"content":{"parts":[{"text":"Xin chao tu model moi"}]}}]}\n\n', {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      },
+    }
+  );
+  const okRes = await clientOk.generate({ prompt: "hello", mode: "fast" });
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.text, "Xin chao tu model moi");
+  assert.ok(triedUrls.length >= 2);
+
+  // 2. When every candidate returns 404, return friendly Vietnamese text (never throw raw JSON)
+  const clientAllFail = new GeminiClient(
+    {
+      getPersonalGeminiKey: () => "demo-personal-key",
+      getActiveSessionToken: () => "",
+      getPublicSettings: () => ({}),
+    },
+    {
+      fetchImpl: async (url) => {
+        if (String(url).endsWith("/v1beta/models")) {
+          return new Response(JSON.stringify({ models: [] }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ error: { code: 404, message: "no longer available" } }), { status: 404 });
+      },
+    }
+  );
+  const failRes = await clientAllFail.generate({ prompt: "hello", mode: "fast" });
+  assert.equal(failRes.ok, false);
+  assert.equal(failRes.needsSetup, true);
+  assert.equal(failRes.sourceLabel, "Trực tuyến");
+  assert.equal(failRes.text.includes("Error invoking"), false);
+  assert.equal(failRes.text.includes('"code": 404'), false);
+
+  // 3. Image generation request routes straight to Gemini Web handoff with clean prompt & autoSubmit
+  let handoffArgs = null;
+  const imgTools = new ToolsRouter({
+    accountStore: { getActiveAccount: () => null, putLocalSyncItem: () => {}, getCollectionItems: () => [] },
+    geminiClient: { hasAnyAiCredential: () => false },
+    localRouter: new LocalRouter({ skipLog: true, enabled: false }),
+    actions: {
+      handoffToGeminiWeb: async (prompt, opts) => {
+        handoffArgs = { prompt, opts };
+      },
+    },
+  });
+  const imgRes = await imgTools.handleInput({
+    text: "tạo 1 ảnh quả bóng đá trên gemini rồi gửi tôi",
+    fromChatDrawer: true,
+    chatBrainMode: "auto",
+  });
+  assert.equal(imgRes.ok, true);
+  assert.equal(imgRes.sourceLabel, "Gemini Web");
+  assert.equal(imgRes.route, "gemini_image_handoff");
+  assert.deepEqual(handoffArgs, {
+    prompt: "tạo 1 ảnh quả bóng đá",
+    opts: { autoSubmit: true },
+  });
+});

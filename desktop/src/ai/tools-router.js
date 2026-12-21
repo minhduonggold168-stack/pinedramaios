@@ -12,6 +12,23 @@ const {
 } = require("./local-router");
 const { ALL_NEW_ACTIONS, YELLOW_ACTIONS, formatYellowConfirmDetails } = require("../main/pc-executor");
 
+const IMAGE_GEN_REQUEST_RE =
+  /\b(?:tao|ve|thiet ke|sinh|dung|generate|create|draw)\s+(?:\d+\s+|mot\s+)?(?:anh|hinh(?:\s+anh)?|logo|thumbnail|banner|poster|avatar|image|picture)\b/;
+
+function isImageGenerationRequest(userText) {
+  const noAcc = stripAccents(userText);
+  if (!noAcc) return false;
+  return IMAGE_GEN_REQUEST_RE.test(noAcc);
+}
+
+function cleanImagePrompt(userText) {
+  return String(userText || "")
+    .trim()
+    .replace(/\s*(?:trên|tren|bằng|bang|qua)\s+gemini(?:\s+web)?(?:\s*(?:rồi|roi|xong)\s*(?:gửi|gui)(?:\s+cho)?\s*(?:tôi|toi|mình|minh))?\s*[.!?]*$/i, "")
+    .replace(/\s*(?:rồi|roi|xong)\s*(?:gửi|gui)(?:\s+cho)?\s*(?:tôi|toi|mình|minh)\s*[.!?]*$/i, "")
+    .trim();
+}
+
 async function searchYouTubePublic(query) {
   const cleanQ = String(query || "").trim();
   if (!cleanQ) return [];
@@ -169,23 +186,36 @@ class ToolsRouter {
         : cleanText;
 
     const callCloud = async () => {
-      const aiRes = await this.geminiClient.generate({
-        mode: mode === "deep" ? "deep" : "fast",
-        prompt: cloudPrompt,
-        systemInstruction:
-          "Bạn là Trợ lý PinePlay trực tuyến. Trò chuyện tự nhiên bằng tiếng Việt, lắng nghe và tiếp nhận thông tin người dùng cung cấp trong cuộc trò chuyện, trả lời ngắn gọn, rõ ràng, không dùng thuật ngữ kỹ thuật thừa.",
-        onDelta,
-      });
-      return {
-        ok: Boolean(aiRes.ok !== false),
-        openDrawer: true,
-        responseKind: "chat",
-        sourceLabel: "Trực tuyến",
-        route: "cloud_chat",
-        speakResponse: triggerSource === "voice",
-        needsSetup: Boolean(aiRes.needsSetup),
-        text: aiRes.text || "Chưa nhận được phản hồi trực tuyến.",
-      };
+      try {
+        const aiRes = await this.geminiClient.generate({
+          mode: mode === "deep" ? "deep" : "fast",
+          prompt: cloudPrompt,
+          systemInstruction:
+            "Bạn là Trợ lý PinePlay trực tuyến. Trò chuyện tự nhiên bằng tiếng Việt, lắng nghe và tiếp nhận thông tin người dùng cung cấp trong cuộc trò chuyện, trả lời ngắn gọn, rõ ràng, không dùng thuật ngữ kỹ thuật thừa.",
+          onDelta,
+        });
+        return {
+          ok: Boolean(aiRes.ok !== false),
+          openDrawer: true,
+          responseKind: "chat",
+          sourceLabel: aiRes.sourceLabel || "Trực tuyến",
+          route: "cloud_chat",
+          speakResponse: triggerSource === "voice",
+          needsSetup: Boolean(aiRes.needsSetup),
+          text: aiRes.text || "Chưa nhận được phản hồi trực tuyến.",
+        };
+      } catch {
+        return {
+          ok: false,
+          openDrawer: true,
+          responseKind: "chat",
+          sourceLabel: "Trực tuyến",
+          route: "cloud_error",
+          needsSetup: true,
+          rawExcerpt: cleanText,
+          text: "Dịch vụ Trực tuyến đang gặp sự cố tạm thời. Bạn hãy bấm Chuyển Gemini Web hoặc chọn Nâng cao trên máy.",
+        };
+      }
     };
 
     if (chatBrainMode === "cloud") {
@@ -326,6 +356,22 @@ class ToolsRouter {
         sourceDevice,
         originalText: trimmedText,
       });
+    }
+
+    // Smooth image generation handoff straight to Gemini Web (skip tiny local router/404 text endpoints)
+    if (trimmedText && isImageGenerationRequest(trimmedText) && typeof this.actions.handoffToGeminiWeb === "function") {
+      const cleanedPrompt = cleanImagePrompt(trimmedText) || trimmedText;
+      await this.actions.handoffToGeminiWeb(cleanedPrompt, { autoSubmit: true });
+      return {
+        ok: true,
+        openDrawer: true,
+        responseKind: "chat",
+        sourceLabel: "Gemini Web",
+        route: "gemini_image_handoff",
+        rawExcerpt: cleanedPrompt,
+        speakResponse: triggerSource === "voice",
+        text: `Đã chuyển yêu cầu tạo ảnh sang Gemini Web và điền sẵn nội dung: "${cleanedPrompt}". Nếu Gemini Web chưa đăng nhập, bạn chỉ cần bấm Đăng nhập 1 lần để tạo và tải ảnh trực tiếp.`,
+      };
     }
 
     // Explicit Cloud mode -> Gemini Cloud (conversational, never hijacked by Omnibox search)

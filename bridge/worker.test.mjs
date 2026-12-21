@@ -1794,3 +1794,60 @@ test("GET /api/remote/ice-servers enforces auth, returns STUN fallback, static T
   assert.equal(failCfJson.provider, "stun_only");
   assert.equal(failCfJson.warning, "turn_upstream_unavailable");
 });
+
+test("POST /ai/gemini auto-falls back when primary model returns 404", async () => {
+  _resetTestState();
+  const rsa = await createTestRsaIdentity("kid-ai-fb");
+  const seenModels = [];
+  const { env, fetchImpl } = createEnvAndFetch([rsa.publicJwk], {}, async (url) => {
+    const m = String(url).match(/\/models\/([^/:]+):streamGenerateContent/);
+    if (m) seenModels.push(m[1]);
+    if (seenModels.length === 1) {
+      return new Response(JSON.stringify({ error: { code: 404, message: "model not found" } }), { status: 404 });
+    }
+    return new Response('data: {"candidates":[{"content":{"parts":[{"text":"OK fallback"}]}}]}\n\n', {
+      status: 200,
+      headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+    });
+  });
+  const nowSec = Math.floor(Date.now() / 1000);
+  const idToken = await signJwt(
+    rsa.keyPair.privateKey,
+    { alg: "RS256", kid: "kid-ai-fb" },
+    {
+      iss: "https://accounts.google.com",
+      aud: "desktop-client-id.apps.googleusercontent.com",
+      sub: "sub-ai-fb",
+      email: "aifb@gmail.com",
+      email_verified: true,
+      exp: nowSec + 3600,
+    }
+  );
+  const auth = await (
+    await handleRequest(
+      new Request("https://bridge.example/auth/google", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id_token: idToken }),
+      }),
+      env,
+      { fetchImpl }
+    )
+  ).json();
+  const res = await handleRequest(
+    new Request("https://bridge.example/ai/gemini", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${auth.session_token}`,
+      },
+      body: JSON.stringify({ mode: "fast", prompt: "xin chao" }),
+    }),
+    env,
+    { fetchImpl }
+  );
+  assert.equal(res.status, 200);
+  assert.equal(seenModels.length, 2);
+  assert.equal(seenModels[0], "gemini-flash-latest");
+  assert.match(await res.text(), /OK fallback/);
+});
