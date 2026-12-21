@@ -37,7 +37,7 @@ private struct RemoteScreenWebView: UIViewRepresentable {
         context.coordinator.webView = webView
 
         let html = Self.viewerHTML
-        webView.loadHTMLString(html, baseURL: nil)
+        webView.loadHTMLString(html, baseURL: AppConfig.bridgeBaseURL)
 
         onReady { js in
             DispatchQueue.main.async {
@@ -295,6 +295,14 @@ private struct RemoteScreenWebView: UIViewRepresentable {
           window.pineRemoteHandleSignal = async (sig) => {
             try {
               if (!sig || !sig.kind) return;
+              if (sig.kind === "pc_ready") {
+                const isConnected = Boolean(peer && (peer.connectionState === "connected" || peer.iceConnectionState === "connected" || peer.iceConnectionState === "completed"));
+                if (!isConnected && activeSessionId) {
+                  post({ type: "state", text: "PC vừa sẵn sàng — đang kết nối..." });
+                  post({ type: "signal", kind: "request_offer", payload: { refresh_ice: false } });
+                }
+                return;
+              }
               if (sig.session_id && activeSessionId && sig.session_id !== activeSessionId) return;
 
               if (sig.kind === "offer" && sig.payload && sig.payload.sdp) {
@@ -372,6 +380,8 @@ struct RemotePCControlView: View {
 
     @State private var commandInput: String = ""
     @State private var isSending: Bool = false
+    @State private var sendErrorText: String? = nil
+    @State private var showAccountSwitcher: Bool = false
     @State private var commands: [RemoteCommandRecord] = []
     @State private var pollTask: Task<Void, Never>? = nil
     @State private var connectTask: Task<Void, Never>? = nil
@@ -383,10 +393,22 @@ struct RemotePCControlView: View {
                 if !vault.isSignedIn {
                     unsignedPlaceholder
                 } else {
+                    if !isFullscreenScreen {
+                        pairedAccountBar
+                    }
                     screenViewerSection
                     if !isFullscreenScreen {
                         Divider().background(Color.white.opacity(0.08))
                         commandFeedSection
+                        if let err = sendErrorText, !err.isEmpty {
+                            Text(err)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Color.orange)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color.orange.opacity(0.12))
+                        }
                         commandInputBar
                     }
                 }
@@ -428,6 +450,33 @@ struct RemotePCControlView: View {
                 _ = await vault.postRemoteWebRTCSignal(sessionId: sid, kind: "hangup", payload: ["reason": "ios_closed"])
             }
         }
+        .sheet(isPresented: $showAccountSwitcher) {
+            AccountSetupSheet(vault: vault)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
+    }
+
+    private var pairedAccountBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "person.crop.circle.fill")
+                .font(.caption)
+                .foregroundStyle(Color.green)
+            Text(vault.currentUser?.email ?? "Chưa rõ email")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+            Spacer()
+            Button("Đổi TK") {
+                showAccountSwitcher = true
+            }
+            .font(.caption2.weight(.semibold))
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(PineTheme.surface.opacity(0.95))
     }
 
     private var unsignedPlaceholder: some View {
@@ -803,11 +852,15 @@ struct RemotePCControlView: View {
         let text = commandInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !isSending else { return }
         commandInput = ""
+        sendErrorText = nil
         isSending = true
         Task {
             defer { isSending = false }
             if let created = await vault.sendRemoteCommandText(text, chatBrainMode: "auto") {
                 replaceCommand(created)
+            } else {
+                commandInput = text
+                sendErrorText = "Không gửi được lệnh tới máy chủ. Kiểm tra mạng hoặc đăng nhập lại đúng email trên cả PC và iPhone."
             }
         }
     }
@@ -829,7 +882,8 @@ struct RemotePCControlView: View {
             }
             var tick = 0
             while !Task.isCancelled {
-                let sigs = await vault.pollRemoteWebRTCSignals(sessionId: sessionId)
+                // Poll without strict session_id filter so iPhone catches pc_ready ("ready_*") signals too
+                let sigs = await vault.pollRemoteWebRTCSignals(sessionId: "")
                 if !sigs.isEmpty, let evalJS = evalJSHandler {
                     for sig in sigs {
                         if let data = try? JSONSerialization.data(withJSONObject: sig),
@@ -837,6 +891,14 @@ struct RemotePCControlView: View {
                             evalJS("if(window.pineRemoteHandleSignal) window.pineRemoteHandleSignal(\(raw));")
                         }
                     }
+                }
+                if tick > 0 && tick % 5 == 0 && isIceReady && connectionPath == "unknown" &&
+                    (connectionStatusText.contains("Đang chờ") || connectionStatusText.contains("Sẵn sàng") || connectionStatusText.contains("Mất kết nối")) {
+                    _ = await vault.postRemoteWebRTCSignal(
+                        sessionId: sessionId,
+                        kind: "request_offer",
+                        payload: ["refresh_ice": false]
+                    )
                 }
                 if tick % 2 == 0 {
                     let latest = await vault.fetchAllRemoteCommands()

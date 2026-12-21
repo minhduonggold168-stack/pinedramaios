@@ -162,11 +162,14 @@
     if (toggle) toggle.checked = Boolean(rs.enabled);
     if (reconnectBtn) reconnectBtn.classList.toggle("hidden", !rs.enabled);
     if (statusEl) {
+      const activeEmail = state.activeAccount && state.activeAccount.email ? ` (${state.activeAccount.email})` : "";
       statusEl.textContent = rs.enabled
-        ? rs.statusText || "Đang chờ điện thoại kết nối..."
+        ? `${rs.statusText || "Đang chờ điện thoại kết nối..."}${activeEmail}`
         : rs.status === "error" && rs.statusText
-          ? rs.statusText
-          : "Đang tắt — bật khi bạn muốn xem màn hình từ iPhone.";
+          ? `${rs.statusText}${activeEmail}`
+          : activeEmail
+            ? `Đang tắt — tài khoản ghép đôi: ${state.activeAccount.email}`
+            : "Đang tắt — bật khi bạn muốn xem màn hình từ iPhone.";
     }
     if (drawerBtn) {
       drawerBtn.classList.remove("active", "waiting");

@@ -6,6 +6,7 @@ const {
   formatYellowConfirmDetails,
 } = require("./pc-executor");
 const { enforceContractSecurity, normalizeEnvelope } = require("../ai/core-bridge");
+const { looksLikePcActionRequest, preRoute } = require("../ai/local-router");
 
 const DEFAULT_CAPTURE_PROFILE = Object.freeze({
   maxWidth: 1280,
@@ -57,6 +58,8 @@ class RemoteScreenHost {
     this.activeSessionId = "";
     this.selectedSourceName = "";
     this.peerWindow = null;
+    this._peerReady = false;
+    this._pendingPeerCommands = [];
     this.pollTimer = null;
     this.pollingInFlight = false;
     this.captureProfile = clampCaptureProfile(options.captureProfile);
@@ -115,8 +118,19 @@ class RemoteScreenHost {
     if (!this.peerWindow || (typeof this.peerWindow.isDestroyed === "function" && this.peerWindow.isDestroyed())) {
       return;
     }
+    if (!this._peerReady && cmd && cmd.type !== "start" && cmd.type !== "stop") {
+      this._pendingPeerCommands.push(cmd);
+      return;
+    }
     if (this.peerWindow.webContents && typeof this.peerWindow.webContents.send === "function") {
       this.peerWindow.webContents.send("remote-host:command", cmd);
+    }
+  }
+
+  _flushPendingPeerCommands() {
+    const queued = this._pendingPeerCommands.splice(0, this._pendingPeerCommands.length);
+    for (const cmd of queued) {
+      this._sendToPeer(cmd);
     }
   }
 
@@ -147,8 +161,19 @@ class RemoteScreenHost {
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: false,
+        backgroundThrottling: false,
       },
     });
+    if (win.webContents && win.webContents.session) {
+      const ses = win.webContents.session;
+      const allowSet = new Set(["media", "display-capture"]);
+      if (typeof ses.setPermissionRequestHandler === "function") {
+        ses.setPermissionRequestHandler((_wc, permission, callback) => callback(allowSet.has(permission)));
+      }
+      if (typeof ses.setPermissionCheckHandler === "function") {
+        ses.setPermissionCheckHandler((_wc, permission) => allowSet.has(permission));
+      }
+    }
     win.loadFile(this.htmlPath);
     return win;
   }
@@ -179,6 +204,8 @@ class RemoteScreenHost {
 
     const buildWindow = this.createPeerWindow || (() => this._defaultCreatePeerWindow());
     this.peerWindow = buildWindow();
+    this._peerReady = false;
+    this._pendingPeerCommands = [];
 
     const startPayload = {
       type: "start",
@@ -189,9 +216,13 @@ class RemoteScreenHost {
     };
     if (this.peerWindow && this.peerWindow.webContents && typeof this.peerWindow.webContents.once === "function") {
       this.peerWindow.webContents.once("did-finish-load", () => {
-        if (this.enabled) this._sendToPeer(startPayload);
+        if (!this.enabled) return;
+        this._peerReady = true;
+        this._sendToPeer(startPayload);
+        this._flushPendingPeerCommands();
       });
     } else {
+      this._peerReady = true;
       this._sendToPeer(startPayload);
     }
 
@@ -293,6 +324,8 @@ class RemoteScreenHost {
       }
       this.peerWindow = null;
     }
+    this._peerReady = false;
+    this._pendingPeerCommands = [];
     this.activeSessionId = "";
     this.selectedSourceName = "";
     this.connectionPath = "unknown";
@@ -488,9 +521,68 @@ async function processRemoteCommand({
   }
 
   // Queued command: ALWAYS pass through LocalRouter (chat) + enforceContractSecurity
+  const replyMobileChat = async () => {
+    if (toolsRouter && typeof toolsRouter._replyConversational === "function") {
+      const convRes = await toolsRouter._replyConversational({
+        text: userText,
+        mode: "fast",
+        chatBrainMode,
+        triggerSource: "remote",
+      });
+      const replyText = (convRes && convRes.text) || "Trợ lý trên máy hiện chưa sẵn sàng.";
+      const srcLabel = (convRes && convRes.sourceLabel) || "Trên máy";
+      await authSync.ackRemoteCommand({
+        command_id: commandId,
+        status: convRes && convRes.ok !== false ? "done" : "error",
+        risk_tier: "green",
+        requires_confirm: false,
+        resolved_action: "chat_reply",
+        result_text: replyText,
+        source_label: srcLabel,
+        source_device: "pc",
+      });
+      emitUi({
+        ok: Boolean(convRes && convRes.ok !== false),
+        responseKind: "chat",
+        sourceLabel: "Từ điện thoại",
+        openDrawer: false,
+        text: replyText,
+      });
+      return { ok: Boolean(convRes && convRes.ok !== false), status: convRes && convRes.ok !== false ? "done" : "error", resultText: replyText };
+    }
+    if (localRouter && typeof localRouter.chatLocalCodeMath === "function") {
+      const chatRes = await localRouter.chatLocalCodeMath(userText);
+      const replyText = (chatRes && chatRes.ok ? chatRes.text : chatRes && chatRes.error) || "Trợ lý trên máy hiện chưa sẵn sàng.";
+      await authSync.ackRemoteCommand({
+        command_id: commandId,
+        status: chatRes && chatRes.ok ? "done" : "error",
+        risk_tier: "green",
+        requires_confirm: false,
+        resolved_action: "chat_reply",
+        result_text: replyText,
+        source_label: "Trên máy",
+        source_device: "pc",
+      });
+      emitUi({
+        ok: Boolean(chatRes && chatRes.ok),
+        responseKind: "chat",
+        sourceLabel: "Từ điện thoại",
+        openDrawer: false,
+        text: replyText,
+      });
+      return { ok: Boolean(chatRes && chatRes.ok), status: chatRes && chatRes.ok ? "done" : "error", resultText: replyText };
+    }
+    return null;
+  };
+
   let decision;
   let routeMeta = {};
   if (rawAction === "chat_command") {
+    const preCheck = preRoute(userText, true);
+    if (!preCheck.decision && !looksLikePcActionRequest(userText)) {
+      const convHandled = await replyMobileChat();
+      if (convHandled) return convHandled;
+    }
     if (!localRouter || typeof localRouter.route !== "function") {
       await authSync.ackRemoteCommand({
         command_id: commandId,
@@ -509,6 +601,10 @@ async function processRemoteCommand({
     });
     decision = routed.decision;
     routeMeta = routed.meta || {};
+    if (decision && decision.action === "clarify" && routeMeta.route !== "guard_negation") {
+      const convHandled = await replyMobileChat();
+      if (convHandled) return convHandled;
+    }
   } else {
     const secured = enforceContractSecurity(
       normalizeEnvelope({

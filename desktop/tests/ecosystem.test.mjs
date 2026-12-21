@@ -1183,3 +1183,68 @@ test("AI drawer chat routes greetings directly to conversational AI with history
   assert.equal(rbeRes.actionName, "fs_read_file");
   assert.equal(rbeRes.downgradedReason, "read_before_edit");
 });
+
+test("RemoteScreenHost queues request_offer until did-finish-load, disables background throttling, and mobile greetings reply via 8B-v2", async () => {
+  const { RemoteScreenHost, processRemoteCommand } = require(path.join(SRC_ROOT, "main", "remote-screen.js"));
+  const remoteSrc = fs.readFileSync(path.join(SRC_ROOT, "main", "remote-screen.js"), "utf8");
+  assert.match(remoteSrc, /backgroundThrottling:\s*false/);
+
+  // 1. Queued request_offer before did-finish-load flushes strictly after start
+  const sent = [];
+  let onDidFinishLoad = null;
+  const pendingSignals = [{ session_id: "mob_early", kind: "request_offer", payload: {} }];
+  const host = new RemoteScreenHost({
+    pollIntervalMs: 60_000,
+    authSync: {
+      hasActiveSession: () => true,
+      postRemoteSignal: async () => ({ ok: true }),
+      pollRemoteSignals: async () => pendingSignals.splice(0, pendingSignals.length),
+    },
+    getDesktopSources: async () => [{ id: "screen:main", display_id: "1", name: "Main" }],
+    getPrimaryDisplayId: () => "1",
+    createPeerWindow: () => ({
+      isDestroyed: () => false,
+      destroy: () => {},
+      webContents: {
+        once: (ev, cb) => {
+          if (ev === "did-finish-load") onDidFinishLoad = cb;
+        },
+        send: (_ch, cmd) => sent.push(cmd),
+      },
+    }),
+  });
+  await host.start();
+  assert.equal(sent.length, 0);
+  await host.pollSignalsOnce();
+  assert.equal(sent.length, 0);
+  assert.ok(onDidFinishLoad);
+  onDidFinishLoad();
+  assert.deepEqual(
+    sent.map((c) => c.type),
+    ["start", "request_offer"]
+  );
+  await host.stop();
+
+  // 2. Mobile greeting "hello" replies conversationally via pineplay-brain-8b-v2 instead of clarify
+  const acks = [];
+  let chatCalled = 0;
+  const chatRouter = new LocalRouter({
+    skipLog: true,
+    probeHardwareFn: async () => ({ platform: "win32", logicalCores: 12, totalRamMb: 16384, freeRamMb: 8000, vramTotalMb: 4096 }),
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/api/tags")) {
+        return new Response(JSON.stringify({ models: [{ name: "pineplay-brain-8b-v2:latest" }] }), { status: 200 });
+      }
+      chatCalled += 1;
+      return new Response(JSON.stringify({ message: { content: "Chào bạn! Mình nghe rõ rồi." } }), { status: 200 });
+    },
+  });
+  const res = await processRemoteCommand({
+    command: { command_id: "mob_hi", action: "chat_command", status: "queued", user_text: "hello", chat_brain_mode: "auto" },
+    localRouter: chatRouter,
+    authSync: { ackRemoteCommand: async (p) => { acks.push(p); return { ok: true, command: p }; } },
+  });
+  assert.equal(res.status, "done");
+  assert.equal(chatCalled, 1);
+  assert.match(acks.at(-1).result_text, /Chào bạn/);
+});
