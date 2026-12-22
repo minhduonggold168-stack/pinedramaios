@@ -1,0 +1,178 @@
+name: PinePlay Rust Release
+
+on:
+  push:
+    tags:
+      - "pineplay-v*"
+  workflow_dispatch:
+    inputs:
+      version_label:
+        description: "Version label for portable archive (optional)"
+        required: false
+        default: "v0.8.2"
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "pineplay-rust -> target"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Run Rust workspace unit tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo test --manifest-path pineplay-rust/Cargo.toml --workspace
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::cargo test --workspace failed"
+            exit $LASTEXITCODE
+          }
+
+      - name: Build Tauri 2 Windows Release binary and installers
+        working-directory: pineplay-rust/apps/pineplay-tauri
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          npx --yes @tauri-apps/cli@2 build
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::Tauri release build failed"
+            exit $LASTEXITCODE
+          }
+          $exePath = "..\..\target\release\pineplay-tauri.exe"
+          if (!(Test-Path $exePath)) {
+            Write-Host "::error::Missing release binary at $exePath"
+            exit 1
+          }
+          $sizeMB = [Math]::Round((Get-Item $exePath).Length / 1MB, 2)
+          Write-Host "Built $exePath ($sizeMB MB)"
+
+      - name: Package portable zip, installers, and SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cargoRaw = Get-Content "pineplay-rust/Cargo.toml" -Raw
+          $verMatch = [regex]::Match($cargoRaw, '(?m)^version\s*=\s*"([^"]+)"')
+          $version = if ($verMatch.Success) { "v" + $verMatch.Groups[1].Value } else { "${{ github.event.inputs.version_label }}" }
+          if (-not $version -or $version -eq "v") { $version = "v0.8.2" }
+
+          $distDir = Join-Path (Get-Location) "dist-release"
+          $stageDir = Join-Path $env:RUNNER_TEMP "pineplay-rust-portable"
+          if (Test-Path $distDir) { Remove-Item $distDir -Recurse -Force }
+          if (Test-Path $stageDir) { Remove-Item $stageDir -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $distDir, $stageDir | Out-Null
+
+          # Copy main binary and supporting non-GPL/non-weight files
+          Copy-Item "pineplay-rust/target/release/pineplay-tauri.exe" (Join-Path $stageDir "pineplay-tauri.exe") -Force
+          New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "schemas"), (Join-Path $stageDir "scripts"), (Join-Path $stageDir "deploy\rustdesk") | Out-Null
+          Copy-Item "pineplay-rust/schemas/tools_schema.json" (Join-Path $stageDir "schemas/tools_schema.json") -Force
+          Copy-Item "pineplay-rust/schemas/system_prompt.txt" (Join-Path $stageDir "schemas/system_prompt.txt") -Force
+          Copy-Item "pineplay-rust/scripts/setup-tools.ps1" (Join-Path $stageDir "scripts/setup-tools.ps1") -Force
+          Copy-Item "pineplay-rust/deploy/rustdesk/docker-compose.yml" (Join-Path $stageDir "deploy/rustdesk/docker-compose.yml") -Force
+          Copy-Item "pineplay-rust/deploy/rustdesk/README.md" (Join-Path $stageDir "deploy/rustdesk/README.md") -Force
+
+          @(
+            "1. Cai Ollama va nap model pinecore-9b-v2 (dat OLLAMA_FLASH_ATTENTION=0 truoc khi chay ollama serve)."
+            "2. Chay powershell -ExecutionPolicy Bypass -File scripts\setup-tools.ps1 de tai sculta.exe (GPL-3.0 sidecar) ve bin\."
+            "3. Mo pineplay-tauri.exe de dung video, motion SVG fframes, 3D Sculta va Tro ly PineCore-9B 100% local."
+            "4. Tuy chon Remote 60 FPS: chay docker compose up -d trong deploy\rustdesk\ va mo cong 21116 TCP/UDP."
+          ) | Set-Content -Path (Join-Path $stageDir "README.txt") -Encoding UTF8
+
+          # Safety check: never bundle model weights or GPL-3.0 sculta.exe binary inside portable zip
+          $forbidden = Get-ChildItem -Path $stageDir -Recurse -File | Where-Object {
+            $_.Extension -ieq ".gguf" -or $_.Name -ieq "sculta.exe"
+          }
+          if ($forbidden) {
+            Write-Host "::error::Forbidden file found in portable package: $($forbidden.FullName -join ', ')"
+            exit 1
+          }
+
+          $zipName = "PinePlay-Rust-$version-windows-x64-portable.zip"
+          $zipPath = Join-Path $distDir $zipName
+          Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath -Force
+          Write-Host ("Created {0} ({1:N2} MB)" -f $zipName, ((Get-Item $zipPath).Length / 1MB))
+
+          # Include NSIS and MSI installers when produced by tauri build
+          $nsisDir = "pineplay-rust/target/release/bundle/nsis"
+          if (Test-Path $nsisDir) {
+            Get-ChildItem -Path $nsisDir -Filter "*.exe" -File | ForEach-Object {
+              Copy-Item $_.FullName -Destination (Join-Path $distDir $_.Name) -Force
+              Write-Host ("Copied NSIS installer: {0} ({1:N2} MB)" -f $_.Name, ($_.Length / 1MB))
+            }
+          }
+          $msiDir = "pineplay-rust/target/release/bundle/msi"
+          if (Test-Path $msiDir) {
+            Get-ChildItem -Path $msiDir -Filter "*.msi" -File | ForEach-Object {
+              Copy-Item $_.FullName -Destination (Join-Path $distDir $_.Name) -Force
+              Write-Host ("Copied MSI installer: {0} ({1:N2} MB)" -f $_.Name, ($_.Length / 1MB))
+            }
+          }
+
+          # Generate SHA256SUMS.txt
+          $sumLines = Get-ChildItem -Path $distDir -File | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          }
+          $sumPath = Join-Path $distDir "SHA256SUMS.txt"
+          $sumLines | Set-Content -Path $sumPath -Encoding ASCII
+          Write-Host "Generated SHA256SUMS.txt:"
+          Get-Content $sumPath
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pineplay-rust-windows-release
+          path: dist-release/*
+          if-no-files-found: error
+
+      - name: Create or update GitHub Release for pineplay-v* tags
+        if: startsWith(github.ref, 'refs/tags/pineplay-v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:GITHUB_REF_NAME
+          $assets = Get-ChildItem -Path "dist-release" -File | Sort-Object Name | ForEach-Object { $_.FullName }
+          if (-not $assets -or $assets.Count -eq 0) {
+            Write-Host "::error::No release assets found in dist-release/"
+            exit 1
+          }
+
+          $exists = $false
+          try {
+            gh release view $tag *> $null
+            $exists = ($LASTEXITCODE -eq 0)
+          } catch {
+            $exists = $false
+          }
+
+          if ($exists) {
+            gh release upload $tag @assets --clobber
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "::error::gh release upload failed for $tag"
+              exit $LASTEXITCODE
+            }
+          } else {
+            $notes = "PinePlay Rust automated Windows release from tag $tag ($env:GITHUB_SHA). Includes portable zip (no .gguf weights or GPL-3.0 sculta.exe; run scripts/setup-tools.ps1 to download sculta.exe), installers, and SHA256SUMS.txt."
+            gh release create $tag @assets --title "PinePlay Rust $tag" --notes $notes
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "::error::gh release create failed for $tag"
+              exit $LASTEXITCODE
+            }
+          }

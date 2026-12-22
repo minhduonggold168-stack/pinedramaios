@@ -25,8 +25,15 @@
     "active": true,
     "targets": "all",
     "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
       "icons/icon.ico",
       "icons/icon.png"
-    ]
+    ],
+    "resources": {
+      "../../../schemas/tools_schema.json": "schemas/tools_schema.json",
+      "../../../schemas/system_prompt.txt": "schemas/system_prompt.txt"
+    }
   }
 }

@@ -42,10 +42,27 @@ pub struct AppState {
 }
 
 impl AppState {
+    fn load_tool_registry() -> ToolRegistry {
+        if let Ok(exe_path) = std::env::current_exe() {
+            if let Some(exe_dir) = exe_path.parent() {
+                let candidates = [
+                    exe_dir.join("schemas").join("tools_schema.json"),
+                    exe_dir.join("resources").join("schemas").join("tools_schema.json"),
+                ];
+                for candidate in candidates {
+                    if candidate.exists() {
+                        if let Ok(reg) = ToolRegistry::from_file(&candidate) {
+                            return reg;
+                        }
+                    }
+                }
+            }
+        }
+        ToolRegistry::load_embedded().expect("Embedded 14-tool schema must be valid")
+    }
+
     pub fn new() -> Self {
-        let registry = Arc::new(
-            ToolRegistry::load_embedded().expect("Embedded 14-tool schema must be valid"),
-        );
+        let registry = Arc::new(Self::load_tool_registry());
         Self {
             registry,
             settings: Mutex::new(AppSettings::default()),
