@@ -36,3 +36,11 @@ scripts/pinevault.local.ps1
 # Local IDE
 .vscode/
 .idea/
+
+# PinePlay Rust v0.8.2
+pineplay-rust/bin/
+pineplay-rust/target/
+*.gguf
+pineplay-rust/tmp/
+pineplay-rust/out/
+pineplay-rust/deploy/rustdesk/data/

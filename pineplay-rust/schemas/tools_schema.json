@@ -1,0 +1,558 @@
+[
+  {
+    "name": "media_search_play",
+    "category": "media",
+    "tier": "green",
+    "requires_vram_release": false,
+    "description": "Tìm kiếm và phát trực tiếp video/nhạc trên YouTube hoặc TikTok trong trình phát app.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "platform",
+        "query",
+        "auto_play"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "platform": {
+          "type": "string",
+          "enum": [
+            "youtube",
+            "tiktok"
+          ]
+        },
+        "query": {
+          "type": "string",
+          "minLength": 1
+        },
+        "auto_play": {
+          "type": "boolean"
+        }
+      }
+    }
+  },
+  {
+    "name": "video_analyze",
+    "category": "nle_ingest",
+    "tier": "green",
+    "requires_vram_release": true,
+    "description": "Phân tích video thô 100% local bằng ffprobe + FFmpeg (chuyển cảnh, đỉnh âm thanh) + whisper.cpp (phụ đề từng giây) để tạo video_dossier.json.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "path",
+        "detect_scenes",
+        "transcribe",
+        "audio_peaks"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "detect_scenes": {
+          "type": "boolean"
+        },
+        "transcribe": {
+          "type": "boolean"
+        },
+        "audio_peaks": {
+          "type": "boolean"
+        }
+      }
+    }
+  },
+  {
+    "name": "timeline_create",
+    "category": "nle_timeline",
+    "tier": "green",
+    "requires_vram_release": false,
+    "description": "Khởi tạo dự án Timeline IR trong lõi Rust.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "project_name",
+        "resolution",
+        "fps",
+        "aspect_ratio"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "project_name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "resolution": {
+          "type": "string",
+          "enum": [
+            "1920x1080",
+            "1080x1920",
+            "1080x1080",
+            "3840x2160"
+          ]
+        },
+        "fps": {
+          "type": "integer",
+          "enum": [
+            24,
+            30,
+            60
+          ]
+        },
+        "aspect_ratio": {
+          "type": "string",
+          "enum": [
+            "16:9",
+            "9:16",
+            "1:1"
+          ]
+        }
+      }
+    }
+  },
+  {
+    "name": "timeline_add_clip",
+    "category": "nle_timeline",
+    "tier": "green",
+    "requires_vram_release": false,
+    "description": "Cắt đoạn clip từ nguồn (hoặc overlay PNG từ Sculta / clip fframes) và đặt lên track của Timeline IR.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "track",
+        "source",
+        "in_sec",
+        "out_sec",
+        "at_sec"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "track": {
+          "type": "string",
+          "enum": [
+            "video",
+            "audio",
+            "broll"
+          ]
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1
+        },
+        "in_sec": {
+          "type": "number",
+          "minimum": 0
+        },
+        "out_sec": {
+          "type": "number",
+          "minimum": 0
+        },
+        "at_sec": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    }
+  },
+  {
+    "name": "timeline_apply_effect",
+    "category": "nle_timeline",
+    "tier": "green",
+    "requires_vram_release": false,
+    "description": "Áp hiệu ứng dựng chuyên nghiệp qua wgpu/FFmpeg (zoom keyframe, che mờ vùng, LUT màu, J-cut, L-cut, speed ramp, chuyển cảnh).",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "clip_id",
+        "effect",
+        "params"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "clip_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "effect": {
+          "type": "string",
+          "enum": [
+            "zoom_keyframe",
+            "blur_mask",
+            "lut_grade",
+            "j_cut",
+            "l_cut",
+            "speed_ramp",
+            "transition_fade"
+          ]
+        },
+        "params": {
+          "type": "object"
+        }
+      }
+    }
+  },
+  {
+    "name": "timeline_add_captions",
+    "category": "nle_timeline",
+    "tier": "green",
+    "requires_vram_release": false,
+    "description": "Gắn phụ đề động theo file SRT kèm làm nổi bật từ khóa.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "style",
+        "srt_path",
+        "highlight_keywords"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "style": {
+          "type": "string",
+          "enum": [
+            "capcut_bold",
+            "documentary",
+            "minimal"
+          ]
+        },
+        "srt_path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "highlight_keywords": {
+          "type": "boolean"
+        }
+      }
+    }
+  },
+  {
+    "name": "timeline_mix_audio",
+    "category": "nle_timeline",
+    "tier": "green",
+    "requires_vram_release": false,
+    "description": "Trộn nhạc nền, tự động nén tiếng (ducking), chuẩn hóa độ lớn -14 LUFS và chèn SFX theo mốc giây.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "bgm_path",
+        "ducking_db",
+        "target_lufs",
+        "sfx_events"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "bgm_path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ducking_db": {
+          "type": "number"
+        },
+        "target_lufs": {
+          "type": "number"
+        },
+        "sfx_events": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "at_sec",
+              "sfx_name",
+              "gain_db"
+            ],
+            "properties": {
+              "at_sec": {
+                "type": "number"
+              },
+              "sfx_name": {
+                "type": "string"
+              },
+              "gain_db": {
+                "type": "number"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "name": "timeline_render",
+    "category": "nle_render",
+    "tier": "yellow",
+    "requires_vram_release": true,
+    "description": "Biên dịch Timeline IR và xuất video bằng FFmpeg NVENC/proxy (lệnh Vàng cần người dùng duyệt).",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "output_path",
+        "preset"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "output_path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "preset": {
+          "type": "string",
+          "enum": [
+            "proxy_preview",
+            "master_nvenc_1080p",
+            "master_nvenc_4k"
+          ]
+        }
+      }
+    }
+  },
+  {
+    "name": "motion_graphics_render",
+    "category": "nle_motion",
+    "tier": "green",
+    "requires_vram_release": false,
+    "description": "Dựng video đồ họa chuyển động bằng code Rust/SVG qua fframes (phụ đề dọc TikTok, sóng âm podcast, lower-third, title card, Lottie) để xuất clip/overlay ghép vào Timeline IR.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "template",
+        "aspect_ratio",
+        "duration_sec",
+        "fps",
+        "params",
+        "output_path"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "template": {
+          "type": "string",
+          "enum": [
+            "tiktok_captions",
+            "podcast_waveform",
+            "lower_third",
+            "title_card",
+            "lottie_overlay",
+            "custom_svg_scene"
+          ]
+        },
+        "aspect_ratio": {
+          "type": "string",
+          "enum": [
+            "9:16",
+            "16:9",
+            "1:1"
+          ]
+        },
+        "duration_sec": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 600
+        },
+        "fps": {
+          "type": "integer",
+          "enum": [
+            24,
+            30,
+            60
+          ]
+        },
+        "params": {
+          "type": "object"
+        },
+        "output_path": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  },
+  {
+    "name": "image_compose",
+    "category": "image_pro",
+    "tier": "green",
+    "requires_vram_release": false,
+    "description": "Ghép layer ảnh, chữ, viền tối, overlay PNG từ Sculta làm thumbnail/đồ họa 100% local bằng Rust image-rs.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "canvas_size",
+        "layers",
+        "output_path"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "canvas_size": {
+          "type": "string",
+          "enum": [
+            "1280x720",
+            "1920x1080",
+            "1080x1920",
+            "1080x1080"
+          ]
+        },
+        "layers": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "output_path": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  },
+  {
+    "name": "sculta_3d",
+    "category": "3d_sculta",
+    "tier": "green",
+    "requires_vram_release": false,
+    "description": "Dựng vật thể/đạo cụ/logo 3D kín nước siêu nhẹ bằng Sculta-Pipe (Rust headless ~1.2 MB, không dùng GPU/VRAM), tự kiểm duyệt manifold (--strict), xuất GLB/STEP/STL/SVG hoặc PNG nền trong suốt.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "action",
+        "script_pipe",
+        "output_path",
+        "export_format",
+        "transparent_png"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "eval_export",
+            "lint",
+            "inspect",
+            "spec"
+          ]
+        },
+        "script_pipe": {
+          "type": "string"
+        },
+        "output_path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "export_format": {
+          "type": "string",
+          "enum": [
+            "glb",
+            "png",
+            "svg",
+            "stl",
+            "step",
+            "obj"
+          ]
+        },
+        "transparent_png": {
+          "type": "boolean"
+        }
+      }
+    }
+  },
+  {
+    "name": "craft_mcp_control",
+    "category": "pro_gui_mcp",
+    "tier": "dynamic",
+    "requires_vram_release": false,
+    "description": "Điều khiển PhotoCraft hoặc FilmCraft (ArtCraft) qua MCP cục bộ. Thao tác chỉnh canvas là tầng Xanh; export/overwrite là tầng Vàng. Tự fallback về image_compose/timeline_* nếu máy chưa cài.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "app",
+        "mcp_method",
+        "args"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "app": {
+          "type": "string",
+          "enum": [
+            "photocraft",
+            "filmcraft"
+          ]
+        },
+        "mcp_method": {
+          "type": "string",
+          "minLength": 1
+        },
+        "args": {
+          "type": "object"
+        }
+      }
+    }
+  },
+  {
+    "name": "workspace_code",
+    "category": "engineering",
+    "tier": "dynamic",
+    "requires_vram_release": false,
+    "description": "Đọc mã nguồn, kiểm tra git status, chạy test (Xanh) hoặc vá file trong thư mục dự án (Vàng). Chặn cứng đường dẫn hệ thống (Đỏ).",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "action",
+        "path",
+        "content"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "read",
+            "patch",
+            "run_test",
+            "git_status"
+          ]
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "content": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  {
+    "name": "cloud_advisor",
+    "category": "fallback_optional",
+    "tier": "green",
+    "requires_vram_release": false,
+    "description": "Công cụ dự phòng gọi Gemini API (TẮT mặc định ở chế độ 100% local; chỉ dùng khi người dùng yêu cầu rõ mở rộng cloud).",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "task",
+        "prompt",
+        "attachments"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "task": {
+          "type": "string",
+          "enum": [
+            "vision_describe",
+            "edit_critique",
+            "image_generate",
+            "deep_research"
+          ]
+        },
+        "prompt": {
+          "type": "string",
+          "minLength": 1
+        },
+        "attachments": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+]

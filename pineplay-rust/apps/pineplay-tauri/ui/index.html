@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PinePlay v0.8.2 — Thuần Rust AI Studio</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <strong>PinePlay</strong>
+      <span class="version-pill">v0.8.2 Rust</span>
+    </div>
+    <nav class="nav-tabs" role="tablist">
+      <button class="tab active" data-tab="youtube" role="tab">YouTube</button>
+      <button class="tab" data-tab="tiktok" role="tab">TikTok</button>
+      <button class="tab" data-tab="studio" role="tab">Studio Timeline</button>
+      <button class="tab" data-tab="preview3d" role="tab">Motion/3D Preview</button>
+      <button class="tab" data-tab="settings" role="tab">Cài đặt</button>
+    </nav>
+    <div class="topbar-status">
+      <span id="ollamaBadge" class="status-pill">Ollama: đang dò...</span>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <section class="center-stage">
+      <!-- YOUTUBE -->
+      <div id="view-youtube" class="stage-view active">
+        <div class="search-bar">
+          <input id="ytSearchInput" type="text" placeholder="Tìm video trên YouTube (tách biệt khung chat AI)..." />
+          <button id="ytSearchBtn" class="btn primary">Tìm YouTube</button>
+        </div>
+        <div class="media-frame">
+          <iframe id="ytFrame" title="YouTube Player" src="about:blank" allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen></iframe>
+          <div id="ytPlaceholder" class="placeholder">
+            <h3>Trình phát YouTube</h3>
+            <p>Chỉ kích hoạt khi bạn bấm tìm ở đây hoặc khi <code>PineCore-9B</code> phát hành <code>&lt;tool_call&gt;</code> hợp lệ cho <code>media_search_play</code>.</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- TIKTOK -->
+      <div id="view-tiktok" class="stage-view">
+        <div class="search-bar">
+          <input id="ttSearchInput" type="text" placeholder="Tìm video ngắn trên TikTok..." />
+          <button id="ttSearchBtn" class="btn primary">Tìm TikTok</button>
+        </div>
+        <div class="media-frame">
+          <iframe id="ttFrame" title="TikTok Player" src="about:blank" allowfullscreen></iframe>
+          <div id="ttPlaceholder" class="placeholder">
+            <h3>Trình phát TikTok</h3>
+            <p>Tách biệt tuyệt đối khỏi cuộc trò chuyện Trợ lý.</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- STUDIO TIMELINE -->
+      <div id="view-studio" class="stage-view">
+        <div class="studio-player-wrap">
+          <video id="studioVideo" controls></video>
+          <div class="transport-bar">
+            <button id="btnRewind" class="btn ghost" title="J">« Tua (-5s) [J]</button>
+            <button id="btnPause" class="btn ghost" title="K">⏸ Dừng [K]</button>
+            <button id="btnPlayToggle" class="btn primary" title="Space">⏯ Phát/Dừng [Space]</button>
+            <button id="btnForward" class="btn ghost" title="L">Tua (+5s) [L] »</button>
+            <input id="localVideoInput" type="file" accept="video/*" hidden />
+            <button id="btnLoadVideo" class="btn">Mở video local</button>
+          </div>
+        </div>
+        <div class="timeline-panel">
+          <div class="panel-head">
+            <strong id="tlProjectName">PinePlay Project</strong>
+            <span id="tlMeta" class="muted">1920x1080 • 30fps • 16:9</span>
+            <button id="btnRefreshTimeline" class="btn small">Làm mới</button>
+          </div>
+          <div class="track-row"><span class="track-label">VIDEO</span><div id="trackVideo" class="track-lane"></div></div>
+          <div class="track-row"><span class="track-label">B-ROLL / 3D</span><div id="trackBroll" class="track-lane"></div></div>
+          <div class="track-row"><span class="track-label">AUDIO</span><div id="trackAudio" class="track-lane"></div></div>
+        </div>
+      </div>
+
+      <!-- MOTION / 3D PREVIEW -->
+      <div id="view-preview3d" class="stage-view">
+        <div class="preview-toolbar">
+          <input id="assetFileInput" type="file" accept=".glb,.svg,.png" hidden />
+          <button id="btnPickAsset" class="btn primary">Mở GLB / SVG / PNG</button>
+          <input id="assetPathInput" type="text" placeholder="Hoặc dán đường dẫn cục bộ (VD: D:/out/flange.glb)..." />
+          <button id="btnLoadAssetPath" class="btn">Nạp</button>
+          <span id="assetInfo" class="muted">Kéo chuột để xoay mô hình .glb</span>
+        </div>
+        <div class="preview-canvas-wrap checkerboard">
+          <canvas id="glbCanvas" width="960" height="540"></canvas>
+          <div id="svgContainer" class="svg-preview hidden"></div>
+          <img id="pngPreview" class="png-preview hidden" alt="PNG Preview" />
+        </div>
+      </div>
+
+      <!-- SETTINGS -->
+      <div id="view-settings" class="stage-view settings-scroll">
+        <div class="settings-grid">
+          <div class="card">
+            <h3>Ollama Cục Bộ (100% Local)</h3>
+            <label>Endpoint <input id="cfgOllamaUrl" type="text" value="http://127.0.0.1:11434" /></label>
+            <label>Model mặc định <input id="cfgOllamaModel" type="text" value="pinecore-9b-v2" /></label>
+            <label>Timeout nạp lạnh (giây, ≥60) <input id="cfgOllamaTimeout" type="number" min="60" value="90" /></label>
+            <label class="toggle"><input id="cfgCloudAdvisor" type="checkbox" /> Bật công tắc dự phòng <code>cloud_advisor</code> (TẮT mặc định)</label>
+            <p class="muted small-note">Giữ biến môi trường <code>OLLAMA_FLASH_ATTENTION=0</code> để ổn định mô hình.</p>
+          </div>
+
+          <div class="card">
+            <h3>PhotoCraft / FilmCraft MCP (Tùy chọn)</h3>
+            <label class="toggle"><input id="cfgCraftEnabled" type="checkbox" /> Bật kết nối MCP ArtCraft</label>
+            <label>PhotoCraft binary <input id="cfgPhotoCraftBin" type="text" placeholder="Tùy chọn: đường dẫn photocraft.exe" /></label>
+            <label>FilmCraft binary <input id="cfgFilmCraftBin" type="text" placeholder="Tùy chọn: đường dẫn filmcraft.exe" /></label>
+            <p class="muted small-note">Khi chưa cài, hệ thống tự fallback sang <code>image_compose</code> + <code>pine-nle</code>.</p>
+          </div>
+
+          <div class="card">
+            <h3>RustDesk 60 FPS (Self-Host)</h3>
+            <label class="toggle"><input id="cfgRdEnabled" type="checkbox" /> Bật chế độ RustDesk 60 FPS</label>
+            <label>ID Server (<code>hbbs</code>) <input id="cfgRdServer" type="text" placeholder="VD: 100.64.0.10 hoặc host:21116" /></label>
+            <label>Public Key (<code>ed25519</code>) <input id="cfgRdKey" type="text" placeholder="Nội dung id_ed25519.pub" /></label>
+            <div class="btn-row">
+              <button id="btnTestRd" class="btn">Kiểm tra cổng 21116</button>
+              <button id="btnLaunchRd" class="btn primary">Mở RustDesk</button>
+            </div>
+            <p id="rdStatus" class="muted small-note"></p>
+          </div>
+
+          <div class="card">
+            <h3>PinePlay Bridge (iOS Sync &amp; Duyệt Vàng)</h3>
+            <label class="toggle"><input id="cfgBridgeEnabled" type="checkbox" /> Bật đồng bộ <code>pineplay-bridge</code></label>
+            <label>Bridge URL <input id="cfgBridgeUrl" type="text" value="https://pineplay-bridge.minhduonggold168.workers.dev" /></label>
+            <div id="toolchainList" class="toolchain-list"></div>
+          </div>
+        </div>
+        <div class="settings-footer">
+          <button id="btnSaveSettings" class="btn primary">Lưu cấu hình</button>
+          <button id="btnCheckToolchain" class="btn">Kiểm tra toolchain</button>
+          <span id="saveMsg" class="muted"></span>
+        </div>
+      </div>
+    </section>
+
+    <aside class="assistant-drawer">
+      <div class="assistant-head">
+        <div>
+          <strong>Trợ lý PineCore-9B</strong>
+          <div class="muted tiny">100% Local • 14 tools Rust</div>
+        </div>
+        <div class="assistant-actions">
+          <button id="btnRemoteScreen" class="btn small" title="Màn hình từ xa 60 FPS">Màn hình từ xa</button>
+          <button id="btnUnloadRam" class="btn small danger-ghost" title="keep_alive: 0">Dọn RAM</button>
+        </div>
+      </div>
+      <div id="chatMessages" class="chat-feed">
+        <div class="msg assistant">
+          Xin chào! Tôi là <strong>PineCore-9B (v2)</strong> chạy thuần Rust cục bộ.<br />
+          Tin nhắn ở đây <strong>chỉ</strong> đi vào mô hình AI — không tự tìm kiếm YouTube/TikTok trừ khi có <code>&lt;tool_call&gt;</code> hợp lệ.
+        </div>
+      </div>
+      <form id="chatForm" class="chat-composer">
+        <textarea id="chatInput" rows="2" placeholder="Nhập yêu cầu dựng video, SVG fframes, 3D Sculta hoặc hỏi đáp..."></textarea>
+        <button id="btnSendChat" type="submit" class="btn primary">Gửi</button>
+      </form>
+    </aside>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,22 @@
+# Sidecar binaries & build artifacts
+bin/
+target/
+
+# Local AI weights (never commit)
+*.gguf
+
+# Secrets & env
+.env
+.env.*
+
+# Runtime / temp / render outputs
+tmp/
+out/
+renders/
+exports/
+video_dossier.json
+*.tmp
+*.part
+
+# RustDesk self-host runtime keys/data
+deploy/rustdesk/data/

@@ -1,0 +1,24 @@
+[package]
+name = "pineplay-tauri"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "pineplay_tauri_lib"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+pine-ai = { path = "../../../crates/pine-ai" }
+pine-core = { path = "../../../crates/pine-core" }
+pine-creative = { path = "../../../crates/pine-creative" }
+pine-nle = { path = "../../../crates/pine-nle" }
+pine-remote = { path = "../../../crates/pine-remote" }
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = [] }
+tokio.workspace = true
+tracing.workspace = true
