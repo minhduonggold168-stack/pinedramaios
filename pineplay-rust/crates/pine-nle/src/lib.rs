@@ -8,10 +8,13 @@ pub use analyze::{
     parse_audio_stderr, parse_ffprobe_json, parse_scdet_stderr, run_video_analyze, AudioPeak,
     SceneCut, TranscriptSegment, VideoAnalyzeRequest, VideoDossier,
 };
-pub use ffmpeg::{compile_timeline, detect_nvenc, execute_render, FfmpegCommandSpec, RenderPreset};
+pub use ffmpeg::{
+    compile_timeline, compile_timeline_with_threads, detect_nvenc, execute_render,
+    FfmpegCommandSpec, RenderPreset,
+};
 pub use motion::{
-    generate_svg_scene, render_motion_graphics, MotionGraphicsRequest, MotionGraphicsResult,
-    MotionTemplate,
+    generate_svg_scene, is_fframes_on_path, render_motion_graphics, MotionGraphicsRequest,
+    MotionGraphicsResult, MotionTemplate,
 };
 pub use prompt_video::{
     parse_worker_line, run_prompt_to_video, PromptToVideoProgress, PromptToVideoRequest,

@@ -110,7 +110,7 @@ fn sample_valid_calls() -> Vec<ToolCall> {
 fn registry_loads_and_validates_all_17_tools_and_6_webapps() {
     let registry = ToolRegistry::load_embedded().expect("embedded schema must load");
     assert_eq!(registry.len(), 17);
-    assert!(ToolRegistry::default_system_prompt().contains("PinePlay v1.0.0"));
+    assert!(ToolRegistry::default_system_prompt().contains("PinePlay v1.0.1"));
 
     for platform in ["youtube", "tiktok", "facebook", "messenger", "discord", "github"] {
         let call = ToolCall {
@@ -261,6 +261,7 @@ fn sqlite_chat_store_supports_multi_session_pin_search_and_sliding_window() {
                     path: "out/a.mp4".into(),
                     label: "a.mp4".into(),
                     tool_name: "prompt_to_video".into(),
+                    preview_path: None,
                 }],
             )
             .unwrap();
@@ -273,4 +274,99 @@ fn sqlite_chat_store_supports_multi_session_pin_search_and_sliding_window() {
 
     store.delete_session(&s2.id).unwrap();
     assert_eq!(store.list_sessions(None).unwrap().len(), 1);
+}
+
+#[test]
+fn resource_governor_budget_rules_and_win32_structs() {
+    use pine_core::{
+        evaluate_ollama_budget, read_system_memory_snapshot, MemorySnapshot, OllamaBudgetDecision,
+        ProcessJobGuard, ResourceProfile,
+    };
+
+    #[cfg(windows)]
+    {
+        let (mem_sz, proc_sz) = pine_core::resource::win32_struct_sizes();
+        let job_sz = pine_core::job::extended_limit_info_size();
+        assert_eq!(mem_sz, 64, "MEMORYSTATUSEX size must be 64 bytes on Windows");
+        assert_eq!(proc_sz, 568, "PROCESSENTRY32W size must be 568 bytes on x64 Windows");
+        assert_eq!(job_sz, 144, "JOBOBJECT_EXTENDED_LIMIT_INFORMATION must be 144 bytes on x64");
+        let job = ProcessJobGuard::new_scoped().expect("Windows Job Object must initialize");
+        assert!(job.is_valid());
+    }
+
+    let os_mem = read_system_memory_snapshot();
+    assert!(os_mem.total_phys_mb > 0, "GlobalMemoryStatusEx must return total RAM > 0");
+    assert!(os_mem.total_pagefile_mb > 0, "GlobalMemoryStatusEx must return commit limit > 0");
+
+    // 1. Plenty of commit (>= 5120 MB) -> Eco base num_ctx=2048, num_batch=128
+    let ok_mem = MemorySnapshot {
+        avail_phys_mb: 6000,
+        total_phys_mb: 16384,
+        avail_pagefile_mb: 6400,
+        total_pagefile_mb: 24576,
+        memory_load_pct: 60,
+        external_ffmpeg_active: false,
+        external_ffmpeg_count: 0,
+    };
+    match evaluate_ollama_budget(&ok_mem, ResourceProfile::Eco, false) {
+        OllamaBudgetDecision::Allowed { num_ctx, num_batch, needs_pre_evict, ram_saver_badge, .. } => {
+            assert_eq!(num_ctx, 2048);
+            assert_eq!(num_batch, 128);
+            assert!(!needs_pre_evict);
+            assert!(ram_saver_badge.is_none());
+        }
+        other => panic!("Expected Allowed, got {other:?}"),
+    }
+
+    // 2. Low commit (2200..5120 MB) -> downshift to num_ctx=1536, num_batch=64, window=4
+    let low_mem = MemorySnapshot {
+        avail_pagefile_mb: 3200,
+        ..ok_mem.clone()
+    };
+    match evaluate_ollama_budget(&low_mem, ResourceProfile::Eco, false) {
+        OllamaBudgetDecision::Allowed { num_ctx, num_batch, sliding_window_turns, ram_saver_badge, .. } => {
+            assert_eq!(num_ctx, 1536);
+            assert_eq!(num_batch, 64);
+            assert_eq!(sliding_window_turns, 4);
+            assert!(ram_saver_badge.unwrap().contains("tiết kiệm RAM"));
+        }
+        other => panic!("Expected Allowed RAM saver, got {other:?}"),
+    }
+
+    // 3. Very low commit (< 2200 MB) -> first triggers pre-evict, then blocks if < 1800 MB
+    let crit_mem = MemorySnapshot {
+        avail_pagefile_mb: 1500,
+        avail_phys_mb: 900,
+        ..ok_mem
+    };
+    match evaluate_ollama_budget(&crit_mem, ResourceProfile::Eco, false) {
+        OllamaBudgetDecision::Allowed { needs_pre_evict, .. } => assert!(needs_pre_evict),
+        other => panic!("Expected pre-evict Allowed, got {other:?}"),
+    }
+    match evaluate_ollama_budget(&crit_mem, ResourceProfile::Eco, true) {
+        OllamaBudgetDecision::BlockedLowCommit { avail_pagefile_mb, message, .. } => {
+            assert_eq!(avail_pagefile_mb, 1500);
+            assert!(message.contains("1500 MB"));
+            assert!(message.contains("Dọn RAM & Ngủ WebView"));
+        }
+        other => panic!("Expected BlockedLowCommit, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn resource_governor_writes_atomic_status_json() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = PineRuntimePaths::with_root(tmp.path());
+    paths.ensure_dirs().unwrap();
+    let gov = pine_core::ResourceGovernor::new(paths.clone(), pine_core::ResourceProfile::Eco, false);
+    let snap = gov.refresh_from_os(Some(false), Some(0), Some(false), None, None).await;
+    assert_eq!(snap.max_hot_webviews, 1);
+
+    let status_file = paths.resource_status_path();
+    assert!(status_file.exists(), "resource_status.json must be written atomically");
+    let raw = std::fs::read_to_string(&status_file).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(parsed["profile"], "eco");
+    assert_eq!(parsed["max_hot_webviews"], 1);
+    assert!(!status_file.with_extension("json.tmp").exists());
 }

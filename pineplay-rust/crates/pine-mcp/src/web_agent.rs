@@ -1,7 +1,9 @@
 use std::process::Stdio;
 use std::time::Duration;
 
-use pine_core::PineRuntimePaths;
+use pine_core::{
+    assign_tokio_child_to_global_job, configure_background_tokio_command, PineRuntimePaths,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -87,31 +89,50 @@ impl WebAgentMcpClient {
     }
 
     pub async fn detect_lightpanda_runner(&self) -> Option<String> {
-        // Check WSL2 distro + lightpanda
-        let wsl_check = Command::new("wsl")
-            .args(["-e", "which", "lightpanda"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
-        if let Ok(st) = wsl_check {
-            if st.success() {
-                return Some("wsl2".into());
-            }
+        let probe_timeout = Duration::from_millis(1500);
+        let wsl_fut = async {
+            let mut cmd = Command::new("wsl");
+            configure_background_tokio_command(&mut cmd, true);
+            cmd.args(["-e", "which", "lightpanda"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let mut child = cmd.spawn().ok()?;
+            let _ = assign_tokio_child_to_global_job(&child);
+            let st = child.wait().await.ok()?;
+            st.success().then(|| "wsl2".to_string())
+        };
+        let docker_fut = async {
+            let mut cmd = Command::new("docker");
+            configure_background_tokio_command(&mut cmd, true);
+            cmd.args(["images", "-q", "lightpanda/browser"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            let child = cmd.spawn().ok()?;
+            let _ = assign_tokio_child_to_global_job(&child);
+            let out = child.wait_with_output().await.ok()?;
+            (out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty())
+                .then(|| "docker".to_string())
+        };
+        let (wsl_res, docker_res) = tokio::join!(
+            tokio::time::timeout(probe_timeout, wsl_fut),
+            tokio::time::timeout(probe_timeout, docker_fut),
+        );
+        wsl_res
+            .ok()
+            .flatten()
+            .or_else(|| docker_res.ok().flatten())
+    }
+
+    /// Instant filesystem-only check (0ms, zero child processes spawned).
+    pub fn status_fast(&self) -> WebAgentStatus {
+        let stealth = self.resolve_stealth_binary();
+        let active = select_web_engine("auto", false, stealth.is_some(), self.config.prefer_lightpanda);
+        WebAgentStatus {
+            lightpanda_available: false,
+            lightpanda_runner: None,
+            stealth_browser_path: stealth.map(|p| p.to_string_lossy().into_owned()),
+            active_engine: active,
         }
-        // Check Docker daemon
-        let docker_check = Command::new("docker")
-            .args(["images", "-q", "lightpanda/browser"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-            .await;
-        if let Ok(out) = docker_check {
-            if out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty() {
-                return Some("docker".into());
-            }
-        }
-        None
     }
 
     pub async fn status(&self) -> WebAgentStatus {
@@ -145,18 +166,27 @@ impl WebAgentMcpClient {
 
         match chosen {
             WebAgentEngine::Lightpanda => {
+                crate::manager::McpProcessManager::global().begin_call();
                 let runner = st.lightpanda_runner.as_deref().unwrap_or("wsl2");
-                let cmd_res = if runner == "docker" {
-                    Command::new("docker")
-                        .args(["run", "--rm", "lightpanda/browser", "fetch", "--dump", url])
-                        .output()
-                        .await
+                let mut cmd = if runner == "docker" {
+                    let mut c = Command::new("docker");
+                    c.args(["run", "--rm", "lightpanda/browser", "fetch", "--dump", url]);
+                    c
                 } else {
-                    Command::new("wsl")
-                        .args(["-e", "lightpanda", "fetch", "--dump", url])
-                        .output()
-                        .await
+                    let mut c = Command::new("wsl");
+                    c.args(["-e", "lightpanda", "fetch", "--dump", url]);
+                    c
                 };
+                configure_background_tokio_command(&mut cmd, true);
+                cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+                let cmd_res = match cmd.spawn() {
+                    Ok(child) => {
+                        let _ = assign_tokio_child_to_global_job(&child);
+                        child.wait_with_output().await
+                    }
+                    Err(e) => Err(e),
+                };
+                crate::manager::McpProcessManager::global().end_call();
                 match cmd_res {
                     Ok(o) if o.status.success() => json!({
                         "ok": true,
@@ -181,14 +211,18 @@ impl WebAgentMcpClient {
                 if let Some(obj) = payload.as_object_mut() {
                     obj.entry("url").or_insert_with(|| Value::String(url.into()));
                 }
-                let rpc_init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"PinePlay","version":"1.0.0"}}});
+                let rpc_init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"PinePlay","version":"1.0.1"}}});
                 let rpc_call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":action,"arguments":payload}});
+                crate::manager::McpProcessManager::global().begin_call();
                 let fut = async {
-                    let mut child = Command::new(&bin)
+                    let mut cmd = Command::new(&bin);
+                    configure_background_tokio_command(&mut cmd, true);
+                    let mut child = cmd
                         .stdin(Stdio::piped())
                         .stdout(Stdio::piped())
                         .stderr(Stdio::null())
                         .spawn()?;
+                    let _ = assign_tokio_child_to_global_job(&child);
                     if let Some(mut stdin) = child.stdin.take() {
                         stdin.write_all(format!("{rpc_init}\n{rpc_call}\n").as_bytes()).await?;
                         stdin.flush().await?;
@@ -208,7 +242,9 @@ impl WebAgentMcpClient {
                     let _ = child.kill().await;
                     Ok::<String, std::io::Error>(matched)
                 };
-                match tokio::time::timeout(Duration::from_secs(25), fut).await {
+                let res = tokio::time::timeout(Duration::from_secs(25), fut).await;
+                crate::manager::McpProcessManager::global().end_call();
+                match res {
                     Ok(Ok(line)) if !line.trim().is_empty() => json!({
                         "ok": true,
                         "engine": "stealth_browser",

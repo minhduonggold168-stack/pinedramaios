@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pine-media-worker"
-version = "1.0.0"
-description = "PinePlay v1.0.0 AI Prompt-to-Video & Edge-TTS sidecar worker"
+version = "1.0.1"
+description = "PinePlay v1.0.1 AI Prompt-to-Video & Edge-TTS sidecar worker"
 requires-python = ">=3.11"
 dependencies = [
     "edge-tts>=7.0.0",

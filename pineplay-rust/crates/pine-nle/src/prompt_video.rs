@@ -1,6 +1,8 @@
 use std::process::Stdio;
 
-use pine_core::PineRuntimePaths;
+use pine_core::{
+    assign_tokio_child_to_global_job, configure_background_tokio_command, PineRuntimePaths,
+};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
@@ -32,6 +34,8 @@ pub struct PromptToVideoRequest {
     pub ollama_url: Option<String>,
     #[serde(default)]
     pub ollama_model: Option<String>,
+    #[serde(default)]
+    pub ffmpeg_threads: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,6 +54,10 @@ pub struct PromptToVideoResult {
     pub script: Option<String>,
     pub duration_sec: Option<f64>,
     pub encoder: Option<String>,
+    #[serde(default)]
+    pub tts_engine: Option<String>,
+    #[serde(default)]
+    pub fallback_warning: Option<String>,
     pub error: Option<String>,
 }
 
@@ -75,6 +83,8 @@ pub fn parse_worker_line(line: &str) -> (Option<PromptToVideoProgress>, Option<P
                 script: val.get("script").and_then(|v| v.as_str()).map(String::from),
                 duration_sec: val.get("duration_sec").and_then(|v| v.as_f64()),
                 encoder: val.get("encoder").and_then(|v| v.as_str()).map(String::from),
+                tts_engine: val.get("tts_engine").and_then(|v| v.as_str()).map(String::from),
+                fallback_warning: val.get("fallback_warning").and_then(|v| v.as_str()).map(String::from),
                 error: val.get("error").and_then(|v| v.as_str()).map(String::from),
             };
             (None, Some(r))
@@ -100,29 +110,41 @@ where
             script: None,
             duration_sec: None,
             encoder: None,
+            tts_engine: None,
+            fallback_warning: None,
             error: Some("Chưa cài Python worker tại %LOCALAPPDATA%\\PinePlay\\runtime\\.venv. Hãy chạy scripts/setup-v1-all.ps1.".into()),
         };
     };
 
     let worker_dir = paths.resolve_python_worker_dir();
-    let job_file = std::env::temp_dir().join(format!("pine_p2v_{}.json", std::process::id()));
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let job_file = std::env::temp_dir().join(format!(
+        "pine_p2v_{}_{nonce}.json",
+        std::process::id(),
+    ));
     let job_json = match serde_json::to_vec_pretty(req) {
         Ok(b) => b,
         Err(e) => {
             return PromptToVideoResult {
                 ok: false, output_path: None, audio_path: None, srt_path: None,
-                script: None, duration_sec: None, encoder: None, error: Some(e.to_string()),
+                script: None, duration_sec: None, encoder: None, tts_engine: None,
+                fallback_warning: None, error: Some(e.to_string()),
             };
         }
     };
     if let Err(e) = tokio::fs::write(&job_file, job_json).await {
         return PromptToVideoResult {
             ok: false, output_path: None, audio_path: None, srt_path: None,
-            script: None, duration_sec: None, encoder: None, error: Some(e.to_string()),
+            script: None, duration_sec: None, encoder: None, tts_engine: None,
+            fallback_warning: None, error: Some(e.to_string()),
         };
     }
 
     let mut cmd = Command::new(&python_bin);
+    configure_background_tokio_command(&mut cmd, true);
     cmd.args(["-m", "pine_media_worker", "--job-json"])
         .arg(&job_file)
         .stdout(Stdio::piped())
@@ -137,10 +159,12 @@ where
             let _ = tokio::fs::remove_file(&job_file).await;
             return PromptToVideoResult {
                 ok: false, output_path: None, audio_path: None, srt_path: None,
-                script: None, duration_sec: None, encoder: None, error: Some(e.to_string()),
+                script: None, duration_sec: None, encoder: None, tts_engine: None,
+                fallback_warning: None, error: Some(e.to_string()),
             };
         }
     };
+    let _ = assign_tokio_child_to_global_job(&child);
 
     let mut final_result: Option<PromptToVideoResult> = None;
     if let Some(stdout) = child.stdout.take() {
@@ -175,6 +199,8 @@ where
         script: None,
         duration_sec: None,
         encoder: None,
+        tts_engine: None,
+        fallback_warning: None,
         error: Some(if stderr.trim().is_empty() {
             "pine-media-worker kết thúc không trả kết quả JSON.".into()
         } else {

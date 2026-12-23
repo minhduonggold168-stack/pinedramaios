@@ -3120,7 +3120,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pine-ai"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "pine-core",
  "regex",
@@ -3134,7 +3134,7 @@ dependencies = [
 
 [[package]]
 name = "pine-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "chrono",
  "jsonschema",
@@ -3143,6 +3143,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -3151,7 +3152,7 @@ dependencies = [
 
 [[package]]
 name = "pine-creative"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "ab_glyph",
  "image",
@@ -3169,7 +3170,7 @@ dependencies = [
 
 [[package]]
 name = "pine-mcp"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "pine-core",
  "pine-creative",
@@ -3181,7 +3182,7 @@ dependencies = [
 
 [[package]]
 name = "pine-nle"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "pine-core",
  "regex",
@@ -3194,7 +3195,7 @@ dependencies = [
 
 [[package]]
 name = "pine-remote"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "reqwest 0.12.28",
  "serde",
@@ -3206,7 +3207,7 @@ dependencies = [
 
 [[package]]
 name = "pineplay-tauri"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "pine-ai",
  "pine-core",
@@ -3221,6 +3222,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-process",
  "tauri-plugin-updater",
+ "tempfile",
  "tokio",
  "tracing",
  "url",

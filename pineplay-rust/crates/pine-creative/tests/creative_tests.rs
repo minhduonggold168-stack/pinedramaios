@@ -88,3 +88,44 @@ fn image_compose_writes_valid_png_with_overlay_vignette_and_vietnamese_text() {
     assert_eq!(loaded.width(), 1280);
     assert_eq!(loaded.height(), 720);
 }
+
+#[test]
+fn parses_floating_shell_warning_even_when_exit_code_is_zero() {
+    let stdout = "OK [0.40ms] parts=1\nlint[WARN|FLOATING_SHELL]: main: 2 disconnected shells in one part";
+    let resp = pine_creative::parse_sculta_output_with_preview(
+        0,
+        stdout,
+        "",
+        "out/logo.glb",
+        Some("out/logo_preview.png".into()),
+    );
+    assert!(!resp.ok, "FLOATING_SHELL must fail strict structural gate even with exit_code=0");
+    assert!(resp.structural_error);
+    assert_eq!(resp.exit_code, Some(0));
+    assert!(resp.preview_png_path.is_none());
+    assert!(resp.critique.unwrap()["suggestion"]
+        .as_str()
+        .unwrap()
+        .contains("FLOATING_SHELL"));
+}
+
+#[tokio::test]
+async fn real_sculta_generates_preview_png_when_installed() {
+    if pine_creative::find_sculta_binary().is_none() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let glb = tmp.path().join("cube_ok.glb");
+    let req = ScultaRequest {
+        action: ScultaAction::EvalExport,
+        script_pipe: "main = box(2,2,2)".into(),
+        output_path: glb.to_string_lossy().into_owned(),
+        export_format: "glb".into(),
+        transparent_png: false,
+    };
+    let resp = run_sculta(&req).await;
+    assert!(resp.ok, "sculta failed: {} {}", resp.stdout, resp.stderr);
+    assert!(!resp.structural_error);
+    let preview = resp.preview_png_path.expect("preview_png_path must be returned for glb");
+    assert!(std::path::Path::new(&preview).is_file());
+}

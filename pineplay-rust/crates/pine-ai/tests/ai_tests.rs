@@ -2,10 +2,12 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use pine_ai::agent::{AgentOutcome, AgentRunner, ExecFuture, ToolExecutionResult, ToolExecutor};
+use pine_ai::agent::{
+    AgentEvent, AgentOutcome, AgentRunner, ExecFuture, ToolExecutionResult, ToolExecutor,
+};
 use pine_ai::ollama::{
-    apply_sliding_window, is_vram_oom_error, BoxFuture, ChatMessage, LlmBackend, LlmError,
-    OllamaConfig, DEFAULT_NUM_BATCH, DEFAULT_NUM_CTX,
+    apply_sliding_window, is_vram_oom_error, BoxFuture, CancelSignal, ChatMessage, LlmBackend,
+    LlmError, LlmRequestOptions, OllamaConfig, TokenCallback, DEFAULT_NUM_BATCH, DEFAULT_NUM_CTX,
 };
 use pine_ai::parser::{extract_media_search_call, parse_tool_calls};
 use pine_core::{ToolCall, ToolRegistry};
@@ -240,4 +242,165 @@ async fn craft_mcp_not_installed_redirects_to_image_compose() {
     let outcome = runner.run_turn(&llm, &exec, &[], "Thumbnail").await.unwrap();
     assert!(matches!(outcome, AgentOutcome::Completed { .. }));
     assert_eq!(exec.recorded_calls()[1].name, "image_compose");
+}
+
+struct StreamingMockLlm {
+    chunks: Vec<String>,
+    fail_once_oom: Mutex<Option<LlmError>>,
+    seen_opts: Mutex<Vec<(u32, u32, usize)>>,
+    unload_calls: AtomicUsize,
+}
+
+impl StreamingMockLlm {
+    fn new(chunks: Vec<&str>, fail_once_oom: Option<LlmError>) -> Self {
+        Self {
+            chunks: chunks.into_iter().map(String::from).collect(),
+            fail_once_oom: Mutex::new(fail_once_oom),
+            seen_opts: Mutex::new(Vec::new()),
+            unload_calls: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl LlmBackend for StreamingMockLlm {
+    fn chat<'a>(&'a self, _messages: &'a [ChatMessage]) -> BoxFuture<'a, Result<String, LlmError>> {
+        Box::pin(async { Ok("unused".into()) })
+    }
+
+    fn chat_stream<'a>(
+        &'a self,
+        messages: &'a [ChatMessage],
+        opts: &'a LlmRequestOptions,
+        cancel: Option<CancelSignal>,
+        mut on_token: TokenCallback<'a>,
+    ) -> BoxFuture<'a, Result<String, LlmError>> {
+        self.seen_opts.lock().unwrap().push((
+            opts.num_ctx.unwrap_or(0),
+            opts.num_batch.unwrap_or(0),
+            messages.len(),
+        ));
+        let maybe_err = self.fail_once_oom.lock().unwrap().take();
+        let chunks = self.chunks.clone();
+        Box::pin(async move {
+            if let Some(err) = maybe_err {
+                return Err(err);
+            }
+            let mut full = String::new();
+            for ch in chunks {
+                if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+                    return Err(LlmError::Cancelled);
+                }
+                full.push_str(&ch);
+                on_token(&ch);
+            }
+            Ok(full)
+        })
+    }
+
+    fn unload_ram<'a>(&'a self) -> BoxFuture<'a, Result<(), LlmError>> {
+        self.unload_calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn streaming_emits_tokens_hides_tool_call_xml_and_supports_cancel() {
+    let registry = Arc::new(ToolRegistry::load_embedded().unwrap());
+    let runner = AgentRunner::new(registry.clone(), None, false);
+    let llm = StreamingMockLlm::new(vec!["Xin ", "chào ", "PinePlay!"], None);
+    let exec = MockExecutor::new(|_, _| ToolExecutionResult::ok(json!({})));
+    let mut streamed = String::new();
+    let outcome = runner
+        .run_turn_streaming(&llm, &exec, &[], "hello", Some(CancelSignal::new()), |ev| {
+            if let AgentEvent::Token { delta } = ev {
+                streamed.push_str(&delta);
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(streamed, "Xin chào PinePlay!");
+    assert!(matches!(outcome, AgentOutcome::Completed { .. }));
+
+    // Test cancellation
+    let cancel = CancelSignal::new();
+    cancel.cancel();
+    let llm_c = StreamingMockLlm::new(vec!["never"], None);
+    let out_c = runner
+        .run_turn_streaming(&llm_c, &exec, &[], "stop me", Some(cancel), |_| {})
+        .await
+        .unwrap();
+    assert!(matches!(out_c, AgentOutcome::Cancelled { .. }));
+}
+
+#[tokio::test]
+async fn failed_to_allocate_cpu_buffer_retries_with_1536_64_and_2_turns() {
+    let err = LlmError::Http {
+        status: 500,
+        body: "failed to allocate CPU buffer for KV cache".into(),
+    };
+    assert!(is_vram_oom_error(&err));
+    let registry = Arc::new(ToolRegistry::load_embedded().unwrap());
+    let runner = AgentRunner::new(registry, None, false)
+        .with_oom_retry_delay_ms(5)
+        .with_oom_retry_window(2)
+        .with_request_options(LlmRequestOptions {
+            num_ctx: Some(2048),
+            num_batch: Some(128),
+            keep_alive: Some("90s".into()),
+        });
+    let llm = StreamingMockLlm::new(vec!["Đã khôi phục"], Some(err));
+    let exec = MockExecutor::new(|_, _| ToolExecutionResult::ok(json!({})));
+    let mut history = Vec::new();
+    for i in 0..8 {
+        history.push(ChatMessage::user(format!("m{i}")));
+    }
+    let out = runner
+        .run_turn_streaming(&llm, &exec, &history, "ping", None, |_| {})
+        .await
+        .unwrap();
+    assert!(matches!(out, AgentOutcome::Completed { .. }));
+    assert_eq!(llm.unload_calls.load(Ordering::SeqCst), 1);
+    let opts = llm.seen_opts.lock().unwrap().clone();
+    assert_eq!(opts.len(), 2);
+    assert_eq!(opts[0].0, 2048);
+    assert_eq!(opts[0].1, 128);
+    assert_eq!(opts[1], (1536, 64, 3)); // 1 system + 2 recent turns
+}
+
+#[tokio::test]
+async fn sculta_floating_shell_exit_0_triggers_self_repair_and_propagates_preview() {
+    let registry = Arc::new(ToolRegistry::load_embedded().unwrap());
+    let runner = AgentRunner::new(registry, None, false);
+    let llm = MockLlm::new(vec![
+        r#"<tool_call>{"name": "sculta_3d", "arguments": {"action": "eval_export", "script_pipe": "logo = box(2,2,2) | cut(box(1,3,3))", "output_path": "out/logo.glb", "export_format": "glb", "transparent_png": false}}</tool_call>"#,
+        r#"<tool_call>{"name": "sculta_3d", "arguments": {"action": "eval_export", "script_pipe": "logo = box(2,2,2) | cut(box(0.5,3,3)) | add(box(2,2,0.3))", "output_path": "out/logo.glb", "export_format": "glb", "transparent_png": false}}</tool_call>"#,
+        "Đã nối đế để hết FLOATING_SHELL.",
+    ]);
+    let exec = MockExecutor::new(|_, idx| {
+        if idx == 0 {
+            ToolExecutionResult {
+                ok: false,
+                exit_code: Some(0),
+                payload: json!({
+                    "structural_error": true,
+                    "critique": {"issues": ["lint[WARN|FLOATING_SHELL]: main: 2 disconnected shells"]}
+                }),
+            }
+        } else {
+            ToolExecutionResult::ok(json!({
+                "output_path": "out/logo.glb",
+                "preview_png_path": "out/logo_preview.png"
+            }))
+        }
+    });
+    let outcome = runner.run_turn(&llm, &exec, &[], "Dựng logo 3D").await.unwrap();
+    match outcome {
+        AgentOutcome::Completed { inline_media, executed_tools, .. } => {
+            assert_eq!(executed_tools.len(), 2);
+            assert_eq!(inline_media.len(), 1);
+            assert_eq!(inline_media[0].kind, "glb");
+            assert_eq!(inline_media[0].preview_path.as_deref(), Some("out/logo_preview.png"));
+        }
+        other => panic!("Expected Completed, got {other:?}"),
+    }
 }

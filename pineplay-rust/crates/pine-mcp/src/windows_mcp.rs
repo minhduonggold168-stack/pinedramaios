@@ -1,7 +1,9 @@
 use std::process::Stdio;
 use std::time::Duration;
 
-use pine_core::PineRuntimePaths;
+use pine_core::{
+    assign_tokio_child_to_global_job, configure_background_tokio_command, PineRuntimePaths,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -102,12 +104,16 @@ impl WindowsMcpClient {
             "params": { "name": tool_name, "arguments": args }
         });
 
+        crate::manager::McpProcessManager::global().begin_call();
         let fut = async {
-            let mut child = Command::new(&bin)
+            let mut cmd = Command::new(&bin);
+            configure_background_tokio_command(&mut cmd, true);
+            let mut child = cmd
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .spawn()?;
+            let _ = assign_tokio_child_to_global_job(&child);
             if let Some(mut stdin) = child.stdin.take() {
                 stdin.write_all(format!("{init_req}\n{call_req}\n").as_bytes()).await?;
                 stdin.flush().await?;
@@ -128,7 +134,10 @@ impl WindowsMcpClient {
             Ok::<String, std::io::Error>(matched)
         };
 
-        match tokio::time::timeout(Duration::from_secs(20), fut).await {
+        let result = tokio::time::timeout(Duration::from_secs(20), fut).await;
+        crate::manager::McpProcessManager::global().end_call();
+
+        match result {
             Ok(Ok(line)) if !line.trim().is_empty() => serde_json::from_str::<Value>(&line)
                 .unwrap_or_else(|e| json!({"ok": false, "error": "invalid_windows_mcp_json", "details": e.to_string()})),
             Ok(Ok(_)) => json!({"ok": false, "error": "windows_mcp_empty_response"}),

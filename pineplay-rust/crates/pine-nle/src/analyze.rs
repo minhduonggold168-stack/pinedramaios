@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use pine_core::{assign_tokio_child_to_global_job, configure_background_tokio_command};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -168,14 +169,8 @@ pub fn parse_audio_stderr(stderr: &str) -> (Vec<AudioPeak>, Option<f64>) {
 
 async fn check_whisper_cli() -> Option<PathBuf> {
     for candidate in ["whisper-cli", "whisper-cli.exe"] {
-        let out = Command::new(candidate)
-            .arg("--help")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
-        if out.is_ok() {
-            return Some(PathBuf::from(candidate));
+        if let Some(found) = pine_core::paths::find_in_path(candidate) {
+            return Some(found);
         }
     }
     None
@@ -193,7 +188,9 @@ pub async fn run_video_analyze(req: &VideoAnalyzeRequest) -> Result<(VideoDossie
     let mut warnings = Vec::new();
 
     // 1. ffprobe metadata
-    let probe_out = Command::new("ffprobe")
+    let mut probe_cmd = Command::new("ffprobe");
+    configure_background_tokio_command(&mut probe_cmd, true);
+    probe_cmd
         .args([
             "-v",
             "quiet",
@@ -203,7 +200,15 @@ pub async fn run_video_analyze(req: &VideoAnalyzeRequest) -> Result<(VideoDossie
             "-show_streams",
             &req.path,
         ])
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let probe_child = probe_cmd.spawn().map_err(|e| NleError::CommandFailed {
+        cmd: "ffprobe".into(),
+        message: e.to_string(),
+    })?;
+    let _ = assign_tokio_child_to_global_job(&probe_child);
+    let probe_out = probe_child
+        .wait_with_output()
         .await
         .map_err(|e| NleError::CommandFailed {
             cmd: "ffprobe".into(),
@@ -221,9 +226,13 @@ pub async fn run_video_analyze(req: &VideoAnalyzeRequest) -> Result<(VideoDossie
     // 2. Scene detection via ffmpeg scdet
     let mut scenes = Vec::new();
     if req.detect_scenes {
-        let sc_out = Command::new("ffmpeg")
+        let mut sc_cmd = Command::new("ffmpeg");
+        configure_background_tokio_command(&mut sc_cmd, true);
+        sc_cmd
             .args([
                 "-hide_banner",
+                "-threads",
+                "4",
                 "-i",
                 &req.path,
                 "-vf",
@@ -233,11 +242,17 @@ pub async fn run_video_analyze(req: &VideoAnalyzeRequest) -> Result<(VideoDossie
                 "null",
                 "-",
             ])
-            .output()
-            .await;
-        match sc_out {
-            Ok(out) => {
-                scenes = parse_scdet_stderr(&String::from_utf8_lossy(&out.stderr));
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        match sc_cmd.spawn() {
+            Ok(child) => {
+                let _ = assign_tokio_child_to_global_job(&child);
+                match child.wait_with_output().await {
+                    Ok(out) => {
+                        scenes = parse_scdet_stderr(&String::from_utf8_lossy(&out.stderr));
+                    }
+                    Err(e) => warnings.push(format!("Bỏ qua dò chuyển cảnh (scdet): {e}")),
+                }
             }
             Err(e) => warnings.push(format!("Bỏ qua dò chuyển cảnh (scdet): {e}")),
         }
@@ -247,9 +262,13 @@ pub async fn run_video_analyze(req: &VideoAnalyzeRequest) -> Result<(VideoDossie
     let mut audio_peaks = Vec::new();
     let mut integrated_lufs = None;
     if req.audio_peaks && audio_codec.is_some() {
-        let aud_out = Command::new("ffmpeg")
+        let mut aud_cmd = Command::new("ffmpeg");
+        configure_background_tokio_command(&mut aud_cmd, true);
+        aud_cmd
             .args([
                 "-hide_banner",
+                "-threads",
+                "4",
                 "-i",
                 &req.path,
                 "-af",
@@ -259,13 +278,19 @@ pub async fn run_video_analyze(req: &VideoAnalyzeRequest) -> Result<(VideoDossie
                 "null",
                 "-",
             ])
-            .output()
-            .await;
-        match aud_out {
-            Ok(out) => {
-                let (peaks, lufs) = parse_audio_stderr(&String::from_utf8_lossy(&out.stderr));
-                audio_peaks = peaks;
-                integrated_lufs = lufs;
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        match aud_cmd.spawn() {
+            Ok(child) => {
+                let _ = assign_tokio_child_to_global_job(&child);
+                match child.wait_with_output().await {
+                    Ok(out) => {
+                        let (peaks, lufs) = parse_audio_stderr(&String::from_utf8_lossy(&out.stderr));
+                        audio_peaks = peaks;
+                        integrated_lufs = lufs;
+                    }
+                    Err(e) => warnings.push(format!("Bỏ qua phân tích âm thanh (ebur128/astats): {e}")),
+                }
             }
             Err(e) => warnings.push(format!("Bỏ qua phân tích âm thanh (ebur128/astats): {e}")),
         }

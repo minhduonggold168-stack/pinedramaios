@@ -63,6 +63,18 @@ impl PineRuntimePaths {
         self.webview_profiles_dir.join(app_id)
     }
 
+    pub fn shared_webview_profile_dir(&self) -> PathBuf {
+        self.webview_profiles_dir.join("shared")
+    }
+
+    pub fn resource_status_path(&self) -> PathBuf {
+        self.runtime_dir.join("resource_status.json")
+    }
+
+    pub fn settings_path(&self) -> PathBuf {
+        self.runtime_dir.join("settings.json")
+    }
+
     pub fn venv_dir(&self) -> PathBuf {
         self.runtime_dir.join(".venv")
     }

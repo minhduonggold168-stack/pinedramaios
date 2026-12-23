@@ -9,7 +9,7 @@ on:
       version_label:
         description: "Version label for portable archive (optional)"
         required: false
-        default: "v1.0.0"
+        default: "v1.0.1"
 
 permissions:
   contents: write
@@ -95,7 +95,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           $cargoRaw = Get-Content "pineplay-rust/Cargo.toml" -Raw
           $verMatch = [regex]::Match($cargoRaw, '(?m)^version\s*=\s*"([^"]+)"')
-          $rawVer = if ($verMatch.Success) { $verMatch.Groups[1].Value } else { "1.0.0" }
+          $rawVer = if ($verMatch.Success) { $verMatch.Groups[1].Value } else { "1.0.1" }
           $version = "v$rawVer"
 
           $distDir = Join-Path (Get-Location) "dist-release"
@@ -207,7 +207,7 @@ jobs:
             gh release upload $tag @assets --clobber
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
-            $notes = "PinePlay v1.0.0 automated Windows release ($tag / $env:GITHUB_SHA). Includes portable zip (run scripts/setup-v1-all.ps1 for sculta.exe, uv Python 3.13 Edge-TTS worker, Windows-MCP, stealth-browser-mcp), installers, and SHA256SUMS.txt."
+            $notes = "PinePlay $tag automated Windows release ($env:GITHUB_SHA). Includes portable zip (run scripts/setup-v1-all.ps1 for sculta.exe, uv Python 3.13 Edge-TTS worker, Windows-MCP, stealth-browser-mcp), installers, and SHA256SUMS.txt."
             gh release create $tag @assets --title "PinePlay $tag" --notes $notes
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

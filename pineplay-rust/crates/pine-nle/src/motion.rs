@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use pine_core::{assign_tokio_child_to_global_job, configure_background_tokio_command};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::process::Command;
@@ -177,19 +178,13 @@ pub fn generate_svg_scene(req: &MotionGraphicsRequest) -> String {
     )
 }
 
+pub fn is_fframes_on_path() -> bool {
+    pine_core::paths::find_in_path("fframes.exe").is_some()
+        || pine_core::paths::find_in_path("fframes").is_some()
+}
+
 pub async fn is_fframes_installed() -> bool {
-    for candidate in ["fframes", "fframes.exe"] {
-        let res = Command::new(candidate)
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
-        if res.is_ok() {
-            return true;
-        }
-    }
-    false
+    is_fframes_on_path()
 }
 
 pub async fn render_motion_graphics(req: &MotionGraphicsRequest) -> Result<MotionGraphicsResult, NleError> {
@@ -211,31 +206,35 @@ pub async fn render_motion_graphics(req: &MotionGraphicsRequest) -> Result<Motio
 
     let fframes_ok = is_fframes_installed().await;
     if fframes_ok {
-        let status = Command::new("fframes")
-            .args([
-                "render",
-                "--input",
-                &svg_path.to_string_lossy(),
-                "--output",
-                &req.output_path,
-                "--fps",
-                &req.fps.to_string(),
-                "--duration",
-                &format!("{:.2}", req.duration_sec),
-            ])
-            .status()
-            .await;
-        if let Ok(st) = status {
-            if st.success() {
-                return Ok(MotionGraphicsResult {
-                    ok: true,
-                    engine: "fframes".into(),
-                    svg_path: svg_path.to_string_lossy().into_owned(),
-                    output_path: req.output_path.clone(),
-                    fframes_installed: true,
-                    message: format!("Đã render đồ họa chuyển động bằng fframes: {}", req.output_path),
-                    install_hint: None,
-                });
+        let mut cmd = Command::new("fframes");
+        configure_background_tokio_command(&mut cmd, true);
+        cmd.args([
+            "render",
+            "--input",
+            &svg_path.to_string_lossy(),
+            "--output",
+            &req.output_path,
+            "--fps",
+            &req.fps.to_string(),
+            "--duration",
+            &format!("{:.2}", req.duration_sec),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        if let Ok(mut child) = cmd.spawn() {
+            let _ = assign_tokio_child_to_global_job(&child);
+            if let Ok(st) = child.wait().await {
+                if st.success() {
+                    return Ok(MotionGraphicsResult {
+                        ok: true,
+                        engine: "fframes".into(),
+                        svg_path: svg_path.to_string_lossy().into_owned(),
+                        output_path: req.output_path.clone(),
+                        fframes_installed: true,
+                        message: format!("Đã render đồ họa chuyển động bằng fframes: {}", req.output_path),
+                        install_hint: None,
+                    });
+                }
             }
         }
     }
@@ -254,9 +253,13 @@ pub async fn render_motion_graphics(req: &MotionGraphicsRequest) -> Result<Motio
     if ext == "mp4" || ext == "webm" || ext == "mov" {
         let (w, h) = dims_for_aspect(&req.aspect_ratio);
         let dur_str = format!("{:.2}", req.duration_sec.clamp(1.0, 600.0));
-        let fb_out = Command::new("ffmpeg")
+        let mut fb_cmd = Command::new("ffmpeg");
+        configure_background_tokio_command(&mut fb_cmd, true);
+        fb_cmd
             .args([
                 "-y",
+                "-threads",
+                "4",
                 "-f",
                 "lavfi",
                 "-i",
@@ -271,24 +274,27 @@ pub async fn render_motion_graphics(req: &MotionGraphicsRequest) -> Result<Motio
                 "yuv420p",
                 &req.output_path,
             ])
-            .output()
-            .await;
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
 
-        if let Ok(o) = fb_out {
-            if o.status.success() {
-                return Ok(MotionGraphicsResult {
-                    ok: true,
-                    engine: "svg+ffmpeg_fallback".into(),
-                    svg_path: svg_path.to_string_lossy().into_owned(),
-                    output_path: req.output_path.clone(),
-                    fframes_installed: false,
-                    message: format!(
-                        "Đã sinh SVG ({}) và fallback render clip bằng FFmpeg: {}",
-                        Path::new(&svg_path).display(),
-                        req.output_path
-                    ),
-                    install_hint,
-                });
+        if let Ok(child) = fb_cmd.spawn() {
+            let _ = assign_tokio_child_to_global_job(&child);
+            if let Ok(o) = child.wait_with_output().await {
+                if o.status.success() {
+                    return Ok(MotionGraphicsResult {
+                        ok: true,
+                        engine: "svg+ffmpeg_fallback".into(),
+                        svg_path: svg_path.to_string_lossy().into_owned(),
+                        output_path: req.output_path.clone(),
+                        fframes_installed: false,
+                        message: format!(
+                            "Đã sinh SVG ({}) và fallback render clip bằng FFmpeg: {}",
+                            Path::new(&svg_path).display(),
+                            req.output_path
+                        ),
+                        install_hint,
+                    });
+                }
             }
         }
     }

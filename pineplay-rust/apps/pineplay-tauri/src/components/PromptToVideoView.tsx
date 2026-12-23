@@ -34,6 +34,7 @@ export const PromptToVideoView: React.FC<Props> = ({ activeSessionId, onVideoCre
     message: "Sẵn sàng tạo video AI",
   });
   const [resultPath, setResultPath] = useState<string | null>(null);
+  const [fallbackWarning, setFallbackWarning] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -66,18 +67,20 @@ export const PromptToVideoView: React.FC<Props> = ({ activeSessionId, onVideoCre
   const handleGenerate = async () => {
     setRunning(true);
     setError(null);
+    setFallbackWarning(null);
     setResultPath(null);
     setProgress({ step: "script", percent: 5, message: "Đang khởi động pine-media-worker..." });
     try {
       const res = await call<{
         ok: boolean;
         output_path?: string;
+        fallback_warning?: string | null;
         error?: string;
       }>("create_prompt_video", {
         sessionId: activeSessionId,
         request: {
           mode,
-          prompt: prompt || scriptText || "Video PinePlay v1.0.0",
+          prompt: prompt || scriptText || "Video PinePlay v1.0.1",
           script_text: mode === "script" ? scriptText : null,
           source_video: mode === "narrate_video" ? sourceVideo : null,
           voice,
@@ -92,6 +95,7 @@ export const PromptToVideoView: React.FC<Props> = ({ activeSessionId, onVideoCre
       });
       if (res.ok && res.output_path) {
         setResultPath(res.output_path);
+        setFallbackWarning(res.fallback_warning || null);
         setProgress({ step: "render", percent: 100, message: "Hoàn tất và đã gửi vào phiên chat!" });
         onVideoCreated();
       } else {
@@ -287,6 +291,11 @@ export const PromptToVideoView: React.FC<Props> = ({ activeSessionId, onVideoCre
             />
           </div>
           <div className="text-xs text-slate-400">{progress.message}</div>
+          {fallbackWarning && (
+            <div className="p-3 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-200 text-xs">
+              ⚠ {fallbackWarning}
+            </div>
+          )}
           {error && (
             <div className="p-3 rounded-lg border border-red-500/40 bg-red-500/10 text-red-200 text-xs">
               {error}

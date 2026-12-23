@@ -52,6 +52,7 @@ fn compiles_timeline_with_sculta_png_motion_clip_and_loudnorm() {
         .expect("proxy compile must succeed");
     assert!(!proxy.uses_nvenc);
     assert!(proxy.args.contains(&"ultrafast".to_string()));
+    assert!(proxy.args.contains(&"-threads".to_string()));
     assert!(proxy.filter_complex.contains("scale=854:480"));
 }
 
@@ -155,17 +156,21 @@ fn parses_prompt_to_video_worker_jsonl_and_request_serde() {
         preset: Some("proxy_preview".into()),
         ollama_url: None,
         ollama_model: None,
+        ffmpeg_threads: Some(4),
     };
     let s = serde_json::to_string(&req).unwrap();
     assert!(s.contains("vi-VN-HoaiMyNeural"));
+    assert!(s.contains("ffmpeg_threads"));
 
     let (p, r) = parse_worker_line(r#"{"type":"progress","step":"tts","percent":35,"message":"TTS..."}"#);
     assert!(r.is_none());
     assert_eq!(p.unwrap().step, "tts");
 
-    let (p2, r2) = parse_worker_line(r#"{"type":"result","ok":true,"output_path":"out/ai.mp4","audio_path":"out/ai.mp3","duration_sec":4.2}"#);
+    let (p2, r2) = parse_worker_line(r#"{"type":"result","ok":true,"output_path":"out/ai.mp4","audio_path":"out/ai.mp3","duration_sec":4.2,"tts_engine":"edge-tts (en-US-AriaNeural)","fallback_warning":"Tạm dùng en-US-AriaNeural"}"#);
     assert!(p2.is_none());
     let res = r2.unwrap();
     assert!(res.ok);
     assert_eq!(res.output_path.as_deref(), Some("out/ai.mp4"));
+    assert_eq!(res.tts_engine.as_deref(), Some("edge-tts (en-US-AriaNeural)"));
+    assert!(res.fallback_warning.unwrap().contains("en-US-AriaNeural"));
 }

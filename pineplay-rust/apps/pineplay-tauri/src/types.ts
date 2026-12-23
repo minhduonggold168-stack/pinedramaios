@@ -25,11 +25,32 @@ export interface WebAppSpec {
   home_url: string;
 }
 
+export type ResourceProfile = "eco" | "balanced" | "studio_full";
+
+export interface ResourceSnapshot {
+  profile: ResourceProfile;
+  studio_only_mode: boolean;
+  avail_phys_mb: number;
+  total_phys_mb: number;
+  avail_pagefile_mb: number;
+  total_pagefile_mb: number;
+  memory_load_pct: number;
+  external_ffmpeg_active: boolean;
+  external_ffmpeg_count: number;
+  ollama_loaded: boolean;
+  hot_webviews: number;
+  max_hot_webviews: number;
+  active_render: boolean;
+  ram_saver_active: boolean;
+  updated_at: string;
+}
+
 export interface InlineMediaItem {
   kind: "video" | "audio" | "image" | "glb" | "svg" | string;
   path: string;
   label: string;
   tool_name: string;
+  preview_path?: string | null;
 }
 
 export interface ChatSessionRecord {
@@ -61,7 +82,7 @@ export interface PendingConfirmation {
 }
 
 export interface AgentOutcome {
-  status: "completed" | "pending_confirm" | "blocked" | "max_steps_reached";
+  status: "completed" | "pending_confirm" | "blocked" | "max_steps_reached" | "cancelled";
   reply: string;
   media_search?: { platform?: string; query?: string; url?: string } | null;
   pending?: PendingConfirmation;
@@ -112,6 +133,14 @@ export interface SystemHealthReport {
     target_model: string;
     message: string;
   };
+  cached?: boolean;
+}
+
+export interface SystemOverview {
+  health: SystemHealthReport;
+  settings: AppSettings;
+  resource: ResourceSnapshot;
+  windows_mcp_tools: WindowsMcpToolSpec[];
 }
 
 export interface WindowsMcpToolSpec {
@@ -130,6 +159,7 @@ export interface AppSettings {
     temperature: number;
     num_ctx: number;
     num_batch: number;
+    keep_alive?: string;
     cloud_advisor_enabled: boolean;
   };
   mcp_hub: {
@@ -162,4 +192,6 @@ export interface AppSettings {
   };
   workspace_root: string;
   pexels_api_key: string | null;
+  resource_profile: ResourceProfile;
+  studio_only_mode: boolean;
 }

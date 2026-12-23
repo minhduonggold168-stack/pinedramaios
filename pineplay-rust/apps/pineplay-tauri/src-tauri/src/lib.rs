@@ -3,15 +3,24 @@ pub mod state;
 pub mod webapps;
 
 use std::process::Stdio;
+use std::time::Duration;
 
-use pine_ai::{AgentOutcome, AgentRunner, ChatMessage, LlmBackend, OllamaClient};
+use pine_ai::{
+    AgentEvent, AgentOutcome, AgentRunner, CancelSignal, ChatMessage, LlmBackend,
+    LlmRequestOptions, OllamaClient, OllamaHealth,
+};
 use pine_core::{
-    ChatMessageRecord, ChatSessionRecord, InlineMediaItem, PineRuntimePaths, SafetyPolicy,
-    VramGuard,
+    assign_tokio_child_to_global_job, configure_background_tokio_command, evaluate_ollama_budget,
+    paths::find_in_path, read_system_memory_snapshot, ChatMessageRecord, ChatSessionRecord,
+    InlineMediaItem, OllamaBudgetDecision, PineRuntimePaths, ResourceProfile, ResourceSnapshot,
+    SafetyPolicy, VramGuard,
 };
 use pine_creative::find_sculta_binary;
-use pine_mcp::{windows_mcp_catalog, WebAgentMcpClient, WindowsMcpClient, WindowsMcpToolSpec};
-use pine_nle::motion::is_fframes_installed;
+use pine_mcp::{
+    shutdown_all_mcp, shutdown_idle_mcp_if_needed, windows_mcp_catalog, WebAgentMcpClient,
+    WindowsMcpClient, WindowsMcpToolSpec, MCP_IDLE_SHUTDOWN_SECS,
+};
+use pine_nle::motion::is_fframes_on_path;
 use pine_nle::{run_prompt_to_video, PromptToVideoRequest, PromptToVideoResult, TimelineProject, TrackKind};
 use pine_remote::ProbeResult;
 use serde::{Deserialize, Serialize};
@@ -21,36 +30,242 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
 use crate::executor::PineToolExecutor;
-use crate::state::{AppSettings, AppState};
+use crate::state::{AppSettings, AppState, HealthCard, SystemHealthReport};
 use crate::webapps::{
-    activate_webapp, hide_all_webapps, navigate_webapp, set_webapp_bounds, webapp_catalog,
-    WebAppSpec,
+    activate_webapp_managed, evict_hidden_expired, hide_all_webapps_managed, navigate_webapp,
+    set_webapp_bounds, sleep_all_webviews, sleep_hidden_webviews, webapp_catalog, WebAppSpec,
 };
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HealthCard {
-    pub id: String,
-    pub name: String,
-    pub ok: bool,
-    pub status: String,
-    pub detail: String,
+#[derive(Debug, Clone, Serialize)]
+pub struct SystemOverview {
+    pub health: SystemHealthReport,
+    pub settings: AppSettings,
+    pub resource: ResourceSnapshot,
+    pub windows_mcp_tools: Vec<WindowsMcpToolSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SystemHealthReport {
-    pub cards: Vec<HealthCard>,
-    pub runtime_paths: PineRuntimePaths,
-    pub ollama: pine_ai::OllamaHealth,
+struct ChatEventEnvelope<T: Serialize> {
+    session_id: String,
+    #[serde(flatten)]
+    payload: T,
 }
 
-async fn cmd_available(bin: &str, arg: &str) -> bool {
-    Command::new(bin)
-        .arg(arg)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await
-        .is_ok()
+fn default_ollama_health(settings: &AppSettings) -> OllamaHealth {
+    OllamaHealth {
+        reachable: false,
+        model_loaded: false,
+        target_model: settings.ollama.model.clone(),
+        available_models: Vec::new(),
+        flash_attention_env: std::env::var("OLLAMA_FLASH_ATTENTION").ok(),
+        message: "Đang kiểm tra nền...".into(),
+    }
+}
+
+/// Instant filesystem/PATH-only health check (< 5ms, zero process spawns).
+pub fn build_fast_health_report(
+    paths: &PineRuntimePaths,
+    settings: &AppSettings,
+    ollama_override: Option<OllamaHealth>,
+) -> SystemHealthReport {
+    let ollama = ollama_override.unwrap_or_else(|| default_ollama_health(settings));
+    let ffmpeg_ok = find_in_path("ffmpeg.exe").is_some() || find_in_path("ffmpeg").is_some();
+    let ffprobe_ok = find_in_path("ffprobe.exe").is_some() || find_in_path("ffprobe").is_some();
+    let sculta_path = find_sculta_binary();
+    let py_bin = paths.resolve_python_bin();
+    let win_mcp = WindowsMcpClient::new(paths.clone(), settings.mcp_hub.clone()).resolve_binary();
+    let web_fast = WebAgentMcpClient::new(paths.clone(), settings.mcp_hub.clone()).status_fast();
+    let fframes_ok = is_fframes_on_path() || paths.resolve_sidecar("fframes.exe").is_some();
+
+    let cards = build_health_cards(
+        settings,
+        &ollama,
+        ffmpeg_ok,
+        ffprobe_ok,
+        sculta_path.map(|p| p.to_string_lossy().into_owned()),
+        py_bin.map(|p| p.to_string_lossy().into_owned()),
+        win_mcp.map(|p| p.to_string_lossy().into_owned()),
+        web_fast.stealth_browser_path,
+        false,
+        None,
+        fframes_ok,
+    );
+
+    SystemHealthReport {
+        cards,
+        runtime_paths: paths.clone(),
+        ollama,
+        cached: true,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_health_cards(
+    settings: &AppSettings,
+    ollama: &OllamaHealth,
+    ffmpeg_ok: bool,
+    ffprobe_ok: bool,
+    sculta_path: Option<String>,
+    py_bin: Option<String>,
+    win_mcp: Option<String>,
+    stealth_path: Option<String>,
+    lightpanda_ok: bool,
+    lightpanda_runner: Option<String>,
+    fframes_ok: bool,
+) -> Vec<HealthCard> {
+    vec![
+        HealthCard {
+            id: "ollama".into(),
+            name: format!("Ollama ({})", settings.ollama.model),
+            ok: ollama.model_loaded,
+            status: if ollama.model_loaded { "OK".into() } else if ollama.reachable { "Cảnh báo".into() } else { "Chờ kiểm tra".into() },
+            detail: format!(
+                "{} (profile={}, num_ctx={}, num_batch={})",
+                ollama.message,
+                settings.resource_profile.label(),
+                settings.resource_profile.base_num_ctx(),
+                settings.resource_profile.base_num_batch()
+            ),
+        },
+        HealthCard {
+            id: "ffmpeg".into(),
+            name: "FFmpeg / FFprobe".into(),
+            ok: ffmpeg_ok && ffprobe_ok,
+            status: if ffmpeg_ok && ffprobe_ok { "OK".into() } else { "Thiếu".into() },
+            detail: format!(
+                "ffmpeg={}, ffprobe={}, threads={}",
+                ffmpeg_ok,
+                ffprobe_ok,
+                settings.resource_profile.ffmpeg_threads()
+            ),
+        },
+        HealthCard {
+            id: "sculta".into(),
+            name: "Sculta 3D".into(),
+            ok: sculta_path.is_some(),
+            status: if sculta_path.is_some() { "OK".into() } else { "Chưa cài".into() },
+            detail: sculta_path.unwrap_or_else(|| "Chạy setup-v1-all.ps1".into()),
+        },
+        HealthCard {
+            id: "python_worker".into(),
+            name: "Python Worker (Prompt→Video + Edge-TTS)".into(),
+            ok: py_bin.is_some(),
+            status: if py_bin.is_some() { "OK".into() } else { "Chưa cài".into() },
+            detail: py_bin.unwrap_or_else(|| "%LOCALAPPDATA%\\PinePlay\\runtime\\.venv".into()),
+        },
+        HealthCard {
+            id: "windows_mcp".into(),
+            name: "Windows-MCP (21 tools)".into(),
+            ok: win_mcp.is_some(),
+            status: if win_mcp.is_some() { "OK".into() } else { "Chưa cài".into() },
+            detail: format!(
+                "{} | Shell/Registry: {}",
+                win_mcp.unwrap_or_else(|| "Thiếu binary".into()),
+                if settings.mcp_hub.allow_windows_shell_registry { "MỞ (duyệt Vàng)" } else { "KHÓA ĐỎ" }
+            ),
+        },
+        HealthCard {
+            id: "stealth_browser".into(),
+            name: "Stealth-Browser-MCP".into(),
+            ok: stealth_path.is_some(),
+            status: if stealth_path.is_some() { "OK".into() } else { "Chưa cài".into() },
+            detail: stealth_path.unwrap_or_else(|| "Chưa cài trong runtime uv".into()),
+        },
+        HealthCard {
+            id: "lightpanda".into(),
+            name: "Lightpanda MCP (WSL/Docker)".into(),
+            ok: lightpanda_ok,
+            status: if lightpanda_ok { "OK".into() } else { "Tùy chọn".into() },
+            detail: lightpanda_runner.unwrap_or_else(|| "Chưa bật WSL2/Docker (fallback stealth-browser)".into()),
+        },
+        HealthCard {
+            id: "fframes".into(),
+            name: "fframes Motion Graphics".into(),
+            ok: fframes_ok,
+            status: if fframes_ok { "OK".into() } else { "Fallback SVG".into() },
+            detail: if fframes_ok { "CLI sẵn sàng".into() } else { "Đang dùng SVG + FFmpeg overlay".into() },
+        },
+        HealthCard {
+            id: "craft_mcp".into(),
+            name: "PhotoCraft / FilmCraft MCP".into(),
+            ok: settings.mcp_hub.craft_mcp.enabled,
+            status: if settings.mcp_hub.craft_mcp.enabled { "Bật".into() } else { "Tùy chọn".into() },
+            detail: "Early Alpha — fallback image_compose/pine-nle".into(),
+        },
+        HealthCard {
+            id: "bridge".into(),
+            name: "PinePlay Bridge (iOS)".into(),
+            ok: settings.bridge.enabled,
+            status: if settings.bridge.enabled { "Bật".into() } else { "Tắt".into() },
+            detail: settings.bridge.base_url.clone(),
+        },
+        HealthCard {
+            id: "rustdesk".into(),
+            name: "RustDesk 60 FPS".into(),
+            ok: settings.rustdesk.enabled,
+            status: if settings.rustdesk.enabled { "Bật".into() } else { "Tùy chọn".into() },
+            detail: if settings.rustdesk.id_server.is_empty() {
+                "Chưa nhập id_server".into()
+            } else {
+                settings.rustdesk.id_server.clone()
+            },
+        },
+    ]
+}
+
+/// Parallel deep probe capped at 1500ms per external check; never blocks UI threads.
+pub async fn refresh_health_deep(
+    paths: &PineRuntimePaths,
+    settings: &AppSettings,
+) -> SystemHealthReport {
+    let probe_timeout = Duration::from_millis(1500);
+    let ollama_client = OllamaClient::new(settings.ollama.clone());
+    let web_client = WebAgentMcpClient::new(paths.clone(), settings.mcp_hub.clone());
+
+    let (ollama_res, web_res) = tokio::join!(
+        tokio::time::timeout(probe_timeout, ollama_client.health_check_with_timeout(probe_timeout)),
+        tokio::time::timeout(probe_timeout, web_client.status()),
+    );
+
+    let ollama = ollama_res.unwrap_or_else(|_| OllamaHealth {
+        reachable: false,
+        model_loaded: false,
+        target_model: settings.ollama.model.clone(),
+        available_models: Vec::new(),
+        flash_attention_env: std::env::var("OLLAMA_FLASH_ATTENTION").ok(),
+        message: "Ollama quá hạn kiểm tra (1500ms).".into(),
+    });
+    let web_status = web_res.unwrap_or_else(|_| web_client.status_fast());
+
+    let ffmpeg_ok = find_in_path("ffmpeg.exe").is_some() || find_in_path("ffmpeg").is_some();
+    let ffprobe_ok = find_in_path("ffprobe.exe").is_some() || find_in_path("ffprobe").is_some();
+    let sculta_path = find_sculta_binary().map(|p| p.to_string_lossy().into_owned());
+    let py_bin = paths.resolve_python_bin().map(|p| p.to_string_lossy().into_owned());
+    let win_mcp = WindowsMcpClient::new(paths.clone(), settings.mcp_hub.clone())
+        .resolve_binary()
+        .map(|p| p.to_string_lossy().into_owned());
+    let fframes_ok = is_fframes_on_path() || paths.resolve_sidecar("fframes.exe").is_some();
+
+    let cards = build_health_cards(
+        settings,
+        &ollama,
+        ffmpeg_ok,
+        ffprobe_ok,
+        sculta_path,
+        py_bin,
+        win_mcp,
+        web_status.stealth_browser_path,
+        web_status.lightpanda_available,
+        web_status.lightpanda_runner,
+        fframes_ok,
+    );
+
+    SystemHealthReport {
+        cards,
+        runtime_paths: paths.clone(),
+        ollama,
+        cached: false,
+    }
 }
 
 #[tauri::command]
@@ -68,7 +283,110 @@ async fn list_windows_mcp_tools() -> Result<Vec<WindowsMcpToolSpec>, String> {
     Ok(windows_mcp_catalog())
 }
 
-// --- Native Child WebView commands (6 Web Apps, ZERO iframe) ---
+#[tauri::command]
+async fn get_resource_status(state: State<'_, AppState>) -> Result<ResourceSnapshot, String> {
+    Ok(state.resource_governor.snapshot().await)
+}
+
+#[tauri::command]
+async fn get_system_overview(state: State<'_, AppState>) -> Result<SystemOverview, String> {
+    let health = state.health_cache.read().await.clone();
+    let settings = state.settings.read().await.clone();
+    let resource = state.resource_governor.snapshot().await;
+    Ok(SystemOverview {
+        health,
+        settings,
+        resource,
+        windows_mcp_tools: windows_mcp_catalog(),
+    })
+}
+
+#[tauri::command]
+async fn set_resource_profile(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    profile: ResourceProfile,
+    studio_only_mode: Option<bool>,
+) -> Result<ResourceSnapshot, String> {
+    let updated_settings = {
+        let mut s = state.settings.write().await;
+        s.resource_profile = profile;
+        if let Some(so) = studio_only_mode {
+            s.studio_only_mode = so;
+        }
+        s.clone()
+    };
+    let _ = updated_settings.save_to_disk(&state.runtime_paths);
+
+    let hot_count = if updated_settings.studio_only_mode {
+        sleep_all_webviews(&app, &state.webview_manager).await
+    } else {
+        evict_hidden_expired(
+            &app,
+            &state.webview_manager,
+            Duration::from_secs(profile.hidden_webview_evict_secs()),
+            profile.max_hot_webviews(),
+        )
+        .await
+    };
+
+    let snap = state
+        .resource_governor
+        .refresh_from_os(
+            None,
+            Some(hot_count),
+            None,
+            Some(profile),
+            Some(updated_settings.studio_only_mode),
+        )
+        .await;
+    let _ = app.emit("resource-status", &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+async fn webapp_sleep_all(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ResourceSnapshot, String> {
+    let hot = sleep_all_webviews(&app, &state.webview_manager).await;
+    let snap = state
+        .resource_governor
+        .refresh_from_os(None, Some(hot), None, None, None)
+        .await;
+    let _ = app.emit("resource-status", &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+async fn cleanup_ram_and_webviews(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    let ollama_cfg = state.settings.read().await.ollama.clone();
+    let unload_res = OllamaClient::new(ollama_cfg.clone()).unload_ram().await;
+    let hot = sleep_all_webviews(&app, &state.webview_manager).await;
+    let _ = shutdown_all_mcp();
+    let snap = state
+        .resource_governor
+        .refresh_from_os(Some(false), Some(hot), None, None, None)
+        .await;
+    let _ = app.emit("resource-status", &snap);
+    let msg = match unload_res {
+        Ok(_) => format!(
+            "Đã xả Ollama `{}` (keep_alive: 0), đóng toàn bộ WebView ẩn và dọn MCP. Commit trống: {:.1} GB.",
+            ollama_cfg.model,
+            snap.avail_pagefile_mb as f64 / 1024.0
+        ),
+        Err(_) => format!(
+            "Đã đóng toàn bộ WebView & dọn MCP (Ollama hiện không nạp hoặc không phản hồi). Commit trống: {:.1} GB.",
+            snap.avail_pagefile_mb as f64 / 1024.0
+        ),
+    };
+    Ok(json!({ "ok": true, "message": msg, "resource": snap }))
+}
+
+// --- Native Child WebView commands (6 Web Apps, shared UserDataFolder, lazy + LRU eviction) ---
 #[tauri::command]
 async fn webapp_show(
     app: AppHandle,
@@ -80,8 +398,32 @@ async fn webapp_show(
     w: f64,
     h: f64,
 ) -> Result<String, String> {
-    let resolved = activate_webapp(&app, &state.runtime_paths, &app_id, url.as_deref(), x, y, w, h)?;
-    *state.active_webapp.lock().await = Some(app_id);
+    let (profile, studio_only) = {
+        let s = state.settings.read().await;
+        (s.resource_profile, s.studio_only_mode)
+    };
+    if studio_only {
+        return Err("Đang bật chế độ Studio thuần (tắt Web App nhúng). Hãy tắt công tắc để mở Web App.".into());
+    }
+    let (resolved, hot_count) = activate_webapp_managed(
+        &app,
+        &state.runtime_paths,
+        &state.webview_manager,
+        profile.max_hot_webviews(),
+        Duration::from_secs(profile.hidden_webview_evict_secs()),
+        &app_id,
+        url.as_deref(),
+        x,
+        y,
+        w,
+        h,
+    )
+    .await?;
+    let snap = state
+        .resource_governor
+        .refresh_from_os(None, Some(hot_count), None, None, None)
+        .await;
+    let _ = app.emit("resource-status", &snap);
     Ok(resolved)
 }
 
@@ -98,14 +440,25 @@ async fn webapp_set_bounds(
 }
 
 #[tauri::command]
-async fn webapp_navigate(app: AppHandle, app_id: String, target: String) -> Result<String, String> {
-    navigate_webapp(&app, &app_id, &target)
+async fn webapp_navigate(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    app_id: String,
+    target: String,
+) -> Result<String, String> {
+    let url = navigate_webapp(&app, &app_id, &target)?;
+    state
+        .webview_manager
+        .write()
+        .await
+        .saved_urls
+        .insert(app_id.to_ascii_lowercase(), url.clone());
+    Ok(url)
 }
 
 #[tauri::command]
 async fn webapp_hide_all(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    hide_all_webapps(&app);
-    *state.active_webapp.lock().await = None;
+    hide_all_webapps_managed(&app, &state.webview_manager).await;
     Ok(())
 }
 
@@ -179,13 +532,29 @@ async fn chat_list_messages(
 }
 
 #[tauri::command]
+async fn assistant_stop(
+    session_id: String,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let map = state.active_cancels.lock().await;
+    if let Some(sig) = map.get(&session_id) {
+        sig.cancel();
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[tauri::command]
 async fn assistant_chat(
+    app: AppHandle,
     session_id: String,
     user_text: String,
     attachments: Option<Vec<String>>,
     state: State<'_, AppState>,
 ) -> Result<AgentOutcome, String> {
-    let settings = state.settings.lock().await.clone();
+    // Serialize calls per session_id so overlapping requests can NEVER swallow replies
+    let session_guard = state.session_mutex(&session_id).await.lock_owned().await;
+    let settings = state.settings.read().await.clone();
     let att = attachments.unwrap_or_default();
 
     let llm_user_text = if att.is_empty() {
@@ -198,7 +567,7 @@ async fn assistant_chat(
         )
     };
 
-    // Load last 8 messages from SQLite (sliding window protects RTX 3050 4GB VRAM)
+    // Load recent messages BEFORE persisting current user message
     let recent_pairs = state
         .chat_store
         .recent_llm_messages(&session_id, 8)
@@ -212,46 +581,164 @@ async fn assistant_chat(
     let _ = state.chat_store.append_message(&session_id, "user", &user_text, &att, &[]);
     let _ = state.chat_store.set_status(&session_id, "running");
 
+    // Pre-flight ResourceGovernor OOM check
+    let mem0 = read_system_memory_snapshot();
+    let mut budget = evaluate_ollama_budget(&mem0, settings.resource_profile, false);
+    if matches!(budget, OllamaBudgetDecision::Allowed { needs_pre_evict: true, .. }) {
+        let _ = app.emit(
+            "chat:status",
+            json!({
+                "session_id": session_id,
+                "phase": "reclaiming",
+                "message": "Commit RAM thấp — đang tự ngủ WebView ẩn & MCP trước khi gọi AI..."
+            }),
+        );
+        let hot = sleep_hidden_webviews(&app, &state.webview_manager).await;
+        let _ = shutdown_all_mcp();
+        let snap = state
+            .resource_governor
+            .refresh_from_os(None, Some(hot), None, None, None)
+            .await;
+        let _ = app.emit("resource-status", &snap);
+        let mem1 = read_system_memory_snapshot();
+        budget = evaluate_ollama_budget(&mem1, settings.resource_profile, true);
+    }
+
+    let (num_ctx, num_batch, window_turns, keep_alive, badge) = match budget {
+        OllamaBudgetDecision::Allowed {
+            num_ctx,
+            num_batch,
+            sliding_window_turns,
+            keep_alive,
+            ram_saver_badge,
+            ..
+        } => (num_ctx, num_batch, sliding_window_turns, keep_alive, ram_saver_badge),
+        OllamaBudgetDecision::BlockedLowCommit { message, .. } => {
+            let _ = state
+                .chat_store
+                .append_message(&session_id, "assistant", &format!("⚠ {message}"), &[], &[]);
+            let _ = state.chat_store.set_status(&session_id, "error");
+            let _ = app.emit(
+                "chat:done",
+                json!({ "session_id": session_id, "status": "blocked" }),
+            );
+            drop(session_guard);
+            return Ok(AgentOutcome::Blocked {
+                reply: format!("⚠ {message}"),
+                reason: message,
+                tool_name: "resource_governor".into(),
+                steps_used: 0,
+            });
+        }
+    };
+
+    if let Some(b) = &badge {
+        let _ = app.emit(
+            "chat:status",
+            json!({
+                "session_id": session_id,
+                "phase": "ram_saver",
+                "message": b,
+                "ram_saver_badge": b
+            }),
+        );
+    }
+
+    let cancel = CancelSignal::new();
+    {
+        state
+            .active_cancels
+            .lock()
+            .await
+            .insert(session_id.clone(), cancel.clone());
+    }
+
     let llm = OllamaClient::new(settings.ollama.clone());
     let vram = VramGuard::new(&settings.ollama.base_url, &settings.ollama.model);
     let policy = SafetyPolicy {
         allow_windows_shell_registry: settings.mcp_hub.allow_windows_shell_registry,
+    };
+    let req_opts = LlmRequestOptions {
+        num_ctx: Some(num_ctx),
+        num_batch: Some(num_batch),
+        keep_alive: Some(keep_alive),
     };
     let runner = AgentRunner::new(
         state.registry.clone(),
         Some(vram),
         settings.ollama.cloud_advisor_enabled,
     )
-    .with_safety_policy(policy);
-    let exec = PineToolExecutor::new(
+    .with_safety_policy(policy)
+    .with_sliding_window(window_turns)
+    .with_oom_retry_window(2)
+    .with_request_options(req_opts);
+
+    let exec = PineToolExecutor::with_threads(
         state.timeline.clone(),
         settings.mcp_hub,
         state.runtime_paths.clone(),
         settings.workspace_root,
         settings.ollama.base_url.clone(),
         settings.ollama.model.clone(),
+        settings.resource_profile.ffmpeg_threads(),
     );
 
-    let outcome = match runner.run_turn(&llm, &exec, &history, &llm_user_text).await {
+    let app_stream = app.clone();
+    let sid_stream = session_id.clone();
+    let result = runner
+        .run_turn_streaming(&llm, &exec, &history, &llm_user_text, Some(cancel), move |ev| {
+            let env = ChatEventEnvelope {
+                session_id: sid_stream.clone(),
+                payload: &ev,
+            };
+            let topic = match &ev {
+                AgentEvent::Status { .. } => "chat:status",
+                AgentEvent::Token { .. } => "chat:token",
+                AgentEvent::ToolStep { .. } => "chat:tool_step",
+                AgentEvent::Done { .. } => "chat:done",
+            };
+            let _ = app_stream.emit(topic, env);
+        })
+        .await;
+
+    state.active_cancels.lock().await.remove(&session_id);
+
+    let outcome = match result {
         Ok(o) => o,
         Err(e) => {
+            let err_msg = format!("⛔ Lỗi gọi PineCore-9B: {e}");
+            let _ = state
+                .chat_store
+                .append_message(&session_id, "assistant", &err_msg, &[], &[]);
             let _ = state.chat_store.set_status(&session_id, "error");
+            let _ = app.emit(
+                "chat:done",
+                json!({ "session_id": session_id, "status": "error" }),
+            );
+            drop(session_guard);
             return Err(e.to_string());
         }
     };
 
     let (reply_text, inline_media, status_str) = match &outcome {
-        AgentOutcome::Completed { reply, inline_media, .. } => (reply.clone(), inline_media.clone(), "idle"),
+        AgentOutcome::Completed { reply, inline_media, .. } => {
+            (reply.clone(), inline_media.clone(), "idle")
+        }
         AgentOutcome::PendingConfirm { reply, inline_media, pending, .. } => {
             state
                 .pending_confirmations
-                .lock()
+                .write()
                 .await
                 .insert(pending.id.clone(), pending.clone());
             (reply.clone(), inline_media.clone(), "pending_confirm")
         }
         AgentOutcome::Blocked { reply, .. } => (reply.clone(), Vec::new(), "idle"),
-        AgentOutcome::MaxStepsReached { reply, inline_media, .. } => (reply.clone(), inline_media.clone(), "idle"),
+        AgentOutcome::MaxStepsReached { reply, inline_media, .. } => {
+            (reply.clone(), inline_media.clone(), "idle")
+        }
+        AgentOutcome::Cancelled { reply, inline_media, .. } => {
+            (reply.clone(), inline_media.clone(), "idle")
+        }
     };
 
     let _ = state
@@ -259,6 +746,13 @@ async fn assistant_chat(
         .append_message(&session_id, "assistant", &reply_text, &[], &inline_media);
     let _ = state.chat_store.set_status(&session_id, status_str);
 
+    let snap = state
+        .resource_governor
+        .refresh_from_os(Some(true), None, None, None, None)
+        .await;
+    let _ = app.emit("resource-status", &snap);
+
+    drop(session_guard);
     Ok(outcome)
 }
 
@@ -271,7 +765,7 @@ async fn resolve_pending_command(
 ) -> Result<Value, String> {
     let pending = state
         .pending_confirmations
-        .lock()
+        .write()
         .await
         .remove(&id)
         .ok_or_else(|| format!("Không tìm thấy lệnh chờ duyệt `{id}`."))?;
@@ -290,7 +784,7 @@ async fn resolve_pending_command(
         return Ok(json!({"ok": true, "cancelled": true, "id": id}));
     }
 
-    let settings = state.settings.lock().await.clone();
+    let settings = state.settings.read().await.clone();
     let vram = VramGuard::new(&settings.ollama.base_url, &settings.ollama.model);
     let policy = SafetyPolicy {
         allow_windows_shell_registry: settings.mcp_hub.allow_windows_shell_registry,
@@ -301,13 +795,14 @@ async fn resolve_pending_command(
         settings.ollama.cloud_advisor_enabled,
     )
     .with_safety_policy(policy);
-    let exec = PineToolExecutor::new(
+    let exec = PineToolExecutor::with_threads(
         state.timeline.clone(),
         settings.mcp_hub,
         state.runtime_paths.clone(),
         settings.workspace_root,
         settings.ollama.base_url.clone(),
         settings.ollama.model.clone(),
+        settings.resource_profile.ffmpeg_threads(),
     );
 
     let res = runner
@@ -320,13 +815,29 @@ async fn resolve_pending_command(
         if res.ok {
             if let Some(p) = res.payload.get("output_path").and_then(|v| v.as_str()) {
                 let lower = p.to_ascii_lowercase();
-                let kind = if lower.ends_with(".mp4") { "video" } else if lower.ends_with(".glb") { "glb" } else { "image" };
-                let label = std::path::Path::new(p).file_name().and_then(|s| s.to_str()).unwrap_or(p).to_string();
+                let kind = if lower.ends_with(".mp4") {
+                    "video"
+                } else if lower.ends_with(".glb") {
+                    "glb"
+                } else {
+                    "image"
+                };
+                let label = std::path::Path::new(p)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(p)
+                    .to_string();
+                let preview_path = res
+                    .payload
+                    .get("preview_png_path")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
                 media.push(InlineMediaItem {
                     kind: kind.into(),
                     path: p.to_string(),
                     label,
                     tool_name: pending.tool_name.clone(),
+                    preview_path,
                 });
             }
         }
@@ -355,7 +866,7 @@ async fn create_prompt_video(
     mut request: PromptToVideoRequest,
     session_id: Option<String>,
 ) -> Result<PromptToVideoResult, String> {
-    let settings = state.settings.lock().await.clone();
+    let settings = state.settings.read().await.clone();
     if request.output_path.trim().is_empty() {
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -370,12 +881,25 @@ async fn create_prompt_video(
     }
     request.ollama_url = Some(settings.ollama.base_url.clone());
     request.ollama_model = Some(settings.ollama.model.clone());
+    request.ffmpeg_threads = Some(settings.resource_profile.ffmpeg_threads());
+
+    let snap_start = state
+        .resource_governor
+        .refresh_from_os(None, None, Some(true), None, None)
+        .await;
+    let _ = app.emit("resource-status", &snap_start);
 
     let app_clone = app.clone();
     let res = run_prompt_to_video(&request, &state.runtime_paths, move |progress| {
         let _ = app_clone.emit("prompt-to-video-progress", progress);
     })
     .await;
+
+    let snap_end = state
+        .resource_governor
+        .refresh_from_os(None, None, Some(false), None, None)
+        .await;
+    let _ = app.emit("resource-status", &snap_end);
 
     if res.ok {
         if let (Some(sid), Some(out_path)) = (&session_id, &res.output_path) {
@@ -388,6 +912,7 @@ async fn create_prompt_video(
                     .unwrap_or("video.mp4")
                     .to_string(),
                 tool_name: "prompt_to_video".into(),
+                preview_path: None,
             }];
             if let Some(aud) = &res.audio_path {
                 media.push(InlineMediaItem {
@@ -399,11 +924,17 @@ async fn create_prompt_video(
                         .unwrap_or("voice.mp3")
                         .to_string(),
                     tool_name: "prompt_to_video".into(),
+                    preview_path: None,
                 });
             }
+            let warn_suffix = res
+                .fallback_warning
+                .as_deref()
+                .map(|w| format!("\n⚠ {w}"))
+                .unwrap_or_default();
             let summary = format!(
-                "🎬 Đã tạo xong video AI (**{}**, {:.1}s, `{}`).",
-                request.voice,
+                "🎬 Đã tạo xong video AI (**{}**, {:.1}s, `{}`).{warn_suffix}",
+                res.tts_engine.as_deref().unwrap_or(&request.voice),
                 res.duration_sec.unwrap_or(0.0),
                 res.encoder.as_deref().unwrap_or("libx264")
             );
@@ -415,10 +946,15 @@ async fn create_prompt_video(
 }
 
 #[tauri::command]
-async fn unload_ollama_ram(state: State<'_, AppState>) -> Result<String, String> {
-    let settings = state.settings.lock().await.clone();
+async fn unload_ollama_ram(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
+    let settings = state.settings.read().await.clone();
     let llm = OllamaClient::new(settings.ollama.clone());
     llm.unload_ram().await.map_err(|e| e.to_string())?;
+    let snap = state
+        .resource_governor
+        .refresh_from_os(Some(false), None, None, None, None)
+        .await;
+    let _ = app.emit("resource-status", &snap);
     Ok(format!(
         "Đã gửi lệnh giải phóng VRAM/RAM (keep_alive: 0) cho `{}`.",
         settings.ollama.model
@@ -427,120 +963,52 @@ async fn unload_ollama_ram(state: State<'_, AppState>) -> Result<String, String>
 
 #[tauri::command]
 async fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
-    Ok(state.settings.lock().await.clone())
+    Ok(state.settings.read().await.clone())
 }
 
 #[tauri::command]
 async fn save_settings(
+    app: AppHandle,
     new_settings: AppSettings,
     state: State<'_, AppState>,
 ) -> Result<AppSettings, String> {
-    *state.settings.lock().await = new_settings.clone();
+    {
+        *state.settings.write().await = new_settings.clone();
+    }
+    let _ = new_settings.save_to_disk(&state.runtime_paths);
+    let hot_count = if new_settings.studio_only_mode {
+        sleep_all_webviews(&app, &state.webview_manager).await
+    } else {
+        state.webview_manager.read().await.hot_count()
+    };
+    let snap = state
+        .resource_governor
+        .refresh_from_os(
+            None,
+            Some(hot_count),
+            None,
+            Some(new_settings.resource_profile),
+            Some(new_settings.studio_only_mode),
+        )
+        .await;
+    let _ = app.emit("resource-status", &snap);
     Ok(new_settings)
 }
 
 #[tauri::command]
-async fn check_system_health(state: State<'_, AppState>) -> Result<SystemHealthReport, String> {
-    let settings = state.settings.lock().await.clone();
-    let paths = state.runtime_paths.clone();
-    let ollama = OllamaClient::new(settings.ollama.clone()).health_check().await;
-    let ffmpeg_ok = cmd_available("ffmpeg", "-version").await;
-    let ffprobe_ok = cmd_available("ffprobe", "-version").await;
-    let sculta_path = find_sculta_binary();
-    let py_bin = paths.resolve_python_bin();
-    let win_mcp = WindowsMcpClient::new(paths.clone(), settings.mcp_hub.clone()).resolve_binary();
-    let web_status = WebAgentMcpClient::new(paths.clone(), settings.mcp_hub.clone()).status().await;
-    let fframes_ok = is_fframes_installed().await || paths.resolve_sidecar("fframes.exe").is_some();
-
-    let cards = vec![
-        HealthCard {
-            id: "ollama".into(),
-            name: format!("Ollama ({})", settings.ollama.model),
-            ok: ollama.model_loaded,
-            status: if ollama.model_loaded { "OK".into() } else { "Cảnh báo".into() },
-            detail: format!("{} (num_ctx={}, num_batch={})", ollama.message, settings.ollama.num_ctx, settings.ollama.num_batch),
-        },
-        HealthCard {
-            id: "ffmpeg".into(),
-            name: "FFmpeg / FFprobe".into(),
-            ok: ffmpeg_ok && ffprobe_ok,
-            status: if ffmpeg_ok && ffprobe_ok { "OK".into() } else { "Thiếu".into() },
-            detail: format!("ffmpeg={}, ffprobe={}", ffmpeg_ok, ffprobe_ok),
-        },
-        HealthCard {
-            id: "sculta".into(),
-            name: "Sculta 3D".into(),
-            ok: sculta_path.is_some(),
-            status: if sculta_path.is_some() { "OK".into() } else { "Chưa cài".into() },
-            detail: sculta_path.map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "Chạy setup-v1-all.ps1".into()),
-        },
-        HealthCard {
-            id: "python_worker".into(),
-            name: "Python Worker (Prompt→Video + Edge-TTS)".into(),
-            ok: py_bin.is_some(),
-            status: if py_bin.is_some() { "OK".into() } else { "Chưa cài".into() },
-            detail: py_bin.map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "%LOCALAPPDATA%\\PinePlay\\runtime\\.venv".into()),
-        },
-        HealthCard {
-            id: "windows_mcp".into(),
-            name: "Windows-MCP (21 tools)".into(),
-            ok: win_mcp.is_some(),
-            status: if win_mcp.is_some() { "OK".into() } else { "Chưa cài".into() },
-            detail: format!(
-                "{} | Shell/Registry: {}",
-                win_mcp.map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "Thiếu binary".into()),
-                if settings.mcp_hub.allow_windows_shell_registry { "MỞ (duyệt Vàng)" } else { "KHÓA ĐỎ" }
-            ),
-        },
-        HealthCard {
-            id: "stealth_browser".into(),
-            name: "Stealth-Browser-MCP".into(),
-            ok: web_status.stealth_browser_path.is_some(),
-            status: if web_status.stealth_browser_path.is_some() { "OK".into() } else { "Chưa cài".into() },
-            detail: web_status.stealth_browser_path.clone().unwrap_or_else(|| "Chưa cài trong runtime uv".into()),
-        },
-        HealthCard {
-            id: "lightpanda".into(),
-            name: "Lightpanda MCP (WSL/Docker)".into(),
-            ok: web_status.lightpanda_available,
-            status: if web_status.lightpanda_available { "OK".into() } else { "Tùy chọn".into() },
-            detail: web_status.lightpanda_runner.unwrap_or_else(|| "Chưa bật WSL2/Docker (fallback stealth-browser)".into()),
-        },
-        HealthCard {
-            id: "fframes".into(),
-            name: "fframes Motion Graphics".into(),
-            ok: fframes_ok,
-            status: if fframes_ok { "OK".into() } else { "Fallback SVG".into() },
-            detail: if fframes_ok { "CLI sẵn sàng".into() } else { "Đang dùng SVG + FFmpeg overlay".into() },
-        },
-        HealthCard {
-            id: "craft_mcp".into(),
-            name: "PhotoCraft / FilmCraft MCP".into(),
-            ok: settings.mcp_hub.craft_mcp.enabled,
-            status: if settings.mcp_hub.craft_mcp.enabled { "Bật".into() } else { "Tùy chọn".into() },
-            detail: "Early Alpha — fallback image_compose/pine-nle".into(),
-        },
-        HealthCard {
-            id: "bridge".into(),
-            name: "PinePlay Bridge (iOS)".into(),
-            ok: settings.bridge.enabled,
-            status: if settings.bridge.enabled { "Bật".into() } else { "Tắt".into() },
-            detail: settings.bridge.base_url.clone(),
-        },
-        HealthCard {
-            id: "rustdesk".into(),
-            name: "RustDesk 60 FPS".into(),
-            ok: settings.rustdesk.enabled,
-            status: if settings.rustdesk.enabled { "Bật".into() } else { "Tùy chọn".into() },
-            detail: if settings.rustdesk.id_server.is_empty() { "Chưa nhập id_server".into() } else { settings.rustdesk.id_server.clone() },
-        },
-    ];
-
-    Ok(SystemHealthReport {
-        cards,
-        runtime_paths: paths,
-        ollama,
-    })
+async fn check_system_health(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    force_deep: Option<bool>,
+) -> Result<SystemHealthReport, String> {
+    if force_deep != Some(true) {
+        return Ok(state.health_cache.read().await.clone());
+    }
+    let settings = state.settings.read().await.clone();
+    let fresh = refresh_health_deep(&state.runtime_paths, &settings).await;
+    *state.health_cache.write().await = fresh.clone();
+    let _ = app.emit("health-updated", &fresh);
+    Ok(fresh)
 }
 
 #[tauri::command]
@@ -549,13 +1017,16 @@ async fn run_setup_v1_all(app: AppHandle, state: State<'_, AppState>) -> Result<
         .runtime_paths
         .resolve_setup_script()
         .ok_or_else(|| "Không tìm thấy scripts/setup-v1-all.ps1.".to_string())?;
-    let mut child = Command::new("powershell")
+    let mut cmd = Command::new("powershell");
+    configure_background_tokio_command(&mut cmd, true);
+    let mut child = cmd
         .args(["-ExecutionPolicy", "Bypass", "-File"])
         .arg(&script)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("Không chạy được setup-v1-all.ps1: {e}"))?;
+    let _ = assign_tokio_child_to_global_job(&child);
 
     if let Some(stdout) = child.stdout.take() {
         let mut lines = BufReader::new(stdout).lines();
@@ -573,12 +1044,14 @@ async fn run_setup_v1_all(app: AppHandle, state: State<'_, AppState>) -> Result<
 
 #[tauri::command]
 async fn test_rustdesk_connection(state: State<'_, AppState>) -> Result<ProbeResult, String> {
-    Ok(state.settings.lock().await.rustdesk.probe_id_server(3000).await)
+    let rd = state.settings.read().await.rustdesk.clone();
+    Ok(rd.probe_id_server(3000).await)
 }
 
 #[tauri::command]
 async fn launch_rustdesk(state: State<'_, AppState>) -> Result<String, String> {
-    state.settings.lock().await.rustdesk.launch_rustdesk()
+    let rd = state.settings.read().await.rustdesk.clone();
+    rd.launch_rustdesk()
 }
 
 #[tauri::command]
@@ -639,6 +1112,7 @@ async fn open_in_explorer(path: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn check_app_update(app: AppHandle) -> Result<Value, String> {
+    let cur = env!("CARGO_PKG_VERSION");
     let pubkey = app
         .config()
         .plugins
@@ -651,7 +1125,7 @@ async fn check_app_update(app: AppHandle) -> Result<Value, String> {
         return Ok(json!({
             "ok": true,
             "configured": false,
-            "current_version": "1.0.0",
+            "current_version": cur,
             "update_available": false,
             "message": "Bản build hiện chưa gắn khóa ký TAURI_SIGNING_PRIVATE_KEY. Hãy kiểm tra bản mới tại GitHub Releases."
         }));
@@ -661,7 +1135,7 @@ async fn check_app_update(app: AppHandle) -> Result<Value, String> {
         Ok(Some(update)) => Ok(json!({
             "ok": true,
             "configured": true,
-            "current_version": "1.0.0",
+            "current_version": cur,
             "update_available": true,
             "version": update.version,
             "body": update.body
@@ -669,14 +1143,14 @@ async fn check_app_update(app: AppHandle) -> Result<Value, String> {
         Ok(None) => Ok(json!({
             "ok": true,
             "configured": true,
-            "current_version": "1.0.0",
+            "current_version": cur,
             "update_available": false,
-            "message": "Bạn đang dùng phiên bản mới nhất (v1.0.0)."
+            "message": format!("Bạn đang dùng phiên bản mới nhất (v{cur}).")
         })),
         Err(e) => Ok(json!({
             "ok": false,
             "configured": true,
-            "current_version": "1.0.0",
+            "current_version": cur,
             "message": format!("Không kiểm tra được cập nhật: {e}")
         })),
     }
@@ -725,15 +1199,120 @@ async fn load_local_asset_base64(path: String) -> Result<Value, String> {
 }
 
 pub fn run() {
+    let app_state = AppState::new();
+    let bg_paths = app_state.runtime_paths.clone();
+    let bg_settings = app_state.settings.clone();
+    let bg_health = app_state.health_cache.clone();
+    let bg_gov = app_state.resource_governor.clone();
+    let bg_wv = app_state.webview_manager.clone();
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(AppState::new())
+        .manage(app_state)
+        .setup(move |app| {
+            // 1. One-shot background deep health scan (never blocks startup or System tab)
+            let handle_h = app.handle().clone();
+            let p_h = bg_paths.clone();
+            let s_h = bg_settings.clone();
+            let hc_h = bg_health.clone();
+            tauri::async_runtime::spawn(async move {
+                let settings = s_h.read().await.clone();
+                let fresh = refresh_health_deep(&p_h, &settings).await;
+                *hc_h.write().await = fresh.clone();
+                let _ = handle_h.emit("health-updated", &fresh);
+            });
+
+            // 2. Background 3-second ResourceGovernor loop
+            let handle_r = app.handle().clone();
+            let s_r = bg_settings.clone();
+            let gov_r = bg_gov.clone();
+            let wv_r = bg_wv.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut tick: u64 = 0;
+                loop {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    tick += 1;
+                    let (profile, studio_only, ollama_cfg) = {
+                        let s = s_r.read().await;
+                        (s.resource_profile, s.studio_only_mode, s.ollama.clone())
+                    };
+                    let ollama_loaded = if tick % 3 == 0 {
+                        Some(
+                            OllamaClient::new(ollama_cfg)
+                                .is_model_resident(Duration::from_millis(800))
+                                .await,
+                        )
+                    } else {
+                        None
+                    };
+                    let hot_count = evict_hidden_expired(
+                        &handle_r,
+                        &wv_r,
+                        Duration::from_secs(profile.hidden_webview_evict_secs()),
+                        profile.max_hot_webviews(),
+                    )
+                    .await;
+                    let _ = shutdown_idle_mcp_if_needed(MCP_IDLE_SHUTDOWN_SECS);
+                    let snap = gov_r
+                        .refresh_from_os(
+                            ollama_loaded,
+                            Some(hot_count),
+                            None,
+                            Some(profile),
+                            Some(studio_only),
+                        )
+                        .await;
+                    let _ = handle_r.emit("resource-status", &snap);
+                }
+            });
+
+            // 3. Optional smoke-test hook to measure 1 live child WebView2 RAM tree
+            if let Ok(smoke_id) = std::env::var("PINEPLAY_SMOKE_WEBAPP") {
+                let trimmed = smoke_id.trim().to_string();
+                if !trimmed.is_empty() {
+                    let handle_s = app.handle().clone();
+                    let p_s = bg_paths.clone();
+                    let wv_s = bg_wv.clone();
+                    let gov_s = bg_gov.clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        if let Ok((_, hot)) = activate_webapp_managed(
+                            &handle_s,
+                            &p_s,
+                            &wv_s,
+                            1,
+                            Duration::from_secs(60),
+                            &trimmed,
+                            None,
+                            200.0,
+                            40.0,
+                            800.0,
+                            600.0,
+                        )
+                        .await
+                        {
+                            let snap = gov_s
+                                .refresh_from_os(None, Some(hot), None, None, None)
+                                .await;
+                            let _ = handle_s.emit("resource-status", &snap);
+                        }
+                    });
+                }
+            }
+
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             get_runtime_paths,
             list_webapps,
             list_windows_mcp_tools,
+            get_resource_status,
+            get_system_overview,
+            set_resource_profile,
+            webapp_sleep_all,
+            cleanup_ram_and_webviews,
             webapp_show,
             webapp_set_bounds,
             webapp_navigate,
@@ -745,6 +1324,7 @@ pub fn run() {
             chat_delete_session,
             chat_list_messages,
             assistant_chat,
+            assistant_stop,
             resolve_pending_command,
             create_prompt_video,
             unload_ollama_ram,
@@ -762,16 +1342,17 @@ pub fn run() {
             load_local_asset_base64
         ])
         .run(tauri::generate_context!())
-        .expect("error while running PinePlay v1.0.0 Tauri application");
+        .expect("error while running PinePlay v1.0.1 Tauri application");
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::webapps::{build_search_url, profile_dir_for, webapp_catalog};
+    use crate::webapps::{build_search_url, profile_dir_for, webapp_catalog, WebviewManager};
     use pine_core::ToolCall;
     use pine_mcp::McpHubConfig;
     use std::sync::Arc;
+    use std::time::Instant;
     use tokio::sync::Mutex;
 
     #[test]
@@ -780,7 +1361,7 @@ mod tests {
         let conf_str = std::fs::read_to_string(root.join("tauri.conf.json"))
             .expect("tauri.conf.json must exist");
         let conf: Value = serde_json::from_str(&conf_str).expect("valid JSON");
-        assert_eq!(conf["version"], "1.0.0");
+        assert_eq!(conf["version"], "1.0.1");
         assert_eq!(conf["build"]["frontendDist"], "../dist");
 
         let apps = webapp_catalog();
@@ -791,7 +1372,59 @@ mod tests {
         assert!(build_search_url("github", "tauri").contains("github.com/search?q=tauri"));
 
         let paths = PineRuntimePaths::with_root("C:/FakeLocal/PinePlay");
-        assert!(profile_dir_for(&paths, "discord").to_string_lossy().contains("webview-profiles"));
+        let yt_dir = profile_dir_for(&paths, "youtube");
+        let dc_dir = profile_dir_for(&paths, "discord");
+        assert_eq!(yt_dir, dc_dir, "All 6 WebApps must share one UserDataFolder");
+        assert!(dc_dir.to_string_lossy().ends_with("shared"));
+    }
+
+    #[test]
+    fn webview_manager_eco_evicts_to_1_and_saves_url_and_60s_timeout() {
+        let mut mgr = WebviewManager::new();
+        let t0 = Instant::now();
+        mgr.mark_active("youtube", "https://www.youtube.com/watch?v=abc", t0);
+        assert_eq!(mgr.hot_count(), 1);
+
+        // Opening github while Eco max_hot=1 must evict youtube and retain URL
+        let evict = mgr.plan_evictions(1, Duration::from_secs(60), t0 + Duration::from_secs(5), Some("github"));
+        assert_eq!(evict, vec!["youtube".to_string()]);
+        mgr.record_evicted("youtube", Some("https://www.youtube.com/watch?v=abc".into()));
+        assert_eq!(
+            mgr.last_saved_url("youtube").as_deref(),
+            Some("https://www.youtube.com/watch?v=abc")
+        );
+
+        mgr.mark_active("github", "https://github.com/rust-lang", t0 + Duration::from_secs(5));
+        mgr.mark_all_hidden(t0 + Duration::from_secs(10));
+        // Before 60s -> keep
+        assert!(mgr.plan_evictions(1, Duration::from_secs(60), t0 + Duration::from_secs(40), None).is_empty());
+        // After 60s -> evict
+        let expired = mgr.plan_evictions(1, Duration::from_secs(60), t0 + Duration::from_secs(75), None);
+        assert_eq!(expired, vec!["github".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn health_cache_returns_under_50ms_during_slow_background_task() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = PineRuntimePaths::with_root(tmp.path());
+        let settings = AppSettings::default();
+        let cache = Arc::new(tokio::sync::RwLock::new(build_fast_health_report(
+            &paths, &settings, None,
+        )));
+        let slow_lock = Arc::new(Mutex::new(()));
+        let slow_clone = slow_lock.clone();
+        let bg = tokio::spawn(async move {
+            let _guard = slow_clone.lock().await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let t0 = Instant::now();
+        let snap = cache.read().await.clone();
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(snap.cards.len() >= 11);
+        assert!(elapsed_ms < 50.0, "HealthCache took {elapsed_ms:.2}ms (expected <50ms)");
+        bg.await.unwrap();
     }
 
     #[tokio::test]

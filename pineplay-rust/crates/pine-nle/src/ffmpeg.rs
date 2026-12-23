@@ -1,5 +1,6 @@
 use std::process::Stdio;
 
+use pine_core::{assign_tokio_child_to_global_job, configure_background_tokio_command};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
@@ -129,6 +130,16 @@ pub fn compile_timeline(
     output_path: &str,
     preset: RenderPreset,
     nvenc_available: bool,
+) -> Result<FfmpegCommandSpec, NleError> {
+    compile_timeline_with_threads(project, output_path, preset, nvenc_available, Some(4))
+}
+
+pub fn compile_timeline_with_threads(
+    project: &TimelineProject,
+    output_path: &str,
+    preset: RenderPreset,
+    nvenc_available: bool,
+    max_threads: Option<u32>,
 ) -> Result<FfmpegCommandSpec, NleError> {
     if project.clips.is_empty() {
         return Err(NleError::InvalidInput(
@@ -311,6 +322,10 @@ pub fn compile_timeline(
 
     let build_args = |use_nvenc: bool| -> Vec<String> {
         let mut args = vec!["-y".to_string()];
+        if let Some(t) = max_threads.filter(|&v| v > 0) {
+            args.push("-threads".into());
+            args.push(t.to_string());
+        }
         args.extend(inputs.iter().cloned());
         args.push("-filter_complex".into());
         args.push(filter_complex.clone());
@@ -391,22 +406,34 @@ pub fn compile_timeline(
 }
 
 pub async fn detect_nvenc() -> bool {
-    let out = Command::new("ffmpeg")
-        .args(["-hide_banner", "-encoders"])
+    let mut cmd = Command::new("ffmpeg");
+    configure_background_tokio_command(&mut cmd, true);
+    cmd.args(["-hide_banner", "-encoders"])
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .await;
-    match out {
+        .stderr(Stdio::null());
+    let Ok(child) = cmd.spawn() else {
+        return false;
+    };
+    let _ = assign_tokio_child_to_global_job(&child);
+    match child.wait_with_output().await {
         Ok(o) => String::from_utf8_lossy(&o.stdout).contains("h264_nvenc"),
         Err(_) => false,
     }
 }
 
 pub async fn execute_render(spec: &FfmpegCommandSpec) -> Result<String, NleError> {
-    let out = Command::new(&spec.program)
-        .args(&spec.args)
-        .output()
+    let mut cmd = Command::new(&spec.program);
+    configure_background_tokio_command(&mut cmd, true);
+    cmd.args(&spec.args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = cmd.spawn().map_err(|e| NleError::CommandFailed {
+        cmd: spec.program.clone(),
+        message: e.to_string(),
+    })?;
+    let _ = assign_tokio_child_to_global_job(&child);
+    let out = child
+        .wait_with_output()
         .await
         .map_err(|e| NleError::CommandFailed {
             cmd: spec.program.clone(),
@@ -420,9 +447,19 @@ pub async fn execute_render(spec: &FfmpegCommandSpec) -> Result<String, NleError
         ));
     }
     if spec.uses_nvenc {
-        let fb = Command::new(&spec.program)
+        let mut fb_cmd = Command::new(&spec.program);
+        configure_background_tokio_command(&mut fb_cmd, true);
+        fb_cmd
             .args(&spec.fallback_args)
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let fb_child = fb_cmd.spawn().map_err(|e| NleError::CommandFailed {
+            cmd: spec.program.clone(),
+            message: e.to_string(),
+        })?;
+        let _ = assign_tokio_child_to_global_job(&fb_child);
+        let fb = fb_child
+            .wait_with_output()
             .await
             .map_err(|e| NleError::CommandFailed {
                 cmd: spec.program.clone(),

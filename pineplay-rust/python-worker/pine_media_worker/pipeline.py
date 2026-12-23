@@ -69,7 +69,8 @@ def generate_script_via_ollama(prompt: str, ollama_url: str, model: str, max_wor
         {
             "model": model,
             "stream": False,
-            "options": {"temperature": 0.4, "num_ctx": 3072, "num_batch": 128},
+            "keep_alive": "90s",
+            "options": {"temperature": 0.4, "num_ctx": 2048, "num_batch": 128},
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": prompt},
@@ -157,47 +158,62 @@ async def synthesize_edge_tts(
     rate: str,
     pitch: str,
     audio_path: Path,
-) -> tuple[str, str]:
+) -> tuple[str, str, str | None]:
     import edge_tts
 
-    candidates = [voice]
-    for fb in ("vi-VN-NamMinhNeural", "vi-VN-HoaiMyNeural", "en-US-AriaNeural"):
-        if fb not in candidates:
-            candidates.append(fb)
+    is_vi = voice.lower().startswith("vi-")
+    vi_candidates: list[str] = []
+    if is_vi:
+        vi_candidates.append(voice)
+        for fb_vi in ("vi-VN-HoaiMyNeural", "vi-VN-NamMinhNeural"):
+            if fb_vi not in vi_candidates:
+                vi_candidates.append(fb_vi)
+        attempts_plan: list[tuple[str, int, bool]] = [(v, 3, False) for v in vi_candidates]
+        attempts_plan.append(("en-US-AriaNeural", 2, True))
+    else:
+        attempts_plan = [(voice, 3, False), ("en-US-AriaNeural", 2, False)]
 
     last_err: Exception | None = None
-    for idx, v in enumerate(candidates):
-        try:
-            communicate = edge_tts.Communicate(
-                text=text, voice=v, rate=rate or "+0%", pitch=pitch or "+0Hz"
-            )
-            submaker = edge_tts.SubMaker()
-            chunks_audio = 0
-            with open(audio_path, "wb") as f:
-                async for chunk in communicate.stream():
-                    ctype = chunk.get("type")
-                    if ctype == "audio":
-                        f.write(chunk["data"])
-                        chunks_audio += len(chunk["data"])
-                    elif ctype in ("WordBoundary", "SentenceBoundary"):
-                        try:
-                            submaker.feed(chunk)
-                        except Exception:
-                            pass
-            if chunks_audio == 0:
-                raise RuntimeError(f"edge-tts returned 0 audio bytes for {v}")
-            srt_text = ""
-            if hasattr(submaker, "get_srt"):
-                try:
-                    srt_text = submaker.get_srt() or ""
-                except Exception:
-                    srt_text = ""
-            return srt_text, f"edge-tts ({v})"
-        except Exception as exc:
-            last_err = exc
-            if idx < len(candidates) - 1:
+    vi_failures = 0
+    for v, max_tries, is_en_fallback in attempts_plan:
+        for attempt in range(1, max_tries + 1):
+            try:
+                communicate = edge_tts.Communicate(
+                    text=text, voice=v, rate=rate or "+0%", pitch=pitch or "+0Hz"
+                )
+                submaker = edge_tts.SubMaker()
+                chunks_audio = 0
+                with open(audio_path, "wb") as f:
+                    async for chunk in communicate.stream():
+                        ctype = chunk.get("type")
+                        if ctype == "audio":
+                            f.write(chunk["data"])
+                            chunks_audio += len(chunk["data"])
+                        elif ctype in ("WordBoundary", "SentenceBoundary"):
+                            try:
+                                submaker.feed(chunk)
+                            except Exception:
+                                pass
+                if chunks_audio == 0:
+                    raise RuntimeError(f"edge-tts returned 0 audio bytes for {v}")
+                srt_text = ""
+                if hasattr(submaker, "get_srt"):
+                    try:
+                        srt_text = submaker.get_srt() or ""
+                    except Exception:
+                        srt_text = ""
+                warning: str | None = None
+                if is_vi and is_en_fallback:
+                    warning = (
+                        f"Cảnh báo: Giọng tiếng Việt ({voice}) tạm lỗi kết nối Edge-TTS sau "
+                        f"{vi_failures} lần thử; đã tạm dùng {v}. Hãy kiểm tra mạng hoặc thử lại."
+                    )
+                return srt_text, f"edge-tts ({v})", warning
+            except Exception as exc:
+                last_err = exc
+                if is_vi and not is_en_fallback:
+                    vi_failures += 1
                 await asyncio.sleep(0.8)
-            continue
 
     raise RuntimeError(str(last_err) if last_err else "edge-tts failed")
 
@@ -266,7 +282,11 @@ def run_pipeline(job: dict[str, Any]) -> dict[str, Any]:
 
         # 2. TTS
         emit_progress("tts", 35, f"Đang tạo giọng nói AI ({voice})...")
-        srt_raw, tts_engine = asyncio.run(synthesize_edge_tts(final_script, voice, rate, pitch, audio_path))
+        srt_raw, tts_engine, fallback_warning = asyncio.run(
+            synthesize_edge_tts(final_script, voice, rate, pitch, audio_path)
+        )
+        if fallback_warning:
+            emit_progress("tts", 48, fallback_warning)
         duration_sec = probe_duration(str(audio_path))
 
         # 3. Subtitles
@@ -325,15 +345,20 @@ def run_pipeline(job: dict[str, Any]) -> dict[str, Any]:
         # 5. Render
         emit_progress("render", 88, f"Đang xuất video ({preset})...")
         use_nvenc = preset in ("master_nvenc_1080p", "master_nvenc_4k") and has_nvenc()
+        ffmpeg_threads = max(1, int(job.get("ffmpeg_threads") or 4))
+        win_flags = 0x08004000 if os.name == "nt" else 0  # CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
 
         def run_ffmpeg(nvenc: bool) -> subprocess.CompletedProcess[str]:
-            cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *inputs, "-filter_complex", filter_complex, "-map", "[v_out]", "-map", "[a_out]"]
+            cmd = [
+                "ffmpeg", "-y", "-threads", str(ffmpeg_threads), "-hide_banner", "-loglevel", "error",
+                *inputs, "-filter_complex", filter_complex, "-map", "[v_out]", "-map", "[a_out]",
+            ]
             if nvenc:
                 cmd.extend(["-c:v", "h264_nvenc", "-preset", "p5", "-b:v", "28M" if preset == "master_nvenc_4k" else "10M"])
             else:
                 cmd.extend(["-c:v", "libx264", "-preset", "ultrafast" if preset == "proxy_preview" else "medium", "-crf", "26" if preset == "proxy_preview" else "20"])
             cmd.extend(["-c:a", "aac", "-b:a", "192k", "-pix_fmt", "yuv420p", "-shortest", "-movflags", "+faststart", str(out_path)])
-            return subprocess.run(cmd, capture_output=True, text=True)
+            return subprocess.run(cmd, capture_output=True, text=True, creationflags=win_flags)
 
         proc = run_ffmpeg(use_nvenc)
         used_encoder = "h264_nvenc" if use_nvenc else "libx264"
@@ -362,6 +387,7 @@ def run_pipeline(job: dict[str, Any]) -> dict[str, Any]:
             "duration_sec": round(duration_sec, 2),
             "voice": voice,
             "tts_engine": tts_engine,
+            "fallback_warning": fallback_warning,
             "encoder": used_encoder,
             "width": width,
             "height": height,

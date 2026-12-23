@@ -2,15 +2,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pine_ai::agent::{ExecFuture, ToolExecutionResult, ToolExecutor};
-use pine_core::{PineRuntimePaths, ToolCall};
+use pine_core::{
+    assign_tokio_child_to_global_job, configure_background_tokio_command, PineRuntimePaths,
+    ToolCall,
+};
 use pine_creative::{
     compose_image, run_sculta, CraftApp, CraftMcpClient, CraftMcpRequest, ImageComposeRequest,
     ScultaAction, ScultaRequest,
 };
 use pine_mcp::{McpHubConfig, WebAgentMcpClient, WindowsMcpClient};
 use pine_nle::{
-    compile_timeline, detect_nvenc, execute_render, render_motion_graphics, run_prompt_to_video,
-    run_video_analyze, AudioMixConfig, CaptionStyle, CaptionTrack, EffectKind,
+    compile_timeline_with_threads, detect_nvenc, execute_render, render_motion_graphics,
+    run_prompt_to_video, run_video_analyze, AudioMixConfig, CaptionStyle, CaptionTrack, EffectKind,
     MotionGraphicsRequest, MotionTemplate, PromptToVideoRequest, RenderPreset, SfxEvent,
     TimelineProject, TrackKind, VideoAnalyzeRequest,
 };
@@ -27,6 +30,7 @@ pub struct PineToolExecutor {
     workspace_root: PathBuf,
     ollama_url: String,
     ollama_model: String,
+    ffmpeg_threads: u32,
 }
 
 impl PineToolExecutor {
@@ -38,6 +42,26 @@ impl PineToolExecutor {
         ollama_url: String,
         ollama_model: String,
     ) -> Self {
+        Self::with_threads(
+            timeline,
+            mcp_hub,
+            runtime_paths,
+            workspace_root,
+            ollama_url,
+            ollama_model,
+            4,
+        )
+    }
+
+    pub fn with_threads(
+        timeline: Arc<Mutex<TimelineProject>>,
+        mcp_hub: McpHubConfig,
+        runtime_paths: PineRuntimePaths,
+        workspace_root: impl Into<PathBuf>,
+        ollama_url: String,
+        ollama_model: String,
+        ffmpeg_threads: u32,
+    ) -> Self {
         Self {
             timeline,
             mcp_hub,
@@ -45,6 +69,7 @@ impl PineToolExecutor {
             workspace_root: workspace_root.into(),
             ollama_url,
             ollama_model,
+            ffmpeg_threads: ffmpeg_threads.max(1),
         }
     }
 
@@ -113,11 +138,19 @@ impl PineToolExecutor {
                 }
             }
             "git_status" => {
-                let out = Command::new("git")
-                    .args(["--no-pager", "status", "--short", "--branch"])
+                let mut cmd = Command::new("git");
+                configure_background_tokio_command(&mut cmd, true);
+                cmd.args(["--no-pager", "status", "--short", "--branch"])
                     .current_dir(&self.workspace_root)
-                    .output()
-                    .await;
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                let out = match cmd.spawn() {
+                    Ok(child) => {
+                        let _ = assign_tokio_child_to_global_job(&child);
+                        child.wait_with_output().await
+                    }
+                    Err(e) => Err(e),
+                };
                 match out {
                     Ok(o) => ToolExecutionResult::ok(json!({
                         "ok": o.status.success(),
@@ -128,11 +161,19 @@ impl PineToolExecutor {
                 }
             }
             "run_test" => {
-                let out = Command::new("cargo")
-                    .args(["test", "--workspace"])
+                let mut cmd = Command::new("cargo");
+                configure_background_tokio_command(&mut cmd, true);
+                cmd.args(["test", "--workspace"])
                     .current_dir(&self.workspace_root)
-                    .output()
-                    .await;
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                let out = match cmd.spawn() {
+                    Ok(child) => {
+                        let _ = assign_tokio_child_to_global_job(&child);
+                        child.wait_with_output().await
+                    }
+                    Err(e) => Err(e),
+                };
                 match out {
                     Ok(o) => ToolExecutionResult {
                         ok: o.status.success(),
@@ -261,7 +302,13 @@ impl PineToolExecutor {
                 let preset = RenderPreset::from_str_name(preset_str).unwrap_or(RenderPreset::ProxyPreview);
                 let nvenc = detect_nvenc().await;
                 let tl_snapshot = self.timeline.lock().await.clone();
-                match compile_timeline(&tl_snapshot, &output_path, preset, nvenc) {
+                match compile_timeline_with_threads(
+                    &tl_snapshot,
+                    &output_path,
+                    preset,
+                    nvenc,
+                    Some(self.ffmpeg_threads),
+                ) {
                     Ok(spec) => match execute_render(&spec).await {
                         Ok(msg) => ToolExecutionResult::ok(json!({
                             "ok": true,
@@ -306,6 +353,7 @@ impl PineToolExecutor {
                     preset: args.get("preset").and_then(|v| v.as_str()).map(String::from),
                     ollama_url: Some(self.ollama_url.clone()),
                     ollama_model: Some(self.ollama_model.clone()),
+                    ffmpeg_threads: Some(self.ffmpeg_threads),
                 };
                 let res = run_prompt_to_video(&req, &self.runtime_paths, |_| {}).await;
                 ToolExecutionResult {

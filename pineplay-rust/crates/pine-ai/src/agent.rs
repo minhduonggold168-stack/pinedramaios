@@ -12,13 +12,34 @@ use serde_json::{json, Value};
 use thiserror::Error;
 
 use crate::ollama::{
-    apply_sliding_window, is_vram_oom_error, ChatMessage, LlmBackend, LlmError,
-    DEFAULT_SLIDING_WINDOW_TURNS, RETRY_SLIDING_WINDOW_TURNS,
+    apply_sliding_window, is_vram_oom_error, CancelSignal, ChatMessage, LlmBackend, LlmError,
+    LlmRequestOptions, DEFAULT_SLIDING_WINDOW_TURNS, RETRY_SLIDING_WINDOW_TURNS,
 };
 use crate::parser::{extract_media_search_call, parse_tool_calls};
 
 pub const MAX_AGENT_STEPS: usize = 8;
+pub const MAX_SCULTA_SELF_REPAIR_ROUNDS: usize = 2;
 pub const DEFAULT_OOM_RETRY_DELAY_MS: u64 = 1500;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentEvent {
+    Status {
+        phase: String,
+        message: String,
+    },
+    Token {
+        delta: String,
+    },
+    ToolStep {
+        tool_name: String,
+        status: String,
+        detail: String,
+    },
+    Done {
+        status: String,
+    },
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolExecutionResult {
@@ -90,6 +111,13 @@ pub enum AgentOutcome {
         inline_media: Vec<InlineMediaItem>,
         steps_used: usize,
     },
+    Cancelled {
+        reply: String,
+        executed_tools: Vec<ExecutedToolRecord>,
+        #[serde(default)]
+        inline_media: Vec<InlineMediaItem>,
+        steps_used: usize,
+    },
 }
 
 #[derive(Debug, Error)]
@@ -131,11 +159,22 @@ fn extract_inline_media(tool_name: &str, result: &ToolExecutionResult) -> Vec<In
                     .and_then(|f| f.to_str())
                     .unwrap_or(p)
                     .to_string();
+                let preview_path = if tool_name == "sculta_3d" {
+                    result
+                        .payload
+                        .get("preview_png_path")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                } else {
+                    None
+                };
                 items.push(InlineMediaItem {
                     kind: classify_media_kind(p).into(),
                     path: p.to_string(),
                     label,
                     tool_name: tool_name.to_string(),
+                    preview_path,
                 });
             }
         }
@@ -151,6 +190,7 @@ fn extract_inline_media(tool_name: &str, result: &ToolExecutionResult) -> Vec<In
                     path: audio.to_string(),
                     label,
                     tool_name: tool_name.to_string(),
+                    preview_path: None,
                 });
             }
         }
@@ -166,7 +206,9 @@ pub struct AgentRunner {
     cloud_advisor_enabled: bool,
     max_steps: usize,
     sliding_window_turns: usize,
+    oom_retry_window_turns: usize,
     oom_retry_delay_ms: u64,
+    request_options: LlmRequestOptions,
 }
 
 impl AgentRunner {
@@ -183,7 +225,9 @@ impl AgentRunner {
             cloud_advisor_enabled,
             max_steps: MAX_AGENT_STEPS,
             sliding_window_turns: DEFAULT_SLIDING_WINDOW_TURNS,
+            oom_retry_window_turns: RETRY_SLIDING_WINDOW_TURNS,
             oom_retry_delay_ms: DEFAULT_OOM_RETRY_DELAY_MS,
+            request_options: LlmRequestOptions::default(),
         }
     }
 
@@ -202,27 +246,118 @@ impl AgentRunner {
         self
     }
 
+    pub fn with_oom_retry_window(mut self, turns: usize) -> Self {
+        self.oom_retry_window_turns = turns.max(1);
+        self
+    }
+
     pub fn with_oom_retry_delay_ms(mut self, delay_ms: u64) -> Self {
         self.oom_retry_delay_ms = delay_ms;
         self
     }
 
-    async fn chat_with_oom_recovery(
+    pub fn with_request_options(mut self, opts: LlmRequestOptions) -> Self {
+        self.request_options = opts;
+        self
+    }
+
+    async fn run_stream_once<F>(
+        backend: &dyn LlmBackend,
+        msgs: &[ChatMessage],
+        opts: &LlmRequestOptions,
+        cancel: Option<CancelSignal>,
+        on_event: &mut F,
+    ) -> Result<String, LlmError>
+    where
+        F: FnMut(AgentEvent) + Send,
+    {
+        let mut pending_tag = String::new();
+        let mut in_tool_call = false;
+        const TAG_PREFIX: &str = "<tool_call";
+        let token_cb: crate::ollama::TokenCallback<'_> = Box::new(|delta: &str| {
+            if in_tool_call {
+                return;
+            }
+            pending_tag.push_str(delta);
+            if let Some(pos) = pending_tag.find(TAG_PREFIX) {
+                let visible = &pending_tag[..pos];
+                if !visible.is_empty() {
+                    on_event(AgentEvent::Token {
+                        delta: visible.to_string(),
+                    });
+                }
+                pending_tag.clear();
+                in_tool_call = true;
+                return;
+            }
+            let mut hold = 0usize;
+            let max_check = pending_tag.len().min(TAG_PREFIX.len() - 1);
+            for k in (1..=max_check).rev() {
+                if pending_tag.is_char_boundary(pending_tag.len() - k)
+                    && TAG_PREFIX.starts_with(&pending_tag[pending_tag.len() - k..])
+                {
+                    hold = k;
+                    break;
+                }
+            }
+            let emit_len = pending_tag.len() - hold;
+            if emit_len > 0 {
+                let chunk = pending_tag[..emit_len].to_string();
+                pending_tag.drain(..emit_len);
+                on_event(AgentEvent::Token { delta: chunk });
+            }
+        });
+        let result = backend.chat_stream(msgs, opts, cancel, token_cb).await;
+        if result.is_ok() && !in_tool_call && !pending_tag.is_empty() {
+            on_event(AgentEvent::Token { delta: pending_tag });
+        }
+        result
+    }
+
+    async fn chat_with_oom_recovery<F>(
         &self,
         backend: &dyn LlmBackend,
         messages: &[ChatMessage],
-    ) -> Result<String, LlmError> {
+        cancel: Option<CancelSignal>,
+        on_event: &mut F,
+    ) -> Result<String, LlmError>
+    where
+        F: FnMut(AgentEvent) + Send,
+    {
         let windowed = apply_sliding_window(messages, self.sliding_window_turns);
-        match backend.chat(&windowed).await {
+        let first =
+            Self::run_stream_once(backend, &windowed, &self.request_options, cancel.clone(), on_event)
+                .await;
+        match first {
             Ok(reply) => Ok(reply),
+            Err(LlmError::Cancelled) => Err(LlmError::Cancelled),
             Err(err) if is_vram_oom_error(&err) => {
-                tracing::warn!("Ollama OOM/GGML_ASSERT detected; sending keep_alive=0 and retrying with 4-turn window");
+                tracing::warn!(
+                    "Ollama OOM/GGML_ASSERT detected; sending keep_alive=0 and retrying with num_ctx=1536, num_batch=64, window={}",
+                    self.oom_retry_window_turns
+                );
+                on_event(AgentEvent::Status {
+                    phase: "recovering_oom".into(),
+                    message: "Phát hiện thiếu VRAM/Commit — đang xả RAM & thử lại (num_ctx=1536, num_batch=64)...".into(),
+                });
                 let _ = backend.unload_ram().await;
                 if self.oom_retry_delay_ms > 0 {
-                    tokio::time::sleep(Duration::from_millis(self.oom_retry_delay_ms)).await;
+                    if let Some(c) = &cancel {
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_millis(self.oom_retry_delay_ms)) => {},
+                            _ = c.cancelled() => return Err(LlmError::Cancelled),
+                        }
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(self.oom_retry_delay_ms)).await;
+                    }
                 }
-                let smaller = apply_sliding_window(messages, RETRY_SLIDING_WINDOW_TURNS);
-                backend.chat(&smaller).await
+                let retry_opts = LlmRequestOptions {
+                    num_ctx: Some(1536),
+                    num_batch: Some(64),
+                    keep_alive: self.request_options.keep_alive.clone(),
+                };
+                let smaller = apply_sliding_window(messages, self.oom_retry_window_turns);
+                Self::run_stream_once(backend, &smaller, &retry_opts, cancel, on_event).await
             }
             Err(err) => Err(err),
         }
@@ -235,6 +370,22 @@ impl AgentRunner {
         history: &[ChatMessage],
         user_text: &str,
     ) -> Result<AgentOutcome, AgentError> {
+        self.run_turn_streaming(backend, executor, history, user_text, None, |_| {})
+            .await
+    }
+
+    pub async fn run_turn_streaming<F>(
+        &self,
+        backend: &dyn LlmBackend,
+        executor: &dyn ToolExecutor,
+        history: &[ChatMessage],
+        user_text: &str,
+        cancel: Option<CancelSignal>,
+        mut on_event: F,
+    ) -> Result<AgentOutcome, AgentError>
+    where
+        F: FnMut(AgentEvent) + Send,
+    {
         let mut messages = Vec::with_capacity(history.len() + 2);
         if !history.iter().any(|m| m.role == "system") {
             messages.push(ChatMessage::system(ToolRegistry::default_system_prompt()));
@@ -245,9 +396,45 @@ impl AgentRunner {
         let mut executed_tools: Vec<ExecutedToolRecord> = Vec::new();
         let mut inline_media: Vec<InlineMediaItem> = Vec::new();
         let mut media_search: Option<Value> = None;
+        let mut sculta_repair_rounds: usize = 0;
 
         for step in 1..=self.max_steps {
-            let raw_reply = self.chat_with_oom_recovery(backend, &messages).await?;
+            if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+                on_event(AgentEvent::Done { status: "cancelled".into() });
+                return Ok(AgentOutcome::Cancelled {
+                    reply: "⏹ Đã dừng phản hồi theo yêu cầu.".into(),
+                    executed_tools,
+                    inline_media,
+                    steps_used: step.saturating_sub(1),
+                });
+            }
+
+            on_event(AgentEvent::Status {
+                phase: "thinking".into(),
+                message: if step == 1 {
+                    "Đang nạp model & suy nghĩ...".into()
+                } else {
+                    format!("Đang tổng hợp bước {step}...")
+                },
+            });
+
+            let raw_reply = match self
+                .chat_with_oom_recovery(backend, &messages, cancel.clone(), &mut on_event)
+                .await
+            {
+                Ok(r) => r,
+                Err(LlmError::Cancelled) => {
+                    on_event(AgentEvent::Done { status: "cancelled".into() });
+                    return Ok(AgentOutcome::Cancelled {
+                        reply: "⏹ Đã dừng phản hồi theo yêu cầu.".into(),
+                        executed_tools,
+                        inline_media,
+                        steps_used: step,
+                    });
+                }
+                Err(e) => return Err(AgentError::Llm(e)),
+            };
+
             let parsed = parse_tool_calls(&raw_reply);
 
             if parsed.tool_calls.is_empty() {
@@ -261,6 +448,7 @@ impl AgentRunner {
                     messages.push(ChatMessage::tool(err_payload.to_string()));
                     continue;
                 }
+                on_event(AgentEvent::Done { status: "completed".into() });
                 return Ok(AgentOutcome::Completed {
                     reply: parsed.visible_text,
                     media_search,
@@ -274,6 +462,16 @@ impl AgentRunner {
             let explicit_media_args = extract_media_search_call(&parsed);
 
             for call in &parsed.tool_calls {
+                if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+                    on_event(AgentEvent::Done { status: "cancelled".into() });
+                    return Ok(AgentOutcome::Cancelled {
+                        reply: "⏹ Đã dừng trước khi chạy công cụ tiếp theo.".into(),
+                        executed_tools,
+                        inline_media,
+                        steps_used: step,
+                    });
+                }
+
                 let def = match self.registry.validate_call(call) {
                     Ok(def) => def,
                     Err(err) => {
@@ -302,6 +500,7 @@ impl AgentRunner {
                     .safety
                     .evaluate_with_policy(call, def, &self.safety_policy);
                 if decision.blocked || decision.tier == RiskTier::Red {
+                    on_event(AgentEvent::Done { status: "blocked".into() });
                     return Ok(AgentOutcome::Blocked {
                         reply: format!("⛔ {}", decision.reason),
                         reason: decision.reason,
@@ -325,6 +524,7 @@ impl AgentRunner {
                     } else {
                         parsed.visible_text.clone()
                     };
+                    on_event(AgentEvent::Done { status: "pending_confirm".into() });
                     return Ok(AgentOutcome::PendingConfirm {
                         reply,
                         pending,
@@ -339,6 +539,16 @@ impl AgentRunner {
                         tracing::warn!("Không thể xả VRAM trước `{}`: {err}", call.name);
                     }
                 }
+
+                on_event(AgentEvent::Status {
+                    phase: "tool".into(),
+                    message: format!("Đang gọi {}...", call.name),
+                });
+                on_event(AgentEvent::ToolStep {
+                    tool_name: call.name.clone(),
+                    status: "running".into(),
+                    detail: format!("Thực thi {}", call.name),
+                });
 
                 let mut result = executor.execute(call).await;
 
@@ -356,19 +566,45 @@ impl AgentRunner {
                     media_search = explicit_media_args.clone().or_else(|| Some(call.arguments.clone()));
                 }
 
-                inline_media.extend(extract_inline_media(&call.name, &result));
+                let is_sculta_repairable = call.name == "sculta_3d"
+                    && (result.exit_code == Some(3)
+                        || result
+                            .payload
+                            .get("structural_error")
+                            .and_then(|v| v.as_bool())
+                            == Some(true));
 
-                let tool_response_payload = if call.name == "sculta_3d" && result.exit_code == Some(3) {
+                let tool_response_payload = if is_sculta_repairable && sculta_repair_rounds < MAX_SCULTA_SELF_REPAIR_ROUNDS {
+                    sculta_repair_rounds += 1;
+                    on_event(AgentEvent::ToolStep {
+                        tool_name: "sculta_3d".into(),
+                        status: "self_repair".into(),
+                        detail: format!(
+                            "Phát hiện lỗi kết cấu/FLOATING_SHELL — đang tự sửa (vòng {sculta_repair_rounds}/{MAX_SCULTA_SELF_REPAIR_ROUNDS})..."
+                        ),
+                    });
                     json!({
                         "ok": false,
-                        "exit_code": 3,
+                        "exit_code": result.exit_code,
                         "tool": "sculta_3d",
                         "self_repair_required": true,
-                        "critique": result.payload
+                        "repair_round": sculta_repair_rounds,
+                        "max_repair_rounds": MAX_SCULTA_SELF_REPAIR_ROUNDS,
+                        "critique": result.payload.get("critique").cloned().unwrap_or_else(|| result.payload.clone()),
+                        "suggestion": "Hãy nối các mảnh hình học bị rời (FLOATING_SHELL) bằng add()/union() với đế hoặc khung liên kết, hoặc thu nhỏ kích thước lỗ cut(), rồi gọi lại sculta_3d."
                     })
                 } else {
+                    if !(is_sculta_repairable) {
+                        inline_media.extend(extract_inline_media(&call.name, &result));
+                    }
                     result.payload.clone()
                 };
+
+                on_event(AgentEvent::ToolStep {
+                    tool_name: call.name.clone(),
+                    status: if result.ok && !is_sculta_repairable { "ok".into() } else { "warn".into() },
+                    detail: format!("Hoàn tất bước {}", call.name),
+                });
 
                 executed_tools.push(ExecutedToolRecord {
                     tool_name: call.name.clone(),
@@ -379,6 +615,7 @@ impl AgentRunner {
             }
         }
 
+        on_event(AgentEvent::Done { status: "max_steps_reached".into() });
         Ok(AgentOutcome::MaxStepsReached {
             reply: format!(
                 "Đã đạt giới hạn {} bước công cụ tự động trong một lượt.",

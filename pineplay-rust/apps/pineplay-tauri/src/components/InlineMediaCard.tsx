@@ -35,10 +35,18 @@ export const InlineMediaCard: React.FC<Props> = ({ item, onAddToTimeline, onZoom
           <img src={src} alt={item.label} className="max-h-44 rounded-lg object-contain checkerboard" />
         )}
         {item.kind === "glb" && (
-          <div className="w-full py-5 text-center text-xs text-slate-300">
-            <Box className="w-7 h-7 mx-auto text-sky-400 mb-1" />
-            Mô hình 3D <strong>{item.label}</strong> — nhấn Phóng to để xoay Three.js
-          </div>
+          item.preview_path ? (
+            <img
+              src={localFileUrl(item.preview_path)}
+              alt={item.label}
+              className="max-h-44 rounded-lg object-contain checkerboard"
+            />
+          ) : (
+            <div className="w-full py-5 text-center text-xs text-slate-300">
+              <Box className="w-7 h-7 mx-auto text-sky-400 mb-1" />
+              Mô hình 3D <strong>{item.label}</strong> — nhấn Phóng to để xoay Three.js
+            </div>
+          )
         )}
       </div>
 

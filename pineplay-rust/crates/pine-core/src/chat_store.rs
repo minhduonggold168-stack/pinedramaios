@@ -15,6 +15,8 @@ pub struct InlineMediaItem {
     pub label: String,
     #[serde(default)]
     pub tool_name: String,
+    #[serde(default)]
+    pub preview_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,6 +75,7 @@ impl ChatStore {
         let conn = self.conn.lock().map_err(|_| CoreError::SchemaLoad("SQLite lock poisoned".into()))?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
+             PRAGMA busy_timeout = 5000;
              PRAGMA foreign_keys = ON;
              CREATE TABLE IF NOT EXISTS chat_sessions (
                  id TEXT PRIMARY KEY,
