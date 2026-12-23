@@ -15,10 +15,15 @@ tauri-build = { version = "2", features = [] }
 pine-ai = { path = "../../../crates/pine-ai" }
 pine-core = { path = "../../../crates/pine-core" }
 pine-creative = { path = "../../../crates/pine-creative" }
+pine-mcp = { path = "../../../crates/pine-mcp" }
 pine-nle = { path = "../../../crates/pine-nle" }
 pine-remote = { path = "../../../crates/pine-remote" }
 serde.workspace = true
 serde_json.workspace = true
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["unstable", "protocol-asset"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-process = "2"
+tauri-plugin-updater = { version = "2", default-features = false, features = ["native-tls", "system-proxy", "zip"] }
 tokio.workspace = true
 tracing.workspace = true
+url = "2"

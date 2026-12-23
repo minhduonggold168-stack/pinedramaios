@@ -5,12 +5,13 @@ members = [
     "crates/pine-ai",
     "crates/pine-nle",
     "crates/pine-creative",
+    "crates/pine-mcp",
     "crates/pine-remote",
     "apps/pineplay-tauri/src-tauri",
 ]
 
 [workspace.package]
-version = "0.8.2"
+version = "1.0.0"
 edition = "2021"
 license = "MIT"
 
@@ -21,6 +22,7 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "io-util", "sync", "fs"] }
 reqwest = { version = "0.12", features = ["json"] }
 jsonschema = { version = "0.18", default-features = false }
+rusqlite = { version = "0.32", features = ["bundled"] }
 image = "0.25"
 imageproc = { version = "0.25", default-features = false }
 ab_glyph = "0.2"

@@ -1,29 +1,35 @@
 {
   "$schema": "https://schema.tauri.app/config/2/schema.json",
   "productName": "PinePlay",
-  "version": "0.8.2",
+  "version": "1.0.0",
   "identifier": "com.pineplay.studio",
   "build": {
-    "frontendDist": "../ui"
+    "frontendDist": "../dist"
   },
   "app": {
     "withGlobalTauri": true,
     "windows": [
       {
-        "title": "PinePlay v0.8.2 — Thuần Rust AI Studio",
-        "width": 1440,
-        "height": 900,
-        "minWidth": 1024,
-        "minHeight": 640
+        "label": "main",
+        "title": "PinePlay v1.0.0 — Rust/React AI Studio",
+        "width": 1480,
+        "height": 920,
+        "minWidth": 1080,
+        "minHeight": 680
       }
     ],
     "security": {
-      "csp": null
+      "csp": null,
+      "assetProtocol": {
+        "enable": true,
+        "scope": ["**"]
+      }
     }
   },
   "bundle": {
     "active": true,
     "targets": "all",
+    "createUpdaterArtifacts": false,
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -33,7 +39,17 @@
     ],
     "resources": {
       "../../../schemas/tools_schema.json": "schemas/tools_schema.json",
-      "../../../schemas/system_prompt.txt": "schemas/system_prompt.txt"
+      "../../../schemas/system_prompt.txt": "schemas/system_prompt.txt",
+      "../../../scripts/setup-v1-all.ps1": "scripts/setup-v1-all.ps1",
+      "../../../python-worker/pine_media_worker": "python-worker/pine_media_worker"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": [
+        "https://github.com/minhduonggold168-stack/pinedramaios/releases/latest/download/latest.json"
+      ],
+      "pubkey": ""
     }
   }
 }

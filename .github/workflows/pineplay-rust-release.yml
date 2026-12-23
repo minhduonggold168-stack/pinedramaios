@@ -9,7 +9,7 @@ on:
       version_label:
         description: "Version label for portable archive (optional)"
         required: false
-        default: "v0.8.2"
+        default: "v1.0.0"
 
 permissions:
   contents: write
@@ -34,6 +34,20 @@ jobs:
         with:
           node-version: "20"
 
+      - name: Build React + TypeScript Studio frontend
+        working-directory: pineplay-rust/apps/pineplay-tauri
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (Test-Path "package-lock.json") {
+            npm ci
+          } else {
+            npm install
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Run Rust workspace unit tests
         shell: pwsh
         run: |
@@ -47,9 +61,20 @@ jobs:
       - name: Build Tauri 2 Windows Release binary and installers
         working-directory: pineplay-rust/apps/pineplay-tauri
         shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           $ErrorActionPreference = "Stop"
-          npx --yes @tauri-apps/cli@2 build
+          if ($env:TAURI_SIGNING_PRIVATE_KEY) {
+            Write-Host "Signing key detected — enabling updater artifacts"
+            $updCfg = Join-Path $env:RUNNER_TEMP "tauri-updater-override.json"
+            '{"bundle":{"createUpdaterArtifacts":true}}' | Set-Content -Path $updCfg -Encoding UTF8
+            npx --yes @tauri-apps/cli@2 build --config $updCfg
+          } else {
+            Write-Host "TAURI_SIGNING_PRIVATE_KEY not set — skipping updater signature"
+            npx --yes @tauri-apps/cli@2 build
+          }
           if ($LASTEXITCODE -ne 0) {
             Write-Host "::error::Tauri release build failed"
             exit $LASTEXITCODE
@@ -62,76 +87,98 @@ jobs:
           $sizeMB = [Math]::Round((Get-Item $exePath).Length / 1MB, 2)
           Write-Host "Built $exePath ($sizeMB MB)"
 
-      - name: Package portable zip, installers, and SHA256SUMS.txt
+      - name: Package portable zip, installers, SHA256SUMS.txt, and optional latest.json
         shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: |
           $ErrorActionPreference = "Stop"
           $cargoRaw = Get-Content "pineplay-rust/Cargo.toml" -Raw
           $verMatch = [regex]::Match($cargoRaw, '(?m)^version\s*=\s*"([^"]+)"')
-          $version = if ($verMatch.Success) { "v" + $verMatch.Groups[1].Value } else { "${{ github.event.inputs.version_label }}" }
-          if (-not $version -or $version -eq "v") { $version = "v0.8.2" }
+          $rawVer = if ($verMatch.Success) { $verMatch.Groups[1].Value } else { "1.0.0" }
+          $version = "v$rawVer"
 
           $distDir = Join-Path (Get-Location) "dist-release"
-          $stageDir = Join-Path $env:RUNNER_TEMP "pineplay-rust-portable"
+          $stageDir = Join-Path $env:RUNNER_TEMP "pineplay-portable"
           if (Test-Path $distDir) { Remove-Item $distDir -Recurse -Force }
           if (Test-Path $stageDir) { Remove-Item $stageDir -Recurse -Force }
           New-Item -ItemType Directory -Force -Path $distDir, $stageDir | Out-Null
 
-          # Copy main binary and supporting non-GPL/non-weight files
           Copy-Item "pineplay-rust/target/release/pineplay-tauri.exe" (Join-Path $stageDir "pineplay-tauri.exe") -Force
-          New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "schemas"), (Join-Path $stageDir "scripts"), (Join-Path $stageDir "deploy\rustdesk") | Out-Null
+          New-Item -ItemType Directory -Force -Path `
+            (Join-Path $stageDir "schemas"), `
+            (Join-Path $stageDir "scripts"), `
+            (Join-Path $stageDir "python-worker\pine_media_worker"), `
+            (Join-Path $stageDir "deploy\rustdesk") | Out-Null
+
           Copy-Item "pineplay-rust/schemas/tools_schema.json" (Join-Path $stageDir "schemas/tools_schema.json") -Force
           Copy-Item "pineplay-rust/schemas/system_prompt.txt" (Join-Path $stageDir "schemas/system_prompt.txt") -Force
-          Copy-Item "pineplay-rust/scripts/setup-tools.ps1" (Join-Path $stageDir "scripts/setup-tools.ps1") -Force
+          Copy-Item "pineplay-rust/scripts/setup-v1-all.ps1" (Join-Path $stageDir "scripts/setup-v1-all.ps1") -Force
+          Copy-Item "pineplay-rust/python-worker/pyproject.toml" (Join-Path $stageDir "python-worker/pyproject.toml") -Force
+          Copy-Item "pineplay-rust/python-worker/pine_media_worker/*.py" (Join-Path $stageDir "python-worker/pine_media_worker/") -Force
           Copy-Item "pineplay-rust/deploy/rustdesk/docker-compose.yml" (Join-Path $stageDir "deploy/rustdesk/docker-compose.yml") -Force
           Copy-Item "pineplay-rust/deploy/rustdesk/README.md" (Join-Path $stageDir "deploy/rustdesk/README.md") -Force
 
           @(
-            "1. Cai Ollama va nap model pinecore-9b-v2 (dat OLLAMA_FLASH_ATTENTION=0 truoc khi chay ollama serve)."
-            "2. Chay powershell -ExecutionPolicy Bypass -File scripts\setup-tools.ps1 de tai sculta.exe (GPL-3.0 sidecar) ve bin\."
-            "3. Mo pineplay-tauri.exe de dung video, motion SVG fframes, 3D Sculta va Tro ly PineCore-9B 100% local."
-            "4. Tuy chon Remote 60 FPS: chay docker compose up -d trong deploy\rustdesk\ va mo cong 21116 TCP/UDP."
+            "PinePlay $version — Rust/React AI Studio (70/30)"
+            "1. Chay: powershell -ExecutionPolicy Bypass -File scripts\setup-v1-all.ps1"
+            "2. Script tu tao %LOCALAPPDATA%\PinePlay\, cai sculta.exe, uv + Python 3.13 + Edge-TTS + Windows-MCP + stealth-browser-mcp."
+            "3. Dat model pinecore-9b-v2 trong Ollama (OLLAMA_FLASH_ATTENTION=0, num_batch=128)."
+            "4. Mo pineplay-tauri.exe. Tuy chon RustDesk 60 FPS: docker compose up -d trong deploy\rustdesk\ (cong 21116 TCP/UDP)."
           ) | Set-Content -Path (Join-Path $stageDir "README.txt") -Encoding UTF8
 
-          # Safety check: never bundle model weights or GPL-3.0 sculta.exe binary inside portable zip
           $forbidden = Get-ChildItem -Path $stageDir -Recurse -File | Where-Object {
-            $_.Extension -ieq ".gguf" -or $_.Name -ieq "sculta.exe"
+            $_.Extension -ieq ".gguf" -or $_.Name -ieq "sculta.exe" -or $_.Name -ieq "lightpanda"
           }
           if ($forbidden) {
             Write-Host "::error::Forbidden file found in portable package: $($forbidden.FullName -join ', ')"
             exit 1
           }
 
-          $zipName = "PinePlay-Rust-$version-windows-x64-portable.zip"
+          $zipName = "PinePlay-$version-windows-x64-portable.zip"
           $zipPath = Join-Path $distDir $zipName
           Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath -Force
           Write-Host ("Created {0} ({1:N2} MB)" -f $zipName, ((Get-Item $zipPath).Length / 1MB))
 
-          # Include NSIS and MSI installers when produced by tauri build
-          $nsisDir = "pineplay-rust/target/release/bundle/nsis"
-          if (Test-Path $nsisDir) {
-            Get-ChildItem -Path $nsisDir -Filter "*.exe" -File | ForEach-Object {
-              Copy-Item $_.FullName -Destination (Join-Path $distDir $_.Name) -Force
-              Write-Host ("Copied NSIS installer: {0} ({1:N2} MB)" -f $_.Name, ($_.Length / 1MB))
-            }
-          }
-          $msiDir = "pineplay-rust/target/release/bundle/msi"
-          if (Test-Path $msiDir) {
-            Get-ChildItem -Path $msiDir -Filter "*.msi" -File | ForEach-Object {
-              Copy-Item $_.FullName -Destination (Join-Path $distDir $_.Name) -Force
-              Write-Host ("Copied MSI installer: {0} ({1:N2} MB)" -f $_.Name, ($_.Length / 1MB))
+          foreach ($sub in @("nsis", "msi")) {
+            $bundleDir = "pineplay-rust/target/release/bundle/$sub"
+            if (Test-Path $bundleDir) {
+              Get-ChildItem -Path $bundleDir -File | Where-Object { $_.Extension -in @(".exe", ".msi", ".zip", ".sig") } | ForEach-Object {
+                Copy-Item $_.FullName -Destination (Join-Path $distDir $_.Name) -Force
+                Write-Host ("Copied bundle asset: {0} ({1:N2} MB)" -f $_.Name, ($_.Length / 1MB))
+              }
             }
           }
 
-          # Generate SHA256SUMS.txt
+          # Emit updater manifest latest.json only when signed .sig asset exists
+          $sigAsset = Get-ChildItem -Path $distDir -Filter "*.sig" -File | Select-Object -First 1
+          if ($env:TAURI_SIGNING_PRIVATE_KEY -and $sigAsset) {
+            $targetAsset = $sigAsset.Name -replace "\.sig$", ""
+            $sigContent = (Get-Content $sigAsset.FullName -Raw).Trim()
+            $tagName = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "pineplay-$version" }
+            $manifest = [ordered]@{
+              version = $rawVer
+              notes = "PinePlay $version automated Windows release"
+              pub_date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+              platforms = [ordered]@{
+                "windows-x86_64" = [ordered]@{
+                  signature = $sigContent
+                  url = "https://github.com/$($env:GITHUB_REPOSITORY)/releases/download/$tagName/$targetAsset"
+                }
+              }
+            }
+            $manifest | ConvertTo-Json -Depth 5 | Set-Content -Path (Join-Path $distDir "latest.json") -Encoding UTF8
+            Write-Host "Generated signed latest.json"
+          } else {
+            Write-Host "Skipping latest.json (no signing secret configured)"
+          }
+
           $sumLines = Get-ChildItem -Path $distDir -File | Sort-Object Name | ForEach-Object {
             $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $($_.Name)"
           }
-          $sumPath = Join-Path $distDir "SHA256SUMS.txt"
-          $sumLines | Set-Content -Path $sumPath -Encoding ASCII
-          Write-Host "Generated SHA256SUMS.txt:"
-          Get-Content $sumPath
+          $sumLines | Set-Content -Path (Join-Path $distDir "SHA256SUMS.txt") -Encoding ASCII
+          Get-Content (Join-Path $distDir "SHA256SUMS.txt")
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
@@ -149,11 +196,6 @@ jobs:
           $ErrorActionPreference = "Stop"
           $tag = $env:GITHUB_REF_NAME
           $assets = Get-ChildItem -Path "dist-release" -File | Sort-Object Name | ForEach-Object { $_.FullName }
-          if (-not $assets -or $assets.Count -eq 0) {
-            Write-Host "::error::No release assets found in dist-release/"
-            exit 1
-          }
-
           $exists = $false
           try {
             gh release view $tag *> $null
@@ -161,18 +203,11 @@ jobs:
           } catch {
             $exists = $false
           }
-
           if ($exists) {
             gh release upload $tag @assets --clobber
-            if ($LASTEXITCODE -ne 0) {
-              Write-Host "::error::gh release upload failed for $tag"
-              exit $LASTEXITCODE
-            }
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
-            $notes = "PinePlay Rust automated Windows release from tag $tag ($env:GITHUB_SHA). Includes portable zip (no .gguf weights or GPL-3.0 sculta.exe; run scripts/setup-tools.ps1 to download sculta.exe), installers, and SHA256SUMS.txt."
-            gh release create $tag @assets --title "PinePlay Rust $tag" --notes $notes
-            if ($LASTEXITCODE -ne 0) {
-              Write-Host "::error::gh release create failed for $tag"
-              exit $LASTEXITCODE
-            }
+            $notes = "PinePlay v1.0.0 automated Windows release ($tag / $env:GITHUB_SHA). Includes portable zip (run scripts/setup-v1-all.ps1 for sculta.exe, uv Python 3.13 Edge-TTS worker, Windows-MCP, stealth-browser-mcp), installers, and SHA256SUMS.txt."
+            gh release create $tag @assets --title "PinePlay $tag" --notes $notes
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

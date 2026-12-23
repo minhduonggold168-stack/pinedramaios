@@ -2,36 +2,49 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pine_ai::agent::{ExecFuture, ToolExecutionResult, ToolExecutor};
-use pine_core::ToolCall;
+use pine_core::{PineRuntimePaths, ToolCall};
 use pine_creative::{
-    compose_image, run_sculta, CraftApp, CraftMcpClient, CraftMcpConfig, CraftMcpRequest,
-    ImageComposeRequest, ScultaAction, ScultaRequest,
+    compose_image, run_sculta, CraftApp, CraftMcpClient, CraftMcpRequest, ImageComposeRequest,
+    ScultaAction, ScultaRequest,
 };
+use pine_mcp::{McpHubConfig, WebAgentMcpClient, WindowsMcpClient};
 use pine_nle::{
-    compile_timeline, detect_nvenc, execute_render, render_motion_graphics, run_video_analyze,
-    AudioMixConfig, CaptionStyle, CaptionTrack, EffectKind, MotionGraphicsRequest, MotionTemplate,
-    RenderPreset, SfxEvent, TimelineProject, TrackKind, VideoAnalyzeRequest,
+    compile_timeline, detect_nvenc, execute_render, render_motion_graphics, run_prompt_to_video,
+    run_video_analyze, AudioMixConfig, CaptionStyle, CaptionTrack, EffectKind,
+    MotionGraphicsRequest, MotionTemplate, PromptToVideoRequest, RenderPreset, SfxEvent,
+    TimelineProject, TrackKind, VideoAnalyzeRequest,
 };
 use serde_json::{json, Value};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
+use crate::webapps::build_search_url;
+
 pub struct PineToolExecutor {
     timeline: Arc<Mutex<TimelineProject>>,
-    craft_config: CraftMcpConfig,
+    mcp_hub: McpHubConfig,
+    runtime_paths: PineRuntimePaths,
     workspace_root: PathBuf,
+    ollama_url: String,
+    ollama_model: String,
 }
 
 impl PineToolExecutor {
     pub fn new(
         timeline: Arc<Mutex<TimelineProject>>,
-        craft_config: CraftMcpConfig,
+        mcp_hub: McpHubConfig,
+        runtime_paths: PineRuntimePaths,
         workspace_root: impl Into<PathBuf>,
+        ollama_url: String,
+        ollama_model: String,
     ) -> Self {
         Self {
             timeline,
-            craft_config,
+            mcp_hub,
+            runtime_paths,
             workspace_root: workspace_root.into(),
+            ollama_url,
+            ollama_model,
         }
     }
 
@@ -140,13 +153,19 @@ impl PineToolExecutor {
     pub async fn run_tool(&self, call: &ToolCall) -> ToolExecutionResult {
         let args = &call.arguments;
         match call.name.as_str() {
-            "media_search_play" => ToolExecutionResult::ok(json!({
-                "ok": true,
-                "platform": args.get("platform"),
-                "query": args.get("query"),
-                "auto_play": args.get("auto_play"),
-                "message": "Đã chuyển lệnh tìm kiếm media sang trình phát."
-            })),
+            "media_search_play" => {
+                let platform = args.get("platform").and_then(|v| v.as_str()).unwrap_or("youtube");
+                let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                let target_url = build_search_url(platform, query);
+                ToolExecutionResult::ok(json!({
+                    "ok": true,
+                    "platform": platform,
+                    "query": query,
+                    "url": target_url,
+                    "auto_play": args.get("auto_play").and_then(|v| v.as_bool()).unwrap_or(true),
+                    "message": format!("Đã điều hướng Native WebView `{platform}` tới `{target_url}`.")
+                }))
+            }
             "video_analyze" => {
                 let req = VideoAnalyzeRequest {
                     path: args.get("path").and_then(|v| v.as_str()).unwrap_or("").into(),
@@ -194,8 +213,7 @@ impl PineToolExecutor {
                     .unwrap_or(EffectKind::TransitionFade);
                 let params = args.get("params").cloned().unwrap_or_else(|| json!({}));
                 let mut tl = self.timeline.lock().await;
-                let found = tl.apply_effect(clip_id, effect, params);
-                if found {
+                if tl.apply_effect(clip_id, effect, params) {
                     ToolExecutionResult::ok(json!({"ok": true, "clip_id": clip_id, "effect": effect_str}))
                 } else {
                     ToolExecutionResult::err(Some(1), json!({"ok": false, "error": format!("Không tìm thấy clip `{clip_id}`")}))
@@ -234,12 +252,16 @@ impl PineToolExecutor {
                 ToolExecutionResult::ok(json!({"ok": true, "target_lufs": target_lufs}))
             }
             "timeline_render" => {
-                let output_path = args.get("output_path").and_then(|v| v.as_str()).unwrap_or("out/render.mp4");
+                let output_path = args
+                    .get("output_path")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+                    .unwrap_or_else(|| self.runtime_paths.outputs_dir.join("render.mp4").to_string_lossy().into_owned());
                 let preset_str = args.get("preset").and_then(|v| v.as_str()).unwrap_or("proxy_preview");
                 let preset = RenderPreset::from_str_name(preset_str).unwrap_or(RenderPreset::ProxyPreview);
                 let nvenc = detect_nvenc().await;
                 let tl_snapshot = self.timeline.lock().await.clone();
-                match compile_timeline(&tl_snapshot, output_path, preset, nvenc) {
+                match compile_timeline(&tl_snapshot, &output_path, preset, nvenc) {
                     Ok(spec) => match execute_render(&spec).await {
                         Ok(msg) => ToolExecutionResult::ok(json!({
                             "ok": true,
@@ -250,6 +272,46 @@ impl PineToolExecutor {
                         Err(e) => ToolExecutionResult::err(Some(1), json!({"ok": false, "error": e.to_string()})),
                     },
                     Err(e) => ToolExecutionResult::err(Some(1), json!({"ok": false, "error": e.to_string()})),
+                }
+            }
+            "prompt_to_video" => {
+                let output_path = args
+                    .get("output_path")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+                    .unwrap_or_else(|| {
+                        self.runtime_paths
+                            .outputs_dir
+                            .join("ai_video.mp4")
+                            .to_string_lossy()
+                            .into_owned()
+                    });
+                let req = PromptToVideoRequest {
+                    mode: args.get("mode").and_then(|v| v.as_str()).unwrap_or("prompt").into(),
+                    prompt: args.get("prompt").and_then(|v| v.as_str()).unwrap_or("").into(),
+                    voice: args.get("voice").and_then(|v| v.as_str()).unwrap_or("vi-VN-HoaiMyNeural").into(),
+                    aspect_ratio: args.get("aspect_ratio").and_then(|v| v.as_str()).unwrap_or("9:16").into(),
+                    output_path,
+                    script_text: args.get("script_text").and_then(|v| v.as_str()).map(String::from),
+                    source_video: args.get("source_video").and_then(|v| v.as_str()).map(String::from),
+                    rate: args.get("rate").and_then(|v| v.as_str()).map(String::from),
+                    pitch: args.get("pitch").and_then(|v| v.as_str()).map(String::from),
+                    subtitle_style: args.get("subtitle_style").and_then(|v| v.as_str()).map(String::from),
+                    broll_paths: args
+                        .get("broll_paths")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                        .unwrap_or_default(),
+                    bgm_path: args.get("bgm_path").and_then(|v| v.as_str()).map(String::from),
+                    preset: args.get("preset").and_then(|v| v.as_str()).map(String::from),
+                    ollama_url: Some(self.ollama_url.clone()),
+                    ollama_model: Some(self.ollama_model.clone()),
+                };
+                let res = run_prompt_to_video(&req, &self.runtime_paths, |_| {}).await;
+                ToolExecutionResult {
+                    ok: res.ok,
+                    exit_code: if res.ok { Some(0) } else { Some(1) },
+                    payload: serde_json::to_value(res).unwrap_or_default(),
                 }
             }
             "motion_graphics_render" => {
@@ -309,12 +371,39 @@ impl PineToolExecutor {
                     mcp_method: args.get("mcp_method").and_then(|v| v.as_str()).unwrap_or("").into(),
                     args: args.get("args").cloned().unwrap_or_else(|| json!({})),
                 };
-                let client = CraftMcpClient::new(self.craft_config.clone());
+                let client = CraftMcpClient::new(self.mcp_hub.craft_mcp.clone());
                 let payload = client.call(&req).await;
                 let ok = payload.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
                 ToolExecutionResult {
                     ok,
                     exit_code: if ok { Some(0) } else { None },
+                    payload,
+                }
+            }
+            "windows_mcp_action" => {
+                let tool_name = args.get("tool_name").and_then(|v| v.as_str()).unwrap_or("");
+                let wargs = args.get("args").cloned().unwrap_or_else(|| json!({}));
+                let client = WindowsMcpClient::new(self.runtime_paths.clone(), self.mcp_hub.clone());
+                let payload = client.call_tool(tool_name, &wargs).await;
+                let ok = !payload.get("error").is_some()
+                    && payload.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
+                ToolExecutionResult {
+                    ok,
+                    exit_code: if ok { Some(0) } else { Some(1) },
+                    payload,
+                }
+            }
+            "web_agent_mcp" => {
+                let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("fetch_markdown");
+                let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                let engine = args.get("engine").and_then(|v| v.as_str()).unwrap_or("auto");
+                let wargs = args.get("args").cloned().unwrap_or_else(|| json!({}));
+                let client = WebAgentMcpClient::new(self.runtime_paths.clone(), self.mcp_hub.clone());
+                let payload = client.execute(action, url, &wargs, engine).await;
+                let ok = payload.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                ToolExecutionResult {
+                    ok,
+                    exit_code: if ok { Some(0) } else { Some(1) },
                     payload,
                 }
             }

@@ -32,7 +32,7 @@ async fn sculta_missing_binary_returns_setup_hint_without_panic() {
     std::env::remove_var("PINEPLAY_SCULTA_BIN");
     // Depending on whether workspace bin/sculta.exe exists locally, either missing hint or valid execution is fine
     if resp.binary_missing {
-        assert!(resp.hint.unwrap_or_default().contains("setup-tools.ps1"));
+        assert!(resp.hint.unwrap_or_default().contains("setup-v1-all.ps1"));
     } else {
         assert!(resp.exit_code.is_some());
     }

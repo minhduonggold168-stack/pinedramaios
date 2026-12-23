@@ -1,6 +1,7 @@
 pub mod analyze;
 pub mod ffmpeg;
 pub mod motion;
+pub mod prompt_video;
 pub mod timeline;
 
 pub use analyze::{
@@ -11,6 +12,10 @@ pub use ffmpeg::{compile_timeline, detect_nvenc, execute_render, FfmpegCommandSp
 pub use motion::{
     generate_svg_scene, render_motion_graphics, MotionGraphicsRequest, MotionGraphicsResult,
     MotionTemplate,
+};
+pub use prompt_video::{
+    parse_worker_line, run_prompt_to_video, PromptToVideoProgress, PromptToVideoRequest,
+    PromptToVideoResult,
 };
 pub use timeline::{
     AudioMixConfig, CaptionStyle, CaptionTrack, EffectKind, SfxEvent, TimelineClip, TimelineEffect,

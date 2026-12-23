@@ -1,7 +1,23 @@
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::types::{RiskTier, SafetyDecision, ToolCall, ToolDefinition};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SafetyPolicy {
+    /// Locked FALSE by default: Windows-MCP Shell/PowerShell/CMD and Registry tools stay Red until explicitly unlocked + confirmed Yellow.
+    pub allow_windows_shell_registry: bool,
+}
+
+pub fn is_windows_shell_or_registry_tool(tool_name: &str) -> bool {
+    let lower = tool_name.to_ascii_lowercase();
+    lower.contains("shell")
+        || lower.contains("powershell")
+        || lower.contains("cmd")
+        || lower.contains("registry")
+        || lower.contains("regedit")
+}
 
 pub struct SafetyGuard {
     red_rules: Vec<(Regex, &'static str)>,
@@ -96,6 +112,15 @@ impl SafetyGuard {
     }
 
     pub fn evaluate(&self, call: &ToolCall, def: &ToolDefinition) -> SafetyDecision {
+        self.evaluate_with_policy(call, def, &SafetyPolicy::default())
+    }
+
+    pub fn evaluate_with_policy(
+        &self,
+        call: &ToolCall,
+        def: &ToolDefinition,
+        policy: &SafetyPolicy,
+    ) -> SafetyDecision {
         // 1. Red tier check across individual strings and serialized JSON.
         if let Some(reason) = self.scan_value_for_red(&call.arguments) {
             return SafetyDecision {
@@ -118,7 +143,26 @@ impl SafetyGuard {
             }
         }
 
-        // Special guard: prevent direct path pointing to branch name "main" in git context
+        // Special Red lock: Windows-MCP Shell / PowerShell / CMD / Registry
+        if call.name == "windows_mcp_action" {
+            let win_tool = call
+                .arguments
+                .get("tool_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if is_windows_shell_or_registry_tool(win_tool) && !policy.allow_windows_shell_registry {
+                return SafetyDecision {
+                    tier: RiskTier::Red,
+                    requires_confirm: false,
+                    blocked: true,
+                    reason: format!(
+                        "Chặn cứng (Đỏ): nhóm Windows-MCP `{win_tool}` (Shell/PowerShell/CMD/Registry) đang bị khóa mặc định. Bật công tắc trong Hệ thống & MCP nếu cần dùng (sẽ vẫn hỏi duyệt Vàng)."
+                    ),
+                    requires_vram_release: false,
+                };
+            }
+        }
+
         if call.name == "workspace_code" {
             let path = call
                 .arguments
@@ -155,6 +199,39 @@ impl SafetyGuard {
                 Some(format!(
                     "Xuất video `timeline_render` ra `{out}` cần xác nhận."
                 ))
+            }
+            "prompt_to_video" => {
+                let preset = call
+                    .arguments
+                    .get("preset")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("proxy_preview");
+                if preset == "master_nvenc_1080p" || preset == "master_nvenc_4k" {
+                    let out = call
+                        .arguments
+                        .get("output_path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("(unknown)");
+                    Some(format!(
+                        "Xuất video AI chất lượng cao `prompt_to_video` ({preset}) ra `{out}` cần xác nhận."
+                    ))
+                } else {
+                    None
+                }
+            }
+            "windows_mcp_action" => {
+                let win_tool = call
+                    .arguments
+                    .get("tool_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if is_windows_shell_or_registry_tool(win_tool) {
+                    Some(format!(
+                        "Lệnh Windows-MCP nhạy cảm `{win_tool}` (Shell/Registry) cần xác nhận trước khi thực thi."
+                    ))
+                } else {
+                    None
+                }
             }
             "workspace_code" => {
                 let action = call

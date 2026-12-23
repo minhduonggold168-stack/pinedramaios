@@ -1,7 +1,8 @@
 use pine_nle::{
     compile_timeline, generate_svg_scene, parse_audio_stderr, parse_ffprobe_json, parse_scdet_stderr,
-    render_motion_graphics, AudioMixConfig, CaptionStyle, CaptionTrack, EffectKind,
-    MotionGraphicsRequest, MotionTemplate, RenderPreset, SfxEvent, TimelineProject, TrackKind,
+    parse_worker_line, render_motion_graphics, AudioMixConfig, CaptionStyle, CaptionTrack,
+    EffectKind, MotionGraphicsRequest, MotionTemplate, PromptToVideoRequest, RenderPreset,
+    SfxEvent, TimelineProject, TrackKind,
 };
 use serde_json::json;
 
@@ -134,4 +135,37 @@ fn parses_ffprobe_scdet_and_audio_outputs() {
     let (peaks, lufs) = parse_audio_stderr(aud_stderr);
     assert_eq!(lufs, Some(-14.2));
     assert_eq!(peaks.len(), 2);
+}
+
+#[test]
+fn parses_prompt_to_video_worker_jsonl_and_request_serde() {
+    let req = PromptToVideoRequest {
+        mode: "prompt".into(),
+        prompt: "5 mẹo dựng video".into(),
+        voice: "vi-VN-HoaiMyNeural".into(),
+        aspect_ratio: "9:16".into(),
+        output_path: "out/ai.mp4".into(),
+        script_text: None,
+        source_video: None,
+        rate: Some("+10%".into()),
+        pitch: Some("+0Hz".into()),
+        subtitle_style: Some("tiktok".into()),
+        broll_paths: vec![],
+        bgm_path: None,
+        preset: Some("proxy_preview".into()),
+        ollama_url: None,
+        ollama_model: None,
+    };
+    let s = serde_json::to_string(&req).unwrap();
+    assert!(s.contains("vi-VN-HoaiMyNeural"));
+
+    let (p, r) = parse_worker_line(r#"{"type":"progress","step":"tts","percent":35,"message":"TTS..."}"#);
+    assert!(r.is_none());
+    assert_eq!(p.unwrap().step, "tts");
+
+    let (p2, r2) = parse_worker_line(r#"{"type":"result","ok":true,"output_path":"out/ai.mp4","audio_path":"out/ai.mp3","duration_sec":4.2}"#);
+    assert!(p2.is_none());
+    let res = r2.unwrap();
+    assert!(res.ok);
+    assert_eq!(res.output_path.as_deref(), Some("out/ai.mp4"));
 }

@@ -10,6 +10,14 @@ use thiserror::Error;
 pub const DEFAULT_OLLAMA_URL: &str = "http://127.0.0.1:11434";
 pub const DEFAULT_MODEL_NAME: &str = "pinecore-9b-v2";
 pub const MIN_COLD_TIMEOUT_SECS: u64 = 60;
+pub const DEFAULT_NUM_CTX: u32 = 3072;
+pub const DEFAULT_NUM_BATCH: u32 = 128;
+pub const DEFAULT_SLIDING_WINDOW_TURNS: usize = 8;
+pub const RETRY_SLIDING_WINDOW_TURNS: usize = 4;
+
+fn default_num_batch() -> u32 {
+    DEFAULT_NUM_BATCH
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OllamaConfig {
@@ -18,6 +26,8 @@ pub struct OllamaConfig {
     pub timeout_secs: u64,
     pub temperature: f32,
     pub num_ctx: u32,
+    #[serde(default = "default_num_batch")]
+    pub num_batch: u32,
     /// Optional fallback switch; OFF by default for 100% local-first execution.
     pub cloud_advisor_enabled: bool,
 }
@@ -29,7 +39,8 @@ impl Default for OllamaConfig {
             model: DEFAULT_MODEL_NAME.to_string(),
             timeout_secs: 90,
             temperature: 0.2,
-            num_ctx: 3072,
+            num_ctx: DEFAULT_NUM_CTX,
+            num_batch: DEFAULT_NUM_BATCH,
             cloud_advisor_enabled: false,
         }
     }
@@ -38,6 +49,19 @@ impl Default for OllamaConfig {
 impl OllamaConfig {
     pub fn effective_timeout(&self) -> Duration {
         Duration::from_secs(self.timeout_secs.max(MIN_COLD_TIMEOUT_SECS))
+    }
+
+    pub fn build_chat_payload(&self, messages: &[ChatMessage]) -> Value {
+        json!({
+            "model": self.model,
+            "messages": messages,
+            "stream": false,
+            "options": {
+                "temperature": self.temperature,
+                "num_ctx": self.num_ctx,
+                "num_batch": if self.num_batch == 0 { DEFAULT_NUM_BATCH } else { self.num_batch }
+            }
+        })
     }
 }
 
@@ -95,6 +119,32 @@ pub enum LlmError {
     Http { status: u16, body: String },
     #[error("Phản hồi Ollama không hợp lệ: {0}")]
     Parse(String),
+}
+
+pub fn is_vram_oom_error(err: &LlmError) -> bool {
+    let raw = match err {
+        LlmError::Http { body, .. } => body.as_str(),
+        LlmError::Connection(s) | LlmError::Parse(s) => s.as_str(),
+    };
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("bad_alloc") || lower.contains("ggml_assert")
+}
+
+/// Keeps all system messages at the front and retains at most the last `max_turns` non-system messages.
+pub fn apply_sliding_window(messages: &[ChatMessage], max_turns: usize) -> Vec<ChatMessage> {
+    let mut system_msgs = Vec::new();
+    let mut conv_msgs = Vec::new();
+    for m in messages {
+        if m.role == "system" {
+            system_msgs.push(m.clone());
+        } else {
+            conv_msgs.push(m.clone());
+        }
+    }
+    let keep = max_turns.max(1);
+    let skip = conv_msgs.len().saturating_sub(keep);
+    system_msgs.extend(conv_msgs.into_iter().skip(skip));
+    system_msgs
 }
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -184,15 +234,7 @@ impl LlmBackend for OllamaClient {
         Box::pin(async move {
             let base = self.config.base_url.trim_end_matches('/');
             let url = format!("{base}/api/chat");
-            let payload = json!({
-                "model": self.config.model,
-                "messages": messages,
-                "stream": false,
-                "options": {
-                    "temperature": self.config.temperature,
-                    "num_ctx": self.config.num_ctx
-                }
-            });
+            let payload = self.config.build_chat_payload(messages);
 
             let resp = self
                 .client

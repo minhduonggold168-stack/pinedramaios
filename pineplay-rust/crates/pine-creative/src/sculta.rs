@@ -44,32 +44,7 @@ pub fn find_sculta_binary() -> Option<PathBuf> {
         }
     }
 
-    let candidates = [
-        PathBuf::from("pineplay-rust/bin/sculta.exe"),
-        PathBuf::from("bin/sculta.exe"),
-        PathBuf::from("../../bin/sculta.exe"),
-        PathBuf::from("../../../bin/sculta.exe"),
-    ];
-    for c in &candidates {
-        if c.exists() {
-            return Some(c.clone());
-        }
-    }
-
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(dir) = exe_path.parent() {
-            let sidecar = dir.join("bin").join("sculta.exe");
-            if sidecar.exists() {
-                return Some(sidecar);
-            }
-            let adjacent = dir.join("sculta.exe");
-            if adjacent.exists() {
-                return Some(adjacent);
-            }
-        }
-    }
-
-    None
+    pine_core::PineRuntimePaths::from_env().resolve_sidecar("sculta.exe")
 }
 
 pub fn parse_sculta_output(
@@ -140,10 +115,10 @@ pub async fn run_sculta(req: &ScultaRequest) -> ScultaResponse {
             binary_missing: true,
             output_path: req.output_path.clone(),
             stdout: String::new(),
-            stderr: "Chưa tìm thấy sidecar binary `pineplay-rust/bin/sculta.exe`.".into(),
+            stderr: "Chưa tìm thấy sidecar binary `sculta.exe` trong `%LOCALAPPDATA%\\PinePlay\\bin\\`.".into(),
             critique: None,
             hint: Some(
-                "Chạy `powershell -ExecutionPolicy Bypass -File pineplay-rust/scripts/setup-tools.ps1` để tải Sculta (GPL-3.0 sidecar độc lập) về `pineplay-rust/bin/sculta.exe`."
+                "Chạy `powershell -ExecutionPolicy Bypass -File pineplay-rust/scripts/setup-v1-all.ps1` để tải Sculta (GPL-3.0 sidecar độc lập) về `%LOCALAPPDATA%\\PinePlay\\bin\\sculta.exe`."
                     .into(),
             ),
         };

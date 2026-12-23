@@ -37,10 +37,18 @@ scripts/pinevault.local.ps1
 .vscode/
 .idea/
 
-# PinePlay Rust v0.8.2
+# PinePlay Rust v0.8.2 / v1.0.0
 pineplay-rust/bin/
 pineplay-rust/target/
+pineplay-rust/apps/pineplay-tauri/node_modules/
+pineplay-rust/apps/pineplay-tauri/dist/
+pineplay-rust/python-worker/.venv/
+pineplay-rust/python-worker/.venv-browser/
+dist-release/
 *.gguf
+*.db
+*.db-wal
+*.db-shm
 pineplay-rust/tmp/
 pineplay-rust/out/
 pineplay-rust/deploy/rustdesk/data/

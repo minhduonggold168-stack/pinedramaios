@@ -1,6 +1,7 @@
 # Sidecar binaries & build artifacts
 bin/
 target/
+dist-release/
 
 # Local AI weights (never commit)
 *.gguf
@@ -17,6 +18,21 @@ exports/
 video_dossier.json
 *.tmp
 *.part
+*.db
+*.db-wal
+*.db-shm
+
+# Frontend build / deps
+apps/pineplay-tauri/node_modules/
+apps/pineplay-tauri/dist/
+
+# Python worker envs & cache
+python-worker/.venv/
+python-worker/.venv-browser/
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
 
 # RustDesk self-host runtime keys/data
 deploy/rustdesk/data/

@@ -4,7 +4,7 @@
     "category": "media",
     "tier": "green",
     "requires_vram_release": false,
-    "description": "Tìm kiếm và phát trực tiếp video/nhạc trên YouTube hoặc TikTok trong trình phát app.",
+    "description": "Tìm kiếm và mở trực tiếp nội dung trên 6 ứng dụng web native (YouTube, TikTok, Facebook, Messenger, Discord, GitHub).",
     "parameters": {
       "type": "object",
       "required": [
@@ -18,7 +18,11 @@
           "type": "string",
           "enum": [
             "youtube",
-            "tiktok"
+            "tiktok",
+            "facebook",
+            "messenger",
+            "discord",
+            "github"
           ]
         },
         "query": {
@@ -551,6 +555,152 @@
           "items": {
             "type": "string"
           }
+        }
+      }
+    }
+  },
+  {
+    "name": "prompt_to_video",
+    "category": "ai_video",
+    "tier": "dynamic",
+    "requires_vram_release": true,
+    "description": "Tạo video hoàn chỉnh tự động từ Prompt, Văn bản kịch bản hoặc Video gốc (giọng đọc Edge-TTS, phụ đề SRT/ASS, B-roll, -14 LUFS) qua pine-media-worker.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "mode",
+        "prompt",
+        "voice",
+        "aspect_ratio",
+        "output_path"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "prompt",
+            "script",
+            "narrate_video"
+          ]
+        },
+        "prompt": {
+          "type": "string",
+          "minLength": 1
+        },
+        "voice": {
+          "type": "string",
+          "minLength": 1
+        },
+        "aspect_ratio": {
+          "type": "string",
+          "enum": [
+            "9:16",
+            "16:9",
+            "1:1"
+          ]
+        },
+        "output_path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "script_text": {
+          "type": "string"
+        },
+        "source_video": {
+          "type": "string"
+        },
+        "rate": {
+          "type": "string"
+        },
+        "pitch": {
+          "type": "string"
+        },
+        "subtitle_style": {
+          "type": "string",
+          "enum": [
+            "tiktok",
+            "documentary",
+            "minimal"
+          ]
+        },
+        "broll_paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "bgm_path": {
+          "type": "string"
+        },
+        "preset": {
+          "type": "string",
+          "enum": [
+            "proxy_preview",
+            "master_nvenc_1080p",
+            "master_nvenc_4k"
+          ]
+        }
+      }
+    }
+  },
+  {
+    "name": "windows_mcp_action",
+    "category": "windows_mcp",
+    "tier": "dynamic",
+    "requires_vram_release": false,
+    "description": "Gọi 1 trong 21 công cụ điều khiển Windows qua CursorTouch/Windows-MCP (stdio). Nhóm Shell/PowerShell/CMD và Registry mặc định khóa ở tầng Đỏ/Vàng trừ khi người dùng bật trong Cài đặt.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "tool_name",
+        "args"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "tool_name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "args": {
+          "type": "object"
+        }
+      }
+    }
+  },
+  {
+    "name": "web_agent_mcp",
+    "category": "web_mcp",
+    "tier": "green",
+    "requires_vram_release": false,
+    "description": "Đọc/tự động hóa trang web bằng Lightpanda MCP (khi có WSL2/Docker) hoặc tự fallback sang stealth-browser-mcp qua CDP trên Windows.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "action",
+        "url",
+        "args"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "type": "string",
+          "minLength": 1
+        },
+        "url": {
+          "type": "string",
+          "minLength": 1
+        },
+        "args": {
+          "type": "object"
+        },
+        "engine": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "lightpanda",
+            "stealth_browser"
+          ]
         }
       }
     }

@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pine-media-worker"
+version = "1.0.0"
+description = "PinePlay v1.0.0 AI Prompt-to-Video & Edge-TTS sidecar worker"
+requires-python = ">=3.11"
+dependencies = [
+    "edge-tts>=7.0.0",
+    "aiohttp>=3.9.0",
+    "pillow>=10.0.0",
+]
+
+[project.scripts]
+pine-media-worker = "pine_media_worker.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["pine_media_worker*"]
