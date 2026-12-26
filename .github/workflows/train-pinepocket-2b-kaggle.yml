@@ -129,7 +129,7 @@ jobs:
     env:
       MODE: ${{ needs.validate.outputs.resolved_mode }}
       BASE_MODEL: ${{ inputs.base_model || 'google/gemma-2-2b-it' }}
-      EXPORT_COMPACT_QUANT: ${{ inputs.export_compact_quant != false && 'true' || 'false' }}
+      EXPORT_COMPACT_QUANT: ${{ github.event_name == 'workflow_dispatch' && (inputs.export_compact_quant && 'true' || 'false') || 'true' }}
       KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
       KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
     steps:
@@ -233,6 +233,10 @@ jobs:
             python3 - "$LIGHT_DIR" <<'PY'
           import json, pathlib, sys
           d = pathlib.Path(sys.argv[1])
+          meta_file = d / "run_metadata.json"
+          if meta_file.is_file():
+              meta = json.loads(meta_file.read_text(encoding="utf-8"))
+              print(f"- **Elapsed:** {meta.get('elapsed_minutes')} min ({meta.get('elapsed_seconds')} s)")
           sha_file = d / "gguf_sha256.txt"
           if sha_file.is_file():
               print("\n### GGUF SHA-256 & Sizes\n```text")
