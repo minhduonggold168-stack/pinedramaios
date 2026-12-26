@@ -31,6 +31,7 @@ char *pinepocket_evaluate_approval(const char *action_kind, const char *target, 
 char *pinepocket_check_sandbox_scope(const char *sandbox_root, const char *candidate_path);
 char *pinepocket_budget_check(const char *system_prompt, uint32_t num_ctx, uint32_t retries_used);
 char *pinepocket_validate_model_json(const char *task_type, const char *content);
+char *pinepocket_route_tool_intent(const char *prompt);
 
 char *pinepocket_memory_arbitrate(const char *snapshot_json);
 char *pinepocket_self_heal(const char *error_kind, uint32_t attempt_used, const char *params_json);

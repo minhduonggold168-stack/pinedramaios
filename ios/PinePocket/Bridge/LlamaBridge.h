@@ -10,6 +10,7 @@ typedef void (^PineLlamaTokenCallback)(NSString *token);
 @property (nonatomic, readonly) BOOL isKVCacheActive;
 @property (nonatomic, readonly) BOOL isGenerating;
 @property (nonatomic, readonly, copy, nullable) NSString *loadedModelPath;
+@property (nonatomic, readonly, copy) NSString *activeChatTemplateName;
 @property (nonatomic, readonly) NSInteger activeContextSize;
 @property (nonatomic, readonly) BOOL backendCompiledWithLlamaCpp;
 
@@ -26,6 +27,7 @@ typedef void (^PineLlamaTokenCallback)(NSString *token);
           systemPrompt:(NSString *)systemPrompt
              maxTokens:(NSInteger)maxTokens
            temperature:(float)temperature
+         repeatPenalty:(float)repeatPenalty
     stopOnBalancedJSON:(BOOL)stopOnBalancedJSON
                onToken:(PineLlamaTokenCallback)onToken
             completion:(void (^)(NSString *fullText, BOOL cancelled, NSError * _Nullable error))completion;

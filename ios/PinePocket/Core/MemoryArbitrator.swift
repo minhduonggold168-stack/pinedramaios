@@ -8,6 +8,8 @@ import UIKit
 @MainActor
 final class MemoryArbitrator: ObservableObject {
     @Published private(set) var currentRSSMiB: UInt32 = 0
+    @Published private(set) var currentPhysFootprintMiB: UInt32 = 0
+    @Published private(set) var currentResidentMiB: UInt32 = 0
     @Published private(set) var warningThresholdMiB: UInt32 = 1350
     @Published private(set) var ceilingMiB: UInt32 = 1950
     @Published private(set) var isAboveSafeWarningThreshold: Bool = false
@@ -55,11 +57,18 @@ final class MemoryArbitrator: ObservableObject {
     }
 
     func refreshFootprint() {
-        let latest = Self.readProcessFootprintMiB()
-        if latest != currentRSSMiB {
-            currentRSSMiB = latest
+        let metrics = Self.readProcessMemoryMetrics()
+        if metrics.physFootprintMiB != currentPhysFootprintMiB {
+            currentPhysFootprintMiB = metrics.physFootprintMiB
         }
-        let above = latest >= warningThresholdMiB
+        if metrics.residentMiB != currentResidentMiB {
+            currentResidentMiB = metrics.residentMiB
+        }
+        let displayed = max(metrics.physFootprintMiB, metrics.residentMiB)
+        if displayed != currentRSSMiB {
+            currentRSSMiB = displayed
+        }
+        let above = metrics.physFootprintMiB >= warningThresholdMiB || metrics.residentMiB >= 1750
         if above != isAboveSafeWarningThreshold {
             isAboveSafeWarningThreshold = above
         }
@@ -72,9 +81,12 @@ final class MemoryArbitrator: ObservableObject {
 
         let modelLoaded = isModelLoadedProvider?() ?? false
         let kvActive = isKVCacheActiveProvider?() ?? false
+        let arbitrationMiB = currentResidentMiB >= 1850
+            ? currentResidentMiB
+            : currentPhysFootprintMiB
 
         let snap = MemorySnapshotDTO(
-            currentRssMib: currentRSSMiB,
+            currentRssMib: arbitrationMiB,
             activeTask: activeTask,
             openWebTabs: UInt32(max(0, openWebTabs)),
             modelLoaded: modelLoaded,
@@ -91,13 +103,13 @@ final class MemoryArbitrator: ObservableObject {
         var nextClayMode = plan.recommended3dClayMode
         var shouldFlushKV = plan.flushLlmKvCache && (kvActive || modelLoaded)
 
-        if currentRSSMiB >= warningThresholdMiB {
+        if currentPhysFootprintMiB >= warningThresholdMiB || currentResidentMiB >= 1750 {
             isAboveSafeWarningThreshold = true
             if nextSeverity == "normal" {
                 nextSeverity = "elevated"
             }
             nextClayMode = true
-            nextReasons.append("RAM đạt \(currentRSSMiB) MiB (ngưỡng cảnh báo Free Apple ID \(warningThresholdMiB) MiB).")
+            nextReasons.append("RAM phys=\(currentPhysFootprintMiB) MiB / rss=\(currentResidentMiB) MiB (ngưỡng cảnh báo Free Apple ID \(warningThresholdMiB) MiB).")
             if kvActive {
                 shouldFlushKV = true
             }
@@ -106,7 +118,7 @@ final class MemoryArbitrator: ObservableObject {
                 lastWarningLogAt = now
                 BrainLogger.shared.log(
                     event: "ram_warning",
-                    detail: "task=\(activeTask) rss=\(currentRSSMiB)MiB threshold=\(warningThresholdMiB)MiB",
+                    detail: "task=\(activeTask) phys=\(currentPhysFootprintMiB)MiB rss=\(currentResidentMiB)MiB threshold=\(warningThresholdMiB)MiB",
                     rssMiB: currentRSSMiB
                 )
             }
@@ -134,13 +146,13 @@ final class MemoryArbitrator: ObservableObject {
         refreshFootprint()
         BrainLogger.shared.log(
             event: "ios_memory_warning",
-            detail: "count=\(memoryWarningCount)",
+            detail: "count=\(memoryWarningCount) phys=\(currentPhysFootprintMiB)MiB rss=\(currentResidentMiB)MiB",
             rssMiB: currentRSSMiB
         )
         arbitrate(activeTask: lastActiveTask, openWebTabs: lastOpenWebTabs, forceWarning: true)
     }
 
-    nonisolated static func readProcessFootprintMiB() -> UInt32 {
+    nonisolated static func readProcessMemoryMetrics() -> (physFootprintMiB: UInt32, residentMiB: UInt32) {
         var info = task_vm_info_data_t()
         var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
         let kerr = withUnsafeMutablePointer(to: &info) { ptr in
@@ -148,8 +160,16 @@ final class MemoryArbitrator: ObservableObject {
                 task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), intPtr, &count)
             }
         }
-        guard kerr == KERN_SUCCESS else { return 0 }
-        let mib = info.phys_footprint / (1024 * 1024)
-        return UInt32(min(mib, UInt64(UInt32.max)))
+        guard kerr == KERN_SUCCESS else { return (0, 0) }
+        let phys = info.phys_footprint / (1024 * 1024)
+        let res = info.resident_size / (1024 * 1024)
+        return (
+            UInt32(min(phys, UInt64(UInt32.max))),
+            UInt32(min(res, UInt64(UInt32.max)))
+        )
+    }
+
+    nonisolated static func readProcessFootprintMiB() -> UInt32 {
+        readProcessMemoryMetrics().physFootprintMiB
     }
 }

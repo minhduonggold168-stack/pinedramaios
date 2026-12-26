@@ -11,6 +11,7 @@ use crate::browser_guard::{
 };
 use crate::governance::{check_sandbox_scope, evaluate_approval, ActionKind, BudgetGovernor};
 use crate::graph_store::{AssetNode, ExecutionStep, GraphStore};
+use crate::intent_router::route_tool_intent;
 use crate::mcp_client::{
     build_jsonrpc_tool_call, frame_mcp_response_for_ai, validate_mcp_endpoint, McpEndpointConfig,
 };
@@ -228,6 +229,14 @@ pub extern "C" fn pinepocket_validate_model_json(
         let task_type = read_c_str(task_type_ptr)?;
         let content = read_c_str(content_ptr)?;
         serde_json::to_value(validate_model_json(&task_type, &content)).map_err(|e| e.to_string())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn pinepocket_route_tool_intent(prompt_ptr: *const c_char) -> *mut c_char {
+    guard_call(|| {
+        let prompt = read_c_str(prompt_ptr)?;
+        serde_json::to_value(route_tool_intent(&prompt)).map_err(|e| e.to_string())
     })
 }
 

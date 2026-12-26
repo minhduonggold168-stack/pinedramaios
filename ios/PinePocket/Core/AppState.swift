@@ -20,9 +20,12 @@ struct StudioPresetCommand: Equatable {
     var preset: String = "voxel_day"
     var label: String?
     var aspect: String = "9:16"
+    var resolution: String = "1080p"
     var trimStart: Double = 0
     var trimEnd: Double = 10
     var targetLUFS: Double = -14
+    var subtitle: String = ""
+    var stripMetadata: Bool = true
     var clayMode: Bool = false
     var revision: Int = 0
 }
@@ -207,7 +210,7 @@ final class AppState: ObservableObject {
         showToast("Đã lọc & bọc an toàn trang web sang Tab AI.")
     }
 
-    /// Routes validated JSON emitted by Gemma 3 1B directly to Studio 3D/Video, OPSEC, or Self-Healing.
+    /// Routes validated JSON emitted by the router or local LLM directly to Studio 3D/Video, Vault/OPSEC, or Self-Healing.
     func applyAIActionJSON(_ rawJSON: String) -> String? {
         guard let data = rawJSON.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -218,37 +221,78 @@ final class AppState: ObservableObject {
             let check = try? core.validateModelJSON(taskType: "opsec_config_json", content: rawJSON)
             if check?.valid == true, let targetProfile = ThreatProfileID(rawValue: profileStr) {
                 setThreatProfile(targetProfile)
-                return "Đã đồng bộ OPSEC sang \(targetProfile.labelVI)."
+                if let strip = obj["strip_metadata"] as? Bool {
+                    studioCommand.stripMetadata = strip
+                    studioCommand.revision += 1
+                }
+                selectedTab = .vault
+                return "Đã đồng bộ OPSEC sang \(targetProfile.labelVI) (Tab Vault)."
             }
         }
+
+        var touchedStudio = false
+        var summaryParts: [String] = []
 
         if let preset = obj["preset"] as? String {
             let task = (obj["pass"] as? String) == "patch" ? "3d_patch" : "3d_scene_json"
             let check = try? core.validateModelJSON(taskType: task, content: rawJSON)
             if check?.valid == true {
                 studioCommand.preset = preset
-                studioCommand.label = preset == "bodycam_diagram_navy" ? "ILLUSTRATION — NOT ACTUAL FOOTAGE" : (obj["label"] as? String)
-                studioCommand.revision += 1
-                selectedTab = .studio
-                return "Đã áp preset 3D '\(preset)' sang Tab Studio."
+                studioCommand.label = preset == "bodycam_diagram_navy"
+                    ? "ILLUSTRATION — NOT ACTUAL FOOTAGE"
+                    : (obj["label"] as? String)
+                touchedStudio = true
+                summaryParts.append("preset \(preset)")
             }
         }
 
-        if let aspect = obj["aspect"] as? String {
-            let check = try? core.validateModelJSON(taskType: "video_edit_preset", content: rawJSON)
-            if check?.valid == true {
-                studioCommand.aspect = aspect
-                if let trim = obj["trim_s"] as? [Double], trim.count == 2 {
-                    studioCommand.trimStart = trim[0]
-                    studioCommand.trimEnd = trim[1]
+        if let aspect = obj["aspect"] as? String, ["9:16", "16:9", "1:1"].contains(aspect) {
+            if !touchedStudio {
+                let check = try? core.validateModelJSON(taskType: "video_edit_preset", content: rawJSON)
+                if check?.valid == true {
+                    touchedStudio = true
                 }
-                if let audio = obj["audio"] as? [String: Any], let lufs = audio["target_lufs"] as? Double {
-                    studioCommand.targetLUFS = lufs
-                }
-                studioCommand.revision += 1
-                selectedTab = .studio
-                return "Đã nạp preset dựng video \(aspect) sang Tab Studio."
             }
+            if touchedStudio {
+                studioCommand.aspect = aspect
+                summaryParts.append(aspect)
+            }
+        }
+
+        if touchedStudio {
+            if let res = obj["resolution"] as? String {
+                let lower = res.lowercased()
+                if ["720p", "1080p", "4k"].contains(lower) {
+                    studioCommand.resolution = lower
+                    summaryParts.append(lower)
+                }
+            }
+            if let trim = obj["trim_s"] as? [Any], trim.count == 2,
+               let startNum = trim[0] as? NSNumber,
+               let endNum = trim[1] as? NSNumber {
+                let startVal = max(0.0, startNum.doubleValue)
+                let endVal = max(startVal + 1.0, endNum.doubleValue)
+                studioCommand.trimStart = startVal
+                studioCommand.trimEnd = endVal
+                summaryParts.append(String(format: "%.0f-%.0fs", startVal, endVal))
+            }
+            if let audio = obj["audio"] as? [String: Any],
+               let lufsNum = audio["target_lufs"] as? NSNumber {
+                studioCommand.targetLUFS = min(-10.0, max(-24.0, lufsNum.doubleValue))
+            }
+            if let sub = obj["subtitle"] as? String {
+                studioCommand.subtitle = sub
+            }
+            if let strip = obj["strip_metadata"] as? Bool {
+                studioCommand.stripMetadata = strip
+            }
+            if let clay = obj["clay_mode"] as? Bool {
+                studioCommand.clayMode = clay
+            }
+            studioCommand.revision += 1
+            selectedTab = .studio
+            let detail = summaryParts.isEmpty ? "cấu hình Studio" : summaryParts.joined(separator: " · ")
+            return "Đã áp \(detail) sang Tab Studio."
         }
 
         if let healAction = obj["action"] as? String, ["retry", "switch_tool", "escalate"].contains(healAction) {

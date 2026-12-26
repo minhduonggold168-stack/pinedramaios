@@ -3,6 +3,7 @@ pub mod error;
 pub mod ffi;
 pub mod governance;
 pub mod graph_store;
+pub mod intent_router;
 pub mod mcp_client;
 pub mod memory_arbitrator;
 pub mod metadata_scrub;

@@ -283,9 +283,89 @@ class PinePocketV2Tests(unittest.TestCase):
         self.assertIn("brain.log", models_view)
 
         yml = (IOS_DIR / "project.yml").read_text(encoding="utf-8")
-        self.assertIn('MARKETING_VERSION: "2.0.1"', yml)
-        self.assertIn('CURRENT_PROJECT_VERSION: "2"', yml)
+        self.assertIn('MARKETING_VERSION: "2.0.2"', yml)
+        self.assertIn('CURRENT_PROJECT_VERSION: "3"', yml)
         self.assertIn("PRODUCT_BUNDLE_IDENTIFIER: com.pinepocket.app", yml)
+
+    def test_v202_router_sampling_markdown_ram_and_studio_fixes(self) -> None:
+        header = (CRATE_DIR / "include" / "pinepocket_core.h").read_text(encoding="utf-8")
+        self.assertIn("pinepocket_route_tool_intent", header)
+
+        router_rs = (CRATE_DIR / "src" / "intent_router.rs").read_text(encoding="utf-8")
+        for token in (
+            "pub fn route_tool_intent",
+            "fold_vietnamese_ascii",
+            "suggest_chat",
+            "matched_json",
+            "steve_miner",
+            "diamond_pickaxe",
+            "gold_block",
+        ):
+            self.assertIn(token, router_rs)
+
+        core_bridge = (IOS_DIR / "Bridge" / "PinePocketCoreBridge.swift").read_text(encoding="utf-8")
+        self.assertIn("func routeToolIntent(", core_bridge)
+        self.assertIn("struct ToolIntentRouteDTO", core_bridge)
+
+        llama_mm = (IOS_DIR / "Bridge" / "LlamaBridge.mm").read_text(encoding="utf-8")
+        for token in (
+            "llama_sampler_init_penalties",
+            "activeChatTemplateName",
+            "PineGeneratingGuard",
+            "<|im_end|>",
+            "<|endoftext|>",
+        ):
+            self.assertIn(token, llama_mm)
+
+        brain_engine = (IOS_DIR / "Features" / "Brain" / "LocalBrainEngine.swift").read_text(encoding="utf-8")
+        for token in (
+            "core.routeToolIntent(userText)",
+            "repeatPenalty: Float = 1.12",
+            "temperature = 0.55",
+            "defer {",
+            "loadedModelFileName",
+            "activeChatTemplateName",
+        ):
+            self.assertIn(token, brain_engine)
+
+        brain_view = (IOS_DIR / "Features" / "Brain" / "BrainView.swift").read_text(encoding="utf-8")
+        for token in (
+            "safeAreaInset(edge: .bottom",
+            "AttributedString(",
+            "markdown:",
+            "if isInputFocused",
+            "PinePocket AI",
+        ):
+            self.assertIn(token, brain_view)
+
+        app_state = (IOS_DIR / "Core" / "AppState.swift").read_text(encoding="utf-8")
+        for token in (
+            "var resolution: String",
+            "var subtitle: String",
+            "var stripMetadata: Bool",
+        ):
+            self.assertIn(token, app_state)
+
+        mem_arb = (IOS_DIR / "Core" / "MemoryArbitrator.swift").read_text(encoding="utf-8")
+        for token in (
+            "currentPhysFootprintMiB",
+            "currentResidentMiB",
+            "info.resident_size",
+        ):
+            self.assertIn(token, mem_arb)
+
+        studio_view = (IOS_DIR / "Features" / "Studio" / "StudioView.swift").read_text(encoding="utf-8")
+        for token in (
+            "show3DViewport",
+            "stripMetadataOnExport = cmd.stripMetadata",
+            "subtitleText = cmd.subtitle",
+            "exportResolution = cmd.resolution.lowercased()",
+        ):
+            self.assertIn(token, studio_view)
+
+        models_view = (IOS_DIR / "Features" / "Models" / "ModelsResourcesView.swift").read_text(encoding="utf-8")
+        self.assertIn("DBG:", models_view)
+        self.assertIn("syncLoadedSHA256", models_view)
 
     def test_project_yml_and_github_workflow_produce_unsigned_ipa(self) -> None:
         yml = (IOS_DIR / "project.yml").read_text(encoding="utf-8")

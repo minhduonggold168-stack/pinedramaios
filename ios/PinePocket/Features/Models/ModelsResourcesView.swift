@@ -37,6 +37,7 @@ struct ModelsResourcesView: View {
                 Task {
                     await modelService.refreshAsync()
                     brainEngine.syncDefaultModel(from: modelService, autoLoad: false)
+                    brainEngine.syncLoadedSHA256(from: modelService)
                     brainLogText = await BrainLogger.shared.readRecent()
                 }
             }
@@ -71,6 +72,9 @@ struct ModelsResourcesView: View {
         let ceil = max(1.0, Double(appState.memoryArbitrator.ceilingMiB))
         let ratio = min(1.0, rss / ceil)
         let color: Color = ratio > 0.88 ? PinePocketTheme.statusDanger : (rss >= warn ? PinePocketTheme.statusWarn : PinePocketTheme.statusOK)
+        let activeSHA = brainEngine.loadedModelSHA256
+            ?? modelService.models.first(where: { $0.url.path == brainEngine.selectedModelURL?.path })?.sha256
+        let shaPrefix = activeSHA.map { String($0.prefix(8)) } ?? "chưa tính"
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
@@ -80,14 +84,22 @@ struct ModelsResourcesView: View {
                 Text("\(appState.memoryArbitrator.currentRSSMiB) / \(appState.memoryArbitrator.ceilingMiB) MiB")
                     .font(.caption.monospacedDigit().weight(.semibold))
                     .foregroundStyle(color)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
 
             ProgressView(value: ratio)
                 .tint(color)
 
-            Text("Ngưỡng cảnh báo an toàn iPhone 11 (Free Apple ID): \(appState.memoryArbitrator.warningThresholdMiB) MiB")
+            Text("Ngưỡng cảnh báo iPhone 11: \(appState.memoryArbitrator.warningThresholdMiB) MiB · phys \(appState.memoryArbitrator.currentPhysFootprintMiB) MiB · rss \(appState.memoryArbitrator.currentResidentMiB) MiB")
                 .font(.system(size: 10).monospacedDigit())
                 .foregroundStyle(rss >= warn ? PinePocketTheme.statusWarn : PinePocketTheme.tertiaryText)
+
+            Text("DBG: \(brainEngine.loadedModelFileName) · sha:\(shaPrefix) · tpl:\(brainEngine.activeChatTemplateName) · phys:\(appState.memoryArbitrator.currentPhysFootprintMiB)MiB")
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(PinePocketTheme.secondaryText)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
 
             HStack(spacing: 8) {
                 Button("Xả KV-cache") {
@@ -184,7 +196,10 @@ struct ModelsResourcesView: View {
                             .disabled(brainEngine.isLoadingModel)
 
                             Button("SHA-256") {
-                                Task { await modelService.verifySHA256(for: model, appState: appState) }
+                                Task {
+                                    await modelService.verifySHA256(for: model, appState: appState)
+                                    brainEngine.syncLoadedSHA256(from: modelService)
+                                }
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.mini)
@@ -223,15 +238,15 @@ struct ModelsResourcesView: View {
 
             Picker("Backend", selection: $brainEngine.backend) {
                 ForEach(InferenceBackend.allCases) { item in
-                    Text(item.labelVI).tag(item)
+                    Text(item.shortLabel).tag(item)
                 }
             }
             .pickerStyle(.segmented)
 
             Picker("Ngữ cảnh (num_ctx)", selection: $brainEngine.numCtx) {
                 Text("512").tag(512)
-                Text("1024 (mặc định)").tag(1024)
-                Text("2048").tag(2048)
+                Text("1K").tag(1024)
+                Text("2K").tag(2048)
             }
             .pickerStyle(.segmented)
             .monospacedDigit()

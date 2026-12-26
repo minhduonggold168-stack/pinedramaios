@@ -46,18 +46,21 @@ struct BrainView: View {
                             withAnimation { proxy.scrollTo(lastID, anchor: .bottom) }
                         }
                     }
+                    .safeAreaInset(edge: .bottom, spacing: 0) {
+                        VStack(spacing: 0) {
+                            if let err = engine.lastError {
+                                Text(err)
+                                    .font(.caption2)
+                                    .foregroundStyle(PinePocketTheme.statusWarn)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 4)
+                                    .background(PinePocketTheme.canvas)
+                            }
+                            composerBar
+                        }
+                    }
                 }
-
-                if let err = engine.lastError {
-                    Text(err)
-                        .font(.caption2)
-                        .foregroundStyle(PinePocketTheme.statusWarn)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 12)
-                        .padding(.bottom, 4)
-                }
-
-                composerBar
             }
             .background(PinePocketTheme.canvas)
             .navigationTitle("PinePocket Brain")
@@ -73,16 +76,21 @@ struct BrainView: View {
                     }
                 }
                 ToolbarItemGroup(placement: .keyboard) {
-                    Spacer()
-                    Button("Ẩn phím") {
-                        dismissKeyboard()
+                    if isInputFocused {
+                        Button {
+                            dismissKeyboard()
+                        } label: {
+                            Label("Ẩn phím", systemImage: "keyboard.chevron.compact.down")
+                                .font(.caption.weight(.semibold))
+                        }
+                        Spacer()
                     }
-                    .font(.subheadline.weight(.semibold))
                 }
             }
             .onAppear {
                 engine.bind(appState: appState)
                 engine.syncDefaultModel(from: modelService, autoLoad: false)
+                appState.memoryArbitrator.refreshFootprint()
             }
             .onChange(of: appState.selectedTab) { _, _ in
                 dismissKeyboard()
@@ -103,33 +111,50 @@ struct BrainView: View {
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }
 
+    private func shortCtxLabel(_ ctx: Int) -> String {
+        switch ctx {
+        case 512: return "512"
+        case 1024: return "1K"
+        case 2048: return "2K"
+        default: return "\(ctx)"
+        }
+    }
+
     private var headerControlPanel: some View {
         let ramHigh = appState.memoryArbitrator.isAboveSafeWarningThreshold
         return VStack(spacing: 8) {
             Picker("Chế độ", selection: $engine.brainMode) {
                 ForEach(BrainMode.allCases) { mode in
-                    Text(mode.labelVI).tag(mode)
+                    Text(mode.labelVI)
+                        .lineLimit(1)
+                        .tag(mode)
                 }
             }
             .pickerStyle(.segmented)
 
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 StatusBadge(
-                    text: engine.modelLoaded ? "\(engine.backend.shortLabel) · \(engine.numCtx)" : "Chưa nạp",
+                    text: engine.modelLoaded ? "\(engine.backend.shortLabel) · \(shortCtxLabel(engine.numCtx))" : "Chưa nạp",
                     color: engine.modelLoaded ? PinePocketTheme.statusOK : PinePocketTheme.statusWarn
                 )
                 .monospacedDigit()
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
 
                 StatusBadge(
                     text: appState.threatProfile.labelVI,
                     color: appState.threatProfile == .airGapped ? PinePocketTheme.statusWarn : PinePocketTheme.accent
                 )
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
 
-                Spacer()
+                Spacer(minLength: 4)
 
                 Text("\(appState.memoryArbitrator.currentRSSMiB) MiB")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(ramHigh ? PinePocketTheme.statusWarn : PinePocketTheme.secondaryText)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
 
             if engine.isLoadingModel {
@@ -143,13 +168,15 @@ struct BrainView: View {
                     Spacer()
                 }
             } else {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     Button {
                         dismissKeyboard()
                         engine.loadSelectedModel()
                     } label: {
                         Text(engine.modelLoaded ? "Nạp lại" : "Nạp model AI")
                             .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
@@ -160,29 +187,35 @@ struct BrainView: View {
                     } label: {
                         Text("Dỡ model")
                             .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .disabled(!engine.modelLoaded)
 
-                    Spacer()
+                    Spacer(minLength: 2)
 
                     Picker("Backend", selection: $engine.backend) {
                         ForEach(InferenceBackend.allCases) { item in
-                            Text(item.shortLabel).tag(item)
+                            Text(item.shortLabel)
+                                .lineLimit(1)
+                                .tag(item)
                         }
                     }
                     .pickerStyle(.menu)
                     .controlSize(.mini)
+                    .fixedSize(horizontal: true, vertical: false)
 
                     Picker("ctx", selection: $engine.numCtx) {
                         Text("512").tag(512)
-                        Text("1024").tag(1024)
-                        Text("2048").tag(2048)
+                        Text("1K").tag(1024)
+                        Text("2K").tag(2048)
                     }
                     .pickerStyle(.menu)
                     .controlSize(.mini)
                     .monospacedDigit()
+                    .fixedSize(horizontal: true, vertical: false)
                 }
             }
         }
@@ -252,10 +285,27 @@ struct BrainView: View {
         .technicalCard()
     }
 
+    private func renderedMessageText(_ msg: BrainMessage) -> Text {
+        if msg.jsonPayload != nil {
+            return Text(msg.text)
+                .font(.caption.monospaced())
+        }
+        if msg.role == "assistant",
+           let attributed = try? AttributedString(
+               markdown: msg.text,
+               options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+           ) {
+            return Text(attributed)
+                .font(.subheadline)
+        }
+        return Text(msg.text)
+            .font(.subheadline)
+    }
+
     private func messageRow(_ msg: BrainMessage) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text(msg.role == "user" ? "Bạn" : (msg.role == "assistant" ? "Gemma 3 1B" : "Hệ thống"))
+                Text(msg.role == "user" ? "Bạn" : (msg.role == "assistant" ? "PinePocket AI" : "Hệ thống"))
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(msg.role == "user" ? PinePocketTheme.accent : PinePocketTheme.secondaryText)
                 Spacer()
@@ -263,11 +313,11 @@ struct BrainView: View {
                     Text(val)
                         .font(.system(size: 10))
                         .foregroundStyle(msg.verifiedByReceipt ? PinePocketTheme.statusOK : PinePocketTheme.secondaryText)
+                        .lineLimit(1)
                 }
             }
 
-            Text(msg.text)
-                .font(.subheadline)
+            renderedMessageText(msg)
                 .foregroundStyle(PinePocketTheme.primaryText)
                 .textSelection(.enabled)
 

@@ -3,6 +3,7 @@
 #import <os/lock.h>
 #include <atomic>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #if __has_include("llama.h")
@@ -12,11 +13,38 @@
 #define PINE_HAS_LLAMA_CPP 0
 #endif
 
+#if PINE_HAS_LLAMA_CPP
+template <typename Fn>
+static llama_sampler *PineCreatePenaltySampler(Fn fn, int32_t nVocab, int32_t lastN, float repeatPenalty) {
+    if constexpr (std::is_invocable_v<Fn, int32_t, int32_t, float, float, float>) {
+        return fn(nVocab, lastN, repeatPenalty, 0.0f, 0.0f);
+    } else if constexpr (std::is_invocable_v<Fn, int32_t, float, float, float>) {
+        (void)nVocab;
+        return fn(lastN, repeatPenalty, 0.0f, 0.0f);
+    } else {
+        (void)fn;
+        (void)nVocab;
+        (void)lastN;
+        (void)repeatPenalty;
+        return nullptr;
+    }
+}
+#endif
+
+struct PineGeneratingGuard {
+    std::atomic<bool> *flag;
+    ~PineGeneratingGuard() {
+        if (flag) {
+            flag->store(false);
+        }
+    }
+};
+
 static NSArray<NSString *> *PineStopSequences(void) {
     static NSArray<NSString *> *stops = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        stops = @[@"<end_of_turn>", @"<eos>", @"</s>", @"<start_of_turn>"];
+        stops = @[@"<end_of_turn>", @"<eos>", @"</s>", @"<start_of_turn>", @"<|im_end|>", @"<|endoftext|>"];
     });
     return stops;
 }
@@ -51,6 +79,7 @@ static BOOL PineTruncateAtStopSequence(NSMutableString *output) {
 #endif
 }
 @property (nonatomic, readwrite, copy, nullable) NSString *loadedModelPath;
+@property (nonatomic, readwrite, copy) NSString *activeChatTemplateName;
 @property (nonatomic, readwrite) NSInteger activeContextSize;
 @end
 
@@ -74,6 +103,7 @@ static BOOL PineTruncateAtStopSequence(NSMutableString *output) {
         _atomicModelLoaded.store(false);
         _atomicKVCacheActive.store(false);
         _atomicGenerating.store(false);
+        _activeChatTemplateName = @"gemma";
         dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
             DISPATCH_QUEUE_SERIAL,
             QOS_CLASS_USER_INITIATED,
@@ -148,6 +178,7 @@ static BOOL PineTruncateAtStopSequence(NSMutableString *output) {
     _ctx = nullptr;
     _model = nullptr;
     self.loadedModelPath = nil;
+    self.activeChatTemplateName = @"gemma";
     self.activeContextSize = 0;
     os_unfair_lock_unlock(&_stateLock);
 
@@ -201,6 +232,15 @@ static BOOL PineTruncateAtStopSequence(NSMutableString *output) {
             return;
         }
 
+        NSString *detectedTemplate = @"gemma";
+        const char *metaTpl = llama_model_chat_template(loadedModel, nullptr);
+        if (metaTpl) {
+            NSString *tplStr = [NSString stringWithUTF8String:metaTpl];
+            if (tplStr && [tplStr containsString:@"<|im_start|>"]) {
+                detectedTemplate = @"chatml";
+            }
+        }
+
         int32_t safeCtx = (int32_t)MAX(512, MIN(4096, contextSize));
         int32_t safeThreads = (int32_t)MAX(1, MIN(6, threads));
 
@@ -227,6 +267,7 @@ static BOOL PineTruncateAtStopSequence(NSMutableString *output) {
         self->_model = loadedModel;
         self->_ctx = ctx;
         self.loadedModelPath = pathCopy;
+        self.activeChatTemplateName = detectedTemplate;
         self.activeContextSize = safeCtx;
         os_unfair_lock_unlock(&self->_stateLock);
 
@@ -251,6 +292,7 @@ static BOOL PineTruncateAtStopSequence(NSMutableString *output) {
           systemPrompt:(NSString *)systemPrompt
              maxTokens:(NSInteger)maxTokens
            temperature:(float)temperature
+         repeatPenalty:(float)repeatPenalty
     stopOnBalancedJSON:(BOOL)stopOnBalancedJSON
                onToken:(PineLlamaTokenCallback)onToken
             completion:(void (^)(NSString *fullText, BOOL cancelled, NSError * _Nullable error))completion {
@@ -260,16 +302,17 @@ static BOOL PineTruncateAtStopSequence(NSMutableString *output) {
 
     dispatch_async(_inferenceQueue, ^{
         self->_atomicGenerating.store(true);
+        PineGeneratingGuard generatingGuard{ &self->_atomicGenerating };
 #if PINE_HAS_LLAMA_CPP
         os_unfair_lock_lock(&self->_stateLock);
         llama_model *model = self->_model;
         llama_context *ctx = self->_ctx;
         NSInteger activeCtx = self.activeContextSize;
+        NSString *tplName = self.activeChatTemplateName ?: @"gemma";
         os_unfair_lock_unlock(&self->_stateLock);
 
         if (!model || !ctx || activeCtx <= 0) {
-            self->_atomicGenerating.store(false);
-            NSError *err = [self makeErrorWithCode:400 message:@"Mô hình Gemma 3 1B chưa được nạp."];
+            NSError *err = [self makeErrorWithCode:400 message:@"Mô hình AI chưa được nạp."];
             dispatch_async(dispatch_get_main_queue(), ^{
                 completion(@"", NO, err);
             });
@@ -280,7 +323,6 @@ static BOOL PineTruncateAtStopSequence(NSMutableString *output) {
 
         const llama_vocab *vocab = llama_model_get_vocab(model);
         if (!vocab) {
-            self->_atomicGenerating.store(false);
             NSError *err = [self makeErrorWithCode:502 message:@"Không lấy được bảng từ vựng GGUF."];
             dispatch_async(dispatch_get_main_queue(), ^{
                 completion(@"", NO, err);
@@ -290,19 +332,31 @@ static BOOL PineTruncateAtStopSequence(NSMutableString *output) {
 
         NSString *trimmedSys = [sysCopy stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         NSString *formatted;
-        if (trimmedSys.length > 0) {
-            formatted = [NSString stringWithFormat:
-                @"<start_of_turn>user\n%@\n\n%@<end_of_turn>\n<start_of_turn>model\n",
-                trimmedSys, promptCopy];
+        if ([tplName isEqualToString:@"chatml"]) {
+            if (trimmedSys.length > 0) {
+                formatted = [NSString stringWithFormat:
+                    @"<|im_start|>system\n%@<|im_end|>\n<|im_start|>user\n%@<|im_end|>\n<|im_start|>assistant\n",
+                    trimmedSys, promptCopy];
+            } else {
+                formatted = [NSString stringWithFormat:
+                    @"<|im_start|>user\n%@<|im_end|>\n<|im_start|>assistant\n",
+                    promptCopy];
+            }
         } else {
-            formatted = [NSString stringWithFormat:
-                @"<start_of_turn>user\n%@<end_of_turn>\n<start_of_turn>model\n",
-                promptCopy];
+            // Gemma templates do not have a separate system role; merge system instructions into user turn.
+            if (trimmedSys.length > 0) {
+                formatted = [NSString stringWithFormat:
+                    @"<start_of_turn>user\n%@\n\n%@<end_of_turn>\n<start_of_turn>model\n",
+                    trimmedSys, promptCopy];
+            } else {
+                formatted = [NSString stringWithFormat:
+                    @"<start_of_turn>user\n%@<end_of_turn>\n<start_of_turn>model\n",
+                    promptCopy];
+            }
         }
 
         const char *utf8Raw = [formatted UTF8String];
         if (!utf8Raw) {
-            self->_atomicGenerating.store(false);
             NSError *err = [self makeErrorWithCode:400 message:@"Không mã hóa được prompt UTF-8."];
             dispatch_async(dispatch_get_main_queue(), ^{
                 completion(@"", NO, err);
@@ -323,7 +377,6 @@ static BOOL PineTruncateAtStopSequence(NSMutableString *output) {
             true
         );
         if (nTokens < 0) {
-            self->_atomicGenerating.store(false);
             NSError *err = [self makeErrorWithCode:413 message:@"Prompt vượt quá ngân sách num_ctx."];
             dispatch_async(dispatch_get_main_queue(), ^{
                 completion(@"", NO, err);
@@ -333,7 +386,6 @@ static BOOL PineTruncateAtStopSequence(NSMutableString *output) {
         tokens.resize(nTokens);
 
         if (self->_cancelRequested.load()) {
-            self->_atomicGenerating.store(false);
             dispatch_async(dispatch_get_main_queue(), ^{
                 completion(@"", YES, nil);
             });
@@ -342,7 +394,6 @@ static BOOL PineTruncateAtStopSequence(NSMutableString *output) {
 
         llama_batch batch = llama_batch_get_one(tokens.data(), (int32_t)tokens.size());
         if (llama_decode(ctx, batch) != 0) {
-            self->_atomicGenerating.store(false);
             NSError *err = [self makeErrorWithCode:504 message:@"llama_decode thất bại trên prompt."];
             dispatch_async(dispatch_get_main_queue(), ^{
                 completion(@"", NO, err);
@@ -353,9 +404,22 @@ static BOOL PineTruncateAtStopSequence(NSMutableString *output) {
         self->_atomicKVCacheActive.store(true);
 
         float safeTemp = MAX(0.05f, MIN(1.5f, temperature));
+        float safeRepeat = MAX(1.0f, MIN(1.5f, repeatPenalty));
         llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
         llama_sampler *genSampler = llama_sampler_chain_init(sparams);
+        llama_sampler_chain_add(genSampler, llama_sampler_init_top_k(40));
         llama_sampler_chain_add(genSampler, llama_sampler_init_top_p(0.9f, 1));
+        if (safeRepeat > 1.001f) {
+            llama_sampler *penaltySampler = PineCreatePenaltySampler(
+                &llama_sampler_init_penalties,
+                llama_vocab_n_tokens(vocab),
+                64,
+                safeRepeat
+            );
+            if (penaltySampler) {
+                llama_sampler_chain_add(genSampler, penaltySampler);
+            }
+        }
         llama_sampler_chain_add(genSampler, llama_sampler_init_temp(safeTemp));
         llama_sampler_chain_add(genSampler, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
 
@@ -460,13 +524,13 @@ static BOOL PineTruncateAtStopSequence(NSMutableString *output) {
 
         PineTruncateAtStopSequence(output);
         NSString *finalText = [output stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        self->_atomicGenerating.store(false);
+        (void)generatingGuard;
 
         dispatch_async(dispatch_get_main_queue(), ^{
             completion(finalText, cancelled, nil);
         });
 #else
-        self->_atomicGenerating.store(false);
+        (void)generatingGuard;
         NSError *err = [self makeErrorWithCode:503 message:@"Bản build chưa liên kết llama.cpp Metal iOS."];
         dispatch_async(dispatch_get_main_queue(), ^{
             completion(@"", NO, err);

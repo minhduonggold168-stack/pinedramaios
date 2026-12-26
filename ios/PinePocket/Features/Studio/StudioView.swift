@@ -11,6 +11,7 @@ struct StudioView: View {
     @State private var selectedPreset: Studio3DPreset = .voxelDay
     @State private var clayMode = false
     @State private var wireframe = false
+    @State private var show3DViewport = true
 
     @State private var selectedVideoItem: PhotosPickerItem?
     @State private var sourceVideoURL: URL?
@@ -27,17 +28,36 @@ struct StudioView: View {
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
+            VStack(spacing: 0) {
+                if show3DViewport {
                     viewport3DCard
-                    presetPickerRow
-                    videoNLERow
+                        .padding(.horizontal, 12)
+                        .padding(.top, 10)
+                        .padding(.bottom, 6)
                 }
-                .padding(12)
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        presetPickerRow
+                        videoNLERow
+                        schemaNoteCard
+                    }
+                    .padding(12)
+                }
             }
             .background(PinePocketTheme.canvas)
             .navigationTitle("Studio 3D & Video")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(show3DViewport ? "Thu gọn 3D" : "Hiện 3D") {
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            show3DViewport.toggle()
+                        }
+                    }
+                    .font(.caption.weight(.semibold))
+                }
+            }
             .onAppear {
                 appState.memoryArbitrator.arbitrate(activeTask: "studio_3d", openWebTabs: 1)
                 if appState.memoryArbitrator.recommendedClayMode {
@@ -58,34 +78,40 @@ struct StudioView: View {
         VStack(alignment: .leading, spacing: 8) {
             ZStack(alignment: .topLeading) {
                 SceneKitPreview(preset: selectedPreset, clayMode: clayMode, wireframe: wireframe, isActive: isActive)
-                    .frame(height: 240)
+                    .frame(height: 196)
                     .clipShape(RoundedRectangle(cornerRadius: 10))
 
                 if let mandatoryLabel = selectedPreset.mandatoryBanner {
                     Text(mandatoryLabel)
-                        .font(.system(size: 11, weight: .bold).monospaced())
+                        .font(.system(size: 10, weight: .bold).monospaced())
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
                         .background(Color.black.opacity(0.76), in: RoundedRectangle(cornerRadius: 6))
                         .overlay(RoundedRectangle(cornerRadius: 6).stroke(PinePocketTheme.statusWarn, lineWidth: 0.9))
-                        .padding(10)
+                        .padding(8)
                 }
             }
 
-            HStack(spacing: 12) {
+            HStack(spacing: 8) {
                 Toggle("Clay nhẹ", isOn: $clayMode)
                     .font(.caption)
                     .toggleStyle(.button)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                 Toggle("Khung dây", isOn: $wireframe)
                     .font(.caption)
                     .toggleStyle(.button)
-                Spacer()
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 4)
                 Button("Ghi Receipt 3D") {
                     validateAndRecord3DReceipt()
                 }
                 .font(.caption.weight(.medium))
                 .buttonStyle(.bordered)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
             }
         }
         .technicalCard()
@@ -104,8 +130,10 @@ struct StudioView: View {
                         } label: {
                             Text(preset.titleVI)
                                 .font(.caption.weight(.medium))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 7)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
                                 .foregroundStyle(selectedPreset == preset ? .white : PinePocketTheme.secondaryText)
                                 .background(
                                     selectedPreset == preset ? PinePocketTheme.accent : PinePocketTheme.surfaceElevated,
@@ -114,7 +142,21 @@ struct StudioView: View {
                         }
                     }
                 }
+                .padding(.horizontal, 2)
+                .padding(.trailing, 16)
             }
+        }
+        .technicalCard()
+    }
+
+    private var schemaNoteCard: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Khóa JSON được nút \"Áp JSON sang tab đích\" đọc:")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(PinePocketTheme.secondaryText)
+            Text("preset · label · aspect · resolution · trim_s · audio.target_lufs · subtitle · strip_metadata · clay_mode")
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(PinePocketTheme.tertiaryText)
         }
         .technicalCard()
     }
@@ -214,9 +256,16 @@ struct StudioView: View {
         if let a = VideoExportAspect(rawValue: cmd.aspect) {
             aspect = a
         }
+        if ["720p", "1080p", "4k"].contains(cmd.resolution.lowercased()) {
+            exportResolution = cmd.resolution.lowercased()
+        }
         trimStart = cmd.trimStart
-        trimEnd = cmd.trimEnd
+        trimEnd = max(cmd.trimStart + 1, cmd.trimEnd)
         targetLUFS = cmd.targetLUFS
+        if !cmd.subtitle.isEmpty {
+            subtitleText = cmd.subtitle
+        }
+        stripMetadataOnExport = cmd.stripMetadata
         clayMode = cmd.clayMode
     }
 
