@@ -88,15 +88,13 @@ final class LocalBrainEngine: ObservableObject {
 
     func loadModel(at url: URL, isBuiltIn: Bool = false, cachedSha256: String? = nil) -> Bool {
         appState?.memoryArbitrator.arbitrate(activeTask: "local_ai", openWebTabs: 1)
-        var err: NSError?
-        let ok = PineLlamaBridge.shared().loadModel(
-            atPath: url.path,
-            contextSize: numCtx,
-            threads: threads,
-            gpuLayers: gpuLayers,
-            error: &err
-        )
-        if ok {
+        do {
+            try PineLlamaBridge.shared().loadModel(
+                atPath: url.path,
+                contextSize: numCtx,
+                threads: threads,
+                gpuLayers: gpuLayers
+            )
             modelLoaded = true
             selectedModelURL = url
             selectedModelIsBuiltIn = isBuiltIn
@@ -112,9 +110,9 @@ final class LocalBrainEngine: ObservableObject {
                 summary: "Đã nạp mô hình \(url.lastPathComponent) (\(modeLabel), num_ctx=\(numCtx))."
             )
             return true
-        } else {
+        } catch {
             modelLoaded = false
-            lastError = err?.localizedDescription ?? "Không thể nạp mô hình."
+            lastError = error.localizedDescription
             return false
         }
     }
@@ -199,32 +197,36 @@ final class LocalBrainEngine: ObservableObject {
             maxTokens: 320,
             temperature: 0.2,
             onToken: { [weak self] chunk in
-                guard let self, self.messages.indices.contains(assistantIdx) else { return }
-                self.messages[assistantIdx].text += chunk
+                Task { @MainActor [weak self] in
+                    guard let self, self.messages.indices.contains(assistantIdx) else { return }
+                    self.messages[assistantIdx].text += chunk
+                }
             },
             completion: { [weak self] fullText, cancelled, error in
-                guard let self, self.messages.indices.contains(assistantIdx) else { return }
-                self.isGenerating = false
-                let elapsedMs = Int64(Date().timeIntervalSince(startedAt) * 1000)
+                Task { @MainActor [weak self] in
+                    guard let self, self.messages.indices.contains(assistantIdx) else { return }
+                    self.isGenerating = false
+                    let elapsedMs = Int64(Date().timeIntervalSince(startedAt) * 1000)
 
-                if let error {
-                    self.lastError = error.localizedDescription
-                    self.messages[assistantIdx].text = "Lỗi suy luận: \(error.localizedDescription)"
-                    return
+                    if let error {
+                        self.lastError = error.localizedDescription
+                        self.messages[assistantIdx].text = "Lỗi suy luận: \(error.localizedDescription)"
+                        return
+                    }
+
+                    let finalReply = fullText.isEmpty ? self.messages[assistantIdx].text : fullText
+                    // Second-layer output Sandbox Guard check.
+                    if !finalReply.lowercased().contains("[blocked]"),
+                       let outGuard = try? self.core.guardCheck(finalReply),
+                       outGuard.blocked {
+                        self.messages[assistantIdx].text = "[BLOCKED] Đầu ra bị lớp bảo vệ chặn: \(outGuard.reason)"
+                        self.messages[assistantIdx].validationStatus = "Chặn lớp 2 (Rust Guard)"
+                        return
+                    }
+
+                    self.messages[assistantIdx].text = cancelled ? "\(finalReply)\n[Đã dừng]" : finalReply
+                    self.inspectAssistantOutput(at: assistantIdx, text: finalReply, planID: planID, durationMs: elapsedMs)
                 }
-
-                let finalReply = fullText.isEmpty ? self.messages[assistantIdx].text : fullText
-                // Second-layer output Sandbox Guard check.
-                if !finalReply.lowercased().contains("[blocked]"),
-                   let outGuard = try? self.core.guardCheck(finalReply),
-                   outGuard.blocked {
-                    self.messages[assistantIdx].text = "[BLOCKED] Đầu ra bị lớp bảo vệ chặn: \(outGuard.reason)"
-                    self.messages[assistantIdx].validationStatus = "Chặn lớp 2 (Rust Guard)"
-                    return
-                }
-
-                self.messages[assistantIdx].text = cancelled ? "\(finalReply)\n[Đã dừng]" : finalReply
-                self.inspectAssistantOutput(at: assistantIdx, text: finalReply, planID: planID, durationMs: elapsedMs)
             }
         )
     }

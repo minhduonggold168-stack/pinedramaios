@@ -36,12 +36,12 @@ struct LocalModelFile: Identifiable, Equatable {
 ///     and Receipts stay hidden in `Library/Application Support/`).
 @MainActor
 final class ModelLibraryService: ObservableObject {
-    static let expectedV2Filename = "pinepocket-v2-gemma3-1b-heretic-q4_k_m.gguf"
-    static let expectedV2Filenames = [
+    nonisolated static let expectedV2Filename = "pinepocket-v2-gemma3-1b-heretic-q4_k_m.gguf"
+    nonisolated static let expectedV2Filenames = [
         "pinepocket-v2-gemma3-1b-heretic-q4_k_m.gguf",
         "pinepocket-v2-gemma3-1b-q4_k_m.gguf"
     ]
-    static let knownV2SHA256 = "a41c1c19a7301845c199ef62a1201d9c8e3e679e48440c405fbd931d962e5440"
+    nonisolated static let knownV2SHA256 = "a41c1c19a7301845c199ef62a1201d9c8e3e679e48440c405fbd931d962e5440"
     private static let selectedModelKey = "pinepocket.v2.selected_model_id"
 
     @Published var models: [LocalModelFile] = []
@@ -51,7 +51,7 @@ final class ModelLibraryService: ObservableObject {
 
     private let fm = FileManager.default
 
-    static func isRecognizedV2Filename(_ name: String) -> Bool {
+    nonisolated static func isRecognizedV2Filename(_ name: String) -> Bool {
         let lower = name.lowercased()
         return expectedV2Filenames.contains { $0.lowercased() == lower }
     }
