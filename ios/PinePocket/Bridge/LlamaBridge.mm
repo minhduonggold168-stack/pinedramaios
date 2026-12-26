@@ -81,8 +81,6 @@
 
     llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers = (int32_t)MAX(0, gpuLayers);
-    mparams.use_mmap = true;
-    mparams.use_mlock = false;
 
     llama_model *loadedModel = llama_model_load_from_file([path UTF8String], mparams);
     if (!loadedModel) {
