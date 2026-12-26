@@ -1,0 +1,266 @@
+name: Train PinePocket 2B on Kaggle GPU
+
+on:
+  push:
+    branches:
+      - feat/pinepocket-2b-train
+    paths:
+      - "training_2b/**"
+      - ".github/workflows/train-pinepocket-2b-kaggle.yml"
+    tags:
+      - "train-2b-*"
+      - "fetch-2b-*"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Execution mode"
+        required: true
+        default: "validate_only"
+        type: choice
+        options:
+          - validate_only
+          - push_only
+          - push_and_wait
+          - fetch_results
+      base_model:
+        description: "Base Hugging Face model ID"
+        required: false
+        default: "google/gemma-2-2b-it"
+        type: string
+      export_compact_quant:
+        description: "Also export Q3_K_M GGUF alongside Q4_K_M"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate dataset, scripts & secrets hygiene
+    runs-on: ubuntu-latest
+    outputs:
+      resolved_mode: ${{ steps.resolve.outputs.mode }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Resolve workflow mode
+        id: resolve
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            MODE="${{ inputs.mode }}"
+          elif [[ "$GITHUB_REF" == refs/tags/train-2b-* ]]; then
+            MODE="push_and_wait"
+          elif [[ "$GITHUB_REF" == refs/tags/fetch-2b-* ]]; then
+            MODE="fetch_results"
+          else
+            MODE="validate_only"
+          fi
+          echo "mode=$MODE" >> "$GITHUB_OUTPUT"
+          echo "Resolved mode: $MODE"
+
+      - name: Syntax check & validate dataset against schema_contract.json
+        run: |
+          set -euo pipefail
+          python3 -m py_compile training_2b/prepare_dataset.py training_2b/train_kaggle.py
+          python3 training_2b/prepare_dataset.py --check
+          python3 - <<'PY'
+          import json, pathlib
+          for name in ("schema_contract.json", "kernel-metadata.json", "PinePocket_2B_Colab.ipynb"):
+              p = pathlib.Path("training_2b") / name
+              data = json.loads(p.read_text(encoding="utf-8"))
+              assert isinstance(data, dict), f"Invalid JSON object in {p}"
+              print(f"OK JSON: {p}")
+          PY
+
+      - name: Scan for leaked secrets or forbidden heavy binaries
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re, subprocess, sys
+
+          tracked = subprocess.check_output(["git", "ls-files"]).decode("utf-8").splitlines()
+          bad_files = [
+              f for f in tracked
+              if f.lower().endswith((".gguf", ".ipa", ".zip"))
+              or f.endswith(("kaggle.json", "access_token", ".env"))
+          ]
+          if bad_files:
+              print("ERROR: Forbidden tracked files:", bad_files)
+              sys.exit(1)
+
+          patterns = [
+              re.compile(r"KGAT_[A-Za-z0-9_]{12,}"),
+              re.compile(r"hf_[A-Za-z0-9]{15,}"),
+              re.compile(r"ghp_[A-Za-z0-9]{20,}"),
+              re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+          ]
+          hits = []
+          for f in tracked:
+              if f.startswith("training_2b/") or f == ".github/workflows/train-pinepocket-2b-kaggle.yml":
+                  try:
+                      txt = open(f, "r", encoding="utf-8").read()
+                  except Exception:
+                      continue
+                  for pat in patterns:
+                      if pat.search(txt):
+                          hits.append(f)
+                          break
+          if hits:
+              print("ERROR: Secret pattern detected in:", hits)
+              sys.exit(1)
+          print("OK: Zero leaked tokens and zero forbidden binaries in tracked files.")
+          PY
+
+  kaggle:
+    name: Run / Monitor Kaggle GPU Kernel
+    needs: validate
+    if: needs.validate.outputs.resolved_mode != 'validate_only'
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    env:
+      MODE: ${{ needs.validate.outputs.resolved_mode }}
+      BASE_MODEL: ${{ inputs.base_model || 'google/gemma-2-2b-it' }}
+      EXPORT_COMPACT_QUANT: ${{ inputs.export_compact_quant != false && 'true' || 'false' }}
+      KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12 & install Kaggle CLI
+        run: |
+          set -euo pipefail
+          python3 -m pip install --upgrade pip kaggle
+
+      - name: Configure Kaggle credentials safely
+        run: |
+          set -euo pipefail
+          if [[ -z "${KAGGLE_USERNAME:-}" || -z "${KAGGLE_API_TOKEN:-}" ]]; then
+            echo "::error::Missing KAGGLE_USERNAME or KAGGLE_API_TOKEN repository secrets."
+            exit 1
+          fi
+          mkdir -p "$HOME/.kaggle"
+          chmod 700 "$HOME/.kaggle"
+          printf '%s' "$KAGGLE_API_TOKEN" > "$HOME/.kaggle/access_token"
+          chmod 600 "$HOME/.kaggle/access_token"
+
+          STAGE="$RUNNER_TEMP/kaggle_stage"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          cp training_2b/train_kaggle.py "$STAGE/"
+          cp training_2b/schema_contract.json "$STAGE/"
+          cp training_2b/train_pinepocket_2b.jsonl "$STAGE/"
+          cp training_2b/eval_regressions.jsonl "$STAGE/"
+          python3 - "$STAGE" <<'PY'
+          import json, os, pathlib, sys
+          stage = pathlib.Path(sys.argv[1])
+          meta = json.loads(pathlib.Path("training_2b/kernel-metadata.json").read_text(encoding="utf-8"))
+          meta["id"] = f"{os.environ['KAGGLE_USERNAME']}/pinepocket-2b-train"
+          (stage / "kernel-metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+          print("Kernel ID configured:", meta["id"])
+          PY
+
+      - name: Push Kaggle kernel
+        if: env.MODE == 'push_only' || env.MODE == 'push_and_wait'
+        run: |
+          set -euo pipefail
+          STAGE="$RUNNER_TEMP/kaggle_stage"
+          # Inject non-secret runtime defaults cleanly at top of staged script copy.
+          python3 - "$STAGE/train_kaggle.py" <<'PY'
+          import os, pathlib, sys
+          p = pathlib.Path(sys.argv[1])
+          body = p.read_text(encoding="utf-8")
+          header = (
+              "import os\n"
+              f"os.environ.setdefault('BASE_MODEL', {os.environ['BASE_MODEL']!r})\n"
+              f"os.environ.setdefault('EXPORT_COMPACT_QUANT', {os.environ['EXPORT_COMPACT_QUANT']!r})\n"
+          )
+          p.write_text(header + body, encoding="utf-8")
+          PY
+
+          PUSH_ARGS=(-p "$STAGE")
+          if kaggle kernels push --help 2>&1 | grep -q -- "--accelerator"; then
+            PUSH_ARGS+=(--accelerator NvidiaTeslaT4)
+          fi
+          kaggle kernels push "${PUSH_ARGS[@]}"
+
+      - name: Poll Kaggle kernel until complete (max ~50 min)
+        if: env.MODE == 'push_and_wait'
+        run: |
+          set -euo pipefail
+          KERNEL_ID="${KAGGLE_USERNAME}/pinepocket-2b-train"
+          for i in $(seq 1 25); do
+            STATUS_OUT="$(kaggle kernels status "$KERNEL_ID" 2>&1 || true)"
+            echo "[poll $i/25] $STATUS_OUT"
+            if echo "$STATUS_OUT" | grep -qiE "complete|error|cancel"; then
+              echo "$STATUS_OUT" > "$RUNNER_TEMP/kaggle_final_status.txt"
+              break
+            fi
+            sleep 120
+          done
+
+      - name: Fetch lightweight Kaggle kernel outputs
+        if: env.MODE == 'push_and_wait' || env.MODE == 'fetch_results'
+        run: |
+          set -euo pipefail
+          KERNEL_ID="${KAGGLE_USERNAME}/pinepocket-2b-train"
+          OUT_DIR="$RUNNER_TEMP/kaggle_output"
+          LIGHT_DIR="$RUNNER_TEMP/kaggle_light_artifacts"
+          mkdir -p "$OUT_DIR" "$LIGHT_DIR"
+          kaggle kernels output "$KERNEL_ID" -p "$OUT_DIR" || true
+
+          find "$OUT_DIR" -type f ! -name "*.gguf" ! -name "*.safetensors" ! -name "*.bin" -exec cp {} "$LIGHT_DIR/" \;
+          ls -lh "$LIGHT_DIR" || true
+
+          {
+            echo "## PinePocket 2B Kaggle Run Summary"
+            echo ""
+            echo "- **Kernel:** \`$KERNEL_ID\`"
+            echo "- **Base model:** \`$BASE_MODEL\`"
+            echo "- **Compact quant (Q3_K_M):** \`$EXPORT_COMPACT_QUANT\`"
+            if [[ -f "$RUNNER_TEMP/kaggle_final_status.txt" ]]; then
+              echo "- **Status:** \`$(cat "$RUNNER_TEMP/kaggle_final_status.txt" | tr '\n' ' ')\`"
+            fi
+            python3 - "$LIGHT_DIR" <<'PY'
+          import json, pathlib, sys
+          d = pathlib.Path(sys.argv[1])
+          sha_file = d / "gguf_sha256.txt"
+          if sha_file.is_file():
+              print("\n### GGUF SHA-256 & Sizes\n```text")
+              print(sha_file.read_text(encoding="utf-8").strip())
+              print("```")
+          hf_file = d / "hf_upload_summary.json"
+          if hf_file.is_file():
+              hf = json.loads(hf_file.read_text(encoding="utf-8"))
+              print(f"\n### Hugging Face Repo\n- {hf.get('repo_url', hf.get('repo_id', 'n/a'))}")
+          rep_file = d / "eval_regressions_report.json"
+          if rep_file.is_file():
+              rep = json.loads(rep_file.read_text(encoding="utf-8"))
+              print(f"\n### Regression Eval (8 prompts) — {rep.get('passed', 0)}/{rep.get('total', 8)} PASS")
+              print("| # | Mode | Prompt | Result | Note |")
+              print("|---|------|--------|--------|------|")
+              for row in rep.get("results", []):
+                  mark = "PASS" if row.get("pass") else "FAIL"
+                  prompt = str(row.get("prompt", "")).replace("|", "/")
+                  note = str(row.get("reason", "")).replace("|", "/")
+                  print(f"| {row.get('id')} | {row.get('mode')} | {prompt} | **{mark}** | {note} |")
+          PY
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload lightweight evaluation artifacts (exclude .gguf)
+        if: env.MODE == 'push_and_wait' || env.MODE == 'fetch_results'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pinepocket-2b-kaggle-report
+          if-no-files-found: warn
+          path: |
+            ${{ runner.temp }}/kaggle_light_artifacts/*

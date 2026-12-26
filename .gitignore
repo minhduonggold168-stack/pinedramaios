@@ -44,6 +44,13 @@ pineplay-rust/bin/
 pineplay-rust/target/
 pineplay-rust/apps/pineplay-tauri/node_modules/
 *.gguf
+*.zip
+kaggle.json
+**/kaggle.json
+access_token
+**/access_token
+training_2b/work/
+training_2b/outputs/
 *.db
 *.db-wal
 *.db-shm
