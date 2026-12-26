@@ -1,0 +1,4 @@
+module PinePocketCore {
+    header "pinepocket_core.h"
+    export *
+}

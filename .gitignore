@@ -36,3 +36,17 @@ scripts/pinevault.local.ps1
 # Local IDE
 .vscode/
 .idea/
+
+# Rust & PinePocket v2
+target/
+crates/*/target/
+pineplay-rust/bin/
+pineplay-rust/target/
+pineplay-rust/apps/pineplay-tauri/node_modules/
+*.gguf
+*.db
+*.db-wal
+*.db-shm
+ios/PinePocket/Vendor/lib/
+ios/PinePocket/Vendor/include/
+ios/PinePocket/Vendor/llama.cpp/

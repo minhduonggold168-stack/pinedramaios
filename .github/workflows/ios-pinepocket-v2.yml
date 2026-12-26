@@ -1,0 +1,166 @@
+name: Build PinePocket v2 iOS (Unsigned IPA for ESign)
+
+on:
+  push:
+    branches: [feat/ios-pinepocket-v2]
+    paths:
+      - "crates/pinepocket-core/**"
+      - "ios/PinePocket/**"
+      - ".github/workflows/ios-pinepocket-v2.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-pinepocket-v2-ios:
+    runs-on: macos-latest
+    env:
+      IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen & CMake
+        run: brew install xcodegen cmake
+
+      - name: Setup Rust toolchain (host + aarch64-apple-ios)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Run pinepocket-core test suite
+        run: cargo test --manifest-path crates/pinepocket-core/Cargo.toml -- --nocapture
+
+      - name: Cross-compile libpinepocket_core.a (aarch64-apple-ios)
+        run: |
+          export SDKROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
+          export IPHONEOS_DEPLOYMENT_TARGET="17.0"
+          cargo build \
+            --manifest-path crates/pinepocket-core/Cargo.toml \
+            --release \
+            --target aarch64-apple-ios
+          mkdir -p ios/PinePocket/Vendor/lib ios/PinePocket/Vendor/include
+          cp crates/pinepocket-core/target/aarch64-apple-ios/release/libpinepocket_core.a \
+             ios/PinePocket/Vendor/lib/libpinepocket_core.a
+          cp crates/pinepocket-core/include/pinepocket_core.h \
+             ios/PinePocket/Vendor/include/pinepocket_core.h
+          lipo -info ios/PinePocket/Vendor/lib/libpinepocket_core.a
+
+      - name: Build llama.cpp static Metal library for iOS (arm64)
+        run: |
+          set -euo pipefail
+          LLAMA_DIR="$RUNNER_TEMP/llama.cpp"
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git "$LLAMA_DIR"
+          cmake -S "$LLAMA_DIR" -B "$LLAMA_DIR/build-ios" \
+            -G Xcode \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DGGML_METAL=ON \
+            -DGGML_METAL_EMBED_LIBRARY=ON \
+            -DGGML_ACCELERATE=ON \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_TOOLS=OFF \
+            -DLLAMA_CURL=OFF
+          cmake --build "$LLAMA_DIR/build-ios" --config Release --target llama -- -sdk iphoneos CODE_SIGNING_ALLOWED=NO
+
+          LIBS=()
+          while IFS= read -r lib; do
+            LIBS+=("$lib")
+          done < <(find "$LLAMA_DIR/build-ios" -name "*.a" -path "*/Release-iphoneos/*" | sort)
+          if [ "${#LIBS[@]}" -eq 0 ]; then
+            echo "::error::No llama.cpp static libraries found!"
+            exit 1
+          fi
+          libtool -static -o ios/PinePocket/Vendor/lib/libllama_ios.a "${LIBS[@]}"
+          cp "$LLAMA_DIR/include/llama.h" ios/PinePocket/Vendor/include/
+          if [ -d "$LLAMA_DIR/ggml/include" ]; then
+            cp -R "$LLAMA_DIR/ggml/include/"* ios/PinePocket/Vendor/include/
+          fi
+
+          # Detect exact llama.cpp memory clear API symbol exported by cloned header.
+          MEM_FLAGS="-DPINE_LLAMA_HAS_MEMORY_CLEAR=0 -DPINE_LLAMA_HAS_KV_SELF_CLEAR=0"
+          if grep -q "llama_memory_clear" "$LLAMA_DIR/include/llama.h"; then
+            MEM_FLAGS="-DPINE_LLAMA_HAS_MEMORY_CLEAR=1 -DPINE_LLAMA_HAS_KV_SELF_CLEAR=0"
+          elif grep -q "llama_kv_self_clear" "$LLAMA_DIR/include/llama.h"; then
+            MEM_FLAGS="-DPINE_LLAMA_HAS_MEMORY_CLEAR=0 -DPINE_LLAMA_HAS_KV_SELF_CLEAR=1"
+          fi
+          echo "PINE_LLAMA_CXX_FLAGS=$MEM_FLAGS" >> "$GITHUB_ENV"
+          echo "Detected llama.cpp flags: $MEM_FLAGS"
+
+      - name: Generate Xcode project
+        working-directory: ios/PinePocket
+        run: xcodegen generate
+
+      - name: Archive unsigned Release app
+        working-directory: ios/PinePocket
+        run: |
+          set -o pipefail
+          if ! xcodebuild \
+            -project PinePocket.xcodeproj \
+            -scheme PinePocket \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath "$RUNNER_TEMP/PinePocket.xcarchive" \
+            archive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_IDENTITY="" \
+            OTHER_CPLUSPLUSFLAGS='$(inherited) '"$PINE_LLAMA_CXX_FLAGS" \
+            2>&1 | tee "$RUNNER_TEMP/xcodebuild-pinepocket-v2.log"; then
+            grep -E "error:" "$RUNNER_TEMP/xcodebuild-pinepocket-v2.log" | tail -n 25 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 65
+          fi
+
+      - name: Package PinePocket-v2-unsigned.ipa and SHA256SUMS.txt
+        run: |
+          mkdir -p "$RUNNER_TEMP/ipa_stage/Payload" "$RUNNER_TEMP/output"
+          cp -R "$RUNNER_TEMP/PinePocket.xcarchive/Products/Applications/PinePocket.app" \
+                "$RUNNER_TEMP/ipa_stage/Payload/"
+          (cd "$RUNNER_TEMP/ipa_stage" && zip -r -q "$RUNNER_TEMP/output/PinePocket-v2-unsigned.ipa" Payload)
+          (cd "$RUNNER_TEMP/output" && shasum -a 256 PinePocket-v2-unsigned.ipa > SHA256SUMS.txt)
+          cat "$RUNNER_TEMP/output/SHA256SUMS.txt"
+
+      - name: Verify PinePocket-v2-unsigned.ipa payload
+        run: |
+          python3 - << 'PY'
+          import os, pathlib, plistlib, zipfile
+
+          ipa = pathlib.Path(os.environ["RUNNER_TEMP"]) / "output" / "PinePocket-v2-unsigned.ipa"
+          assert ipa.is_file(), f"Missing {ipa}"
+          with zipfile.ZipFile(ipa) as zf:
+              names = zf.namelist()
+              pl_name = "Payload/PinePocket.app/Info.plist"
+              assert pl_name in names, f"Missing {pl_name}"
+              pl = plistlib.loads(zf.read(pl_name))
+              assert pl.get("CFBundleDisplayName") == "PinePocket"
+              assert pl.get("UIFileSharingEnabled") is True
+              assert pl.get("LSSupportsOpeningDocumentsInPlace") is True
+              for perm in (
+                  "NSFaceIDUsageDescription",
+                  "NSPhotoLibraryUsageDescription",
+                  "NSPhotoLibraryAddUsageDescription",
+                  "NSLocalNetworkUsageDescription",
+              ):
+                  assert pl.get(perm), f"Missing {perm}"
+              ats = pl.get("NSAppTransportSecurity", {})
+              assert ats.get("NSAllowsArbitraryLoads") is False
+              assert ats.get("NSAllowsLocalNetworking") is True
+              assert ats.get("NSAllowsArbitraryLoadsInWebContent") is True
+              assert "Payload/PinePocket.app/Assets.car" in names
+              print(f"OK: Verified {ipa.name} ({ipa.stat().st_size} bytes)")
+          PY
+
+      - name: Upload unsigned IPA artifact for ESign
+        uses: actions/upload-artifact@v4
+        with:
+          name: pinepocket-v2-ios-ipa
+          path: |
+            ${{ runner.temp }}/output/PinePocket-v2-unsigned.ipa
+            ${{ runner.temp }}/output/SHA256SUMS.txt
