@@ -32,6 +32,8 @@ final class LocalBrainEngine: ObservableObject {
     @Published var pendingApproval: PendingApprovalItem?
     @Published var modelLoaded: Bool = false
     @Published var activeModelName: String = "Chưa nạp .gguf"
+    @Published var selectedModelURL: URL?
+    @Published var selectedModelIsBuiltIn: Bool = false
     @Published var lastBudgetStatus: BudgetCheckDTO?
     @Published var lastError: String?
     @Published var numCtx: Int = 2048
@@ -46,6 +48,7 @@ final class LocalBrainEngine: ObservableObject {
         modelLoaded = PineLlamaBridge.shared().isModelLoaded
         if let path = PineLlamaBridge.shared().loadedModelPath {
             activeModelName = (path as NSString).lastPathComponent
+            selectedModelURL = URL(fileURLWithPath: path)
         }
         appState.memoryArbitrator.onUnloadLLMModel = { [weak self] in
             self?.modelLoaded = false
@@ -55,6 +58,22 @@ final class LocalBrainEngine: ObservableObject {
             self?.lastError = "Đã tự xả KV-cache để giữ RAM dưới trần iPhone 11."
         }
         consumePendingBrowserHandoff()
+    }
+
+    func syncDefaultModel(from modelService: ModelLibraryService, autoLoad: Bool) {
+        if modelService.models.isEmpty {
+            modelService.refresh()
+        }
+        if let chosen = modelService.selectedModel {
+            selectedModelURL = chosen.url
+            selectedModelIsBuiltIn = chosen.isBuiltIn
+            if !modelLoaded {
+                activeModelName = chosen.isBuiltIn ? "\(chosen.name) (Built-in)" : chosen.name
+            }
+        }
+        if autoLoad, !modelLoaded, let url = selectedModelURL {
+            _ = loadModel(at: url, isBuiltIn: selectedModelIsBuiltIn)
+        }
     }
 
     func consumePendingBrowserHandoff() {
@@ -67,7 +86,7 @@ final class LocalBrainEngine: ObservableObject {
         appState?.pendingBrowserHandoff = nil
     }
 
-    func loadModel(at url: URL) -> Bool {
+    func loadModel(at url: URL, isBuiltIn: Bool = false, cachedSha256: String? = nil) -> Bool {
         appState?.memoryArbitrator.arbitrate(activeTask: "local_ai", openWebTabs: 1)
         var err: NSError?
         let ok = PineLlamaBridge.shared().loadModel(
@@ -79,15 +98,18 @@ final class LocalBrainEngine: ObservableObject {
         )
         if ok {
             modelLoaded = true
-            activeModelName = url.lastPathComponent
+            selectedModelURL = url
+            selectedModelIsBuiltIn = isBuiltIn
+            activeModelName = isBuiltIn ? "\(url.lastPathComponent) (Built-in)" : url.lastPathComponent
             lastError = nil
+            let modeLabel = isBuiltIn ? "Built-in, mmap" : "Import_Models, mmap"
             appState?.recordReceipt(
                 toolName: "llama_load_model",
-                paramsJSON: "{\"model\":\"\(url.lastPathComponent)\",\"num_ctx\":\(numCtx),\"gpu_layers\":\(gpuLayers)}",
+                paramsJSON: "{\"model\":\"\(url.lastPathComponent)\",\"source\":\"\(isBuiltIn ? "bundled" : "imported")\",\"num_ctx\":\(numCtx),\"gpu_layers\":\(gpuLayers)}",
                 status: "success",
                 exitCode: 0,
-                artifactSha256: try? core.sha256File(path: url.path),
-                summary: "Đã nạp mô hình \(url.lastPathComponent) (Metal, num_ctx=\(numCtx))."
+                artifactSha256: cachedSha256,
+                summary: "Đã nạp mô hình \(url.lastPathComponent) (\(modeLabel), num_ctx=\(numCtx))."
             )
             return true
         } else {
@@ -153,10 +175,14 @@ final class LocalBrainEngine: ObservableObject {
         promptInput = ""
         lastError = nil
 
+        if !PineLlamaBridge.shared().isModelLoaded, let url = selectedModelURL {
+            _ = loadModel(at: url, isBuiltIn: selectedModelIsBuiltIn)
+        }
+
         guard PineLlamaBridge.shared().isModelLoaded else {
             messages.append(BrainMessage(
                 role: "system_note",
-                text: "Chưa nạp tệp .gguf cục bộ. Vào Tab 5 (Mô hình) để kiểm tra SHA-256 và nạp pinepocket-v2-gemma3-1b-q4_k_m.gguf."
+                text: "Chưa tìm thấy mô hình Built-in (BundledModels) hoặc trong Documents/Import_Models. Vào Tab 5 (Mô hình) để kiểm tra SHA-256 và nạp pinepocket-v2-gemma3-1b-heretic-q4_k_m.gguf."
             ))
             return
         }

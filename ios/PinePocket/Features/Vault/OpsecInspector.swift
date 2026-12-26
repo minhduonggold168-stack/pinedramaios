@@ -30,6 +30,7 @@ enum OpsecInspector {
         return found.sorted()
     }
 
+    @MainActor
     static func evaluate(appState: AppState) -> OpsecHygieneReportDTO? {
         let snap = DeviceHygieneSnapshotDTO(
             threatProfile: appState.threatProfile.rawValue,

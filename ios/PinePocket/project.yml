@@ -47,7 +47,6 @@ targets:
           - "-lpinepocket_core"
           - "-lllama_ios"
           - "-lc++"
-          - "-lsqlite3"
           - "-framework Metal"
           - "-framework MetalKit"
           - "-framework Accelerate"

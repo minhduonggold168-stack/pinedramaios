@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import UIKit
 import WebKit
 
 /// Manages isolated Identity Compartments (`WKWebsiteDataStore(forIdentifier:)` + `nonPersistent()`),
@@ -394,7 +395,7 @@ final class BrowserStore: ObservableObject {
             artifactSha256: nil,
             summary: "Đã đốt phiên '\(compName)': xóa \(removedTabs.count) tab, cookie, cache, storage và tệp tạm."
         )
-        let shortID = receipt?.receiptId.prefix(12) ?? "verified"
+        let shortID = receipt.map { String($0.receiptId.prefix(12)) } ?? "verified"
         statusBanner = "Đã đốt sạch '\(compName)' (Receipt: \(shortID))."
         weakAppState?.showToast("Đã đốt sạch phiên \(compName).")
     }

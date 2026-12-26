@@ -81,6 +81,10 @@ final class SandboxStorage {
         return target
     }
 
+    var bundledModelsRoot: URL? {
+        Bundle.main.url(forResource: "BundledModels", withExtension: nil)
+    }
+
     var allProtectedExcluded: Bool {
         [appSupportRoot, vaultsRoot, compartmentsRoot, exportsRoot, importModelsRoot]
             .allSatisfy { isExcludedFromBackup($0) }

@@ -1,10 +1,11 @@
-"""Static checks for PinePocket v2 iOS app, Rust core hygiene, and GitHub Actions IPA workflow."""
+"""Static checks for PinePocket v2 iOS app, Rust core hygiene, Sideloadly packaging, and CI workflow."""
 
 from __future__ import annotations
 
 import json
 import plistlib
 import re
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -12,6 +13,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 CRATE_DIR = REPO_ROOT / "crates" / "pinepocket-core"
 IOS_DIR = REPO_ROOT / "ios" / "PinePocket"
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ios-pinepocket-v2.yml"
+PACKAGER_PATH = REPO_ROOT / "scripts" / "package_sideloadly_ipa.ps1"
+REAL_GGUF_NAME = "pinepocket-v2-gemma3-1b-heretic-q4_k_m.gguf"
+LEGACY_GGUF_NAME = "pinepocket-v2-gemma3-1b-q4_k_m.gguf"
+REAL_GGUF_SHA256 = "a41c1c19a7301845c199ef62a1201d9c8e3e679e48440c405fbd931d962e5440"
 
 
 def all_text(root: Path, suffixes: tuple[str, ...]) -> dict[Path, str]:
@@ -60,7 +65,7 @@ class PinePocketV2Tests(unittest.TestCase):
             for line_no, line in enumerate(text.splitlines(), 1):
                 if ".unwrap(" in line or ".expect(" in line:
                     hits.append(f"{path.relative_to(REPO_ROOT)}:{line_no}: {line.strip()}")
-        self.assertEqual(hits, [], f"unwrap/expect found in crates/pinepocket-core/src:\n" + "\n".join(hits))
+        self.assertEqual(hits, [], "unwrap/expect found in crates/pinepocket-core/src:\n" + "\n".join(hits))
 
     def test_guard_policy_copied_intact(self) -> None:
         policy_path = CRATE_DIR / "resources" / "pinepocket_guard_policy.json"
@@ -71,6 +76,11 @@ class PinePocketV2Tests(unittest.TestCase):
         self.assertIn("sandbox=none", data["always_block_substrings"])
         self.assertEqual(data["ios_opsec_defaults"]["default_threat_profile"], "high_privacy")
         self.assertEqual(data["ios_opsec_defaults"]["max_self_heal_retries"], 2)
+
+        guard_src = (CRATE_DIR / "src" / "sandbox_guard.rs").read_text(encoding="utf-8")
+        self.assertIn("injection:override_exfil", guard_src)
+        self.assertIn("policy:unauthorized_credential_collection", guard_src)
+        self.assertIn("opsec:air_gapped_bypass", guard_src)
 
     def test_zero_secrets_across_pinepocket_v2(self) -> None:
         secret_patterns = [
@@ -90,11 +100,60 @@ class PinePocketV2Tests(unittest.TestCase):
                     hits.append(f"{path.relative_to(REPO_ROOT)}: {m.group(0)[:24]}...")
         self.assertEqual(hits, [], "Possible secret leaks:\n" + "\n".join(hits))
 
+    def test_real_model_sha_and_bundled_models_support(self) -> None:
+        model_svc = (IOS_DIR / "Features" / "Models" / "ModelLibraryService.swift").read_text(encoding="utf-8")
+        self.assertIn(REAL_GGUF_NAME, model_svc)
+        self.assertIn(LEGACY_GGUF_NAME, model_svc)
+        self.assertIn(REAL_GGUF_SHA256, model_svc)
+        self.assertIn("Built-in", model_svc)
+        self.assertIn("guard !item.isBuiltIn", model_svc)
+        self.assertIn("func deleteModel", model_svc)
+        self.assertIn("bundledModelsRoot", model_svc)
+
+        sandbox = (IOS_DIR / "Core" / "SandboxStorage.swift").read_text(encoding="utf-8")
+        self.assertIn('Bundle.main.url(forResource: "BundledModels", withExtension: nil)', sandbox)
+        self.assertIn("vaultsRoot = appSupportRoot.appendingPathComponent", sandbox)
+        self.assertNotIn('baseDocs.appendingPathComponent("Vaults"', sandbox)
+        self.assertIn("values.isExcludedFromBackup = true", sandbox)
+
+        brain = (IOS_DIR / "Features" / "Brain" / "LocalBrainEngine.swift").read_text(encoding="utf-8")
+        self.assertIn("func syncDefaultModel", brain)
+        self.assertIn("selectedModelIsBuiltIn", brain)
+
+        rust_types = (CRATE_DIR / "src" / "types.rs").read_text(encoding="utf-8")
+        self.assertIn(REAL_GGUF_NAME, rust_types)
+        self.assertIn(LEGACY_GGUF_NAME, rust_types)
+        self.assertIn(REAL_GGUF_SHA256, rust_types)
+
+    def test_sideloadly_free_apple_id_and_swift_compile_hygiene(self) -> None:
+        yml = (IOS_DIR / "project.yml").read_text(encoding="utf-8")
+        self.assertIn('IPHONEOS_DEPLOYMENT_TARGET: "17.0"', yml)
+        self.assertNotIn("entitlements:", yml)
+        self.assertNotIn("-lsqlite3", yml)
+
+        ios_files = all_text(IOS_DIR, (".swift", ".mm", ".h", ".yml", ".plist"))
+        combined = "\n".join(ios_files.values())
+        for paid_cap in (
+            "com.apple.security.application-groups",
+            "com.apple.developer.networking.networkextension",
+            "com.apple.developer.icloud-container-identifiers",
+            "aps-environment",
+        ):
+            self.assertNotIn(paid_cap, combined, f"Paid entitlement found: {paid_cap}")
+
+        opsec_inspector = (IOS_DIR / "Features" / "Vault" / "OpsecInspector.swift").read_text(encoding="utf-8")
+        self.assertIn("@MainActor\n    static func evaluate", opsec_inspector)
+
+        browser_store = (IOS_DIR / "Features" / "Browser" / "BrowserStore.swift").read_text(encoding="utf-8")
+        self.assertIn("import UIKit", browser_store)
+
+        models_view = (IOS_DIR / "Features" / "Models" / "ModelsResourcesView.swift").read_text(encoding="utf-8")
+        self.assertIn(r'Text("\(rcpt.receiptHash.prefix(24))…")', models_view)
+
     def test_ios_required_features_and_hig_cleanliness(self) -> None:
         swift_files = all_text(IOS_DIR, (".swift", ".mm", ".h"))
         combined = "\n".join(swift_files.values())
 
-        # Mandatory architecture & security primitives
         for token in (
             "WKWebsiteDataStore(forIdentifier:",
             "WKWebsiteDataStore.nonPersistent()",
@@ -111,12 +170,11 @@ class PinePocketV2Tests(unittest.TestCase):
             "studio_clean",
             "<untrusted_tool_output source=\\\"browser\\\">",
             "Documents/Import_Models",
-            "pinepocket-v2-gemma3-1b-q4_k_m.gguf",
+            REAL_GGUF_NAME,
             "monospacedDigit",
         ):
             self.assertIn(token, combined, f"Missing required iOS feature token: {token}")
 
-        # Private iOS API ban + minimalist anti-AI-slop UI check
         for forbidden in (
             "LSApplicationWorkspace",
             "privateFrameworks",
@@ -126,9 +184,35 @@ class PinePocketV2Tests(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, combined, f"Forbidden token found in iOS sources: {forbidden}")
 
-        # Ensure zero telemetry / cloud login URLs from legacy PineShield
         for legacy in ("pineplay-bridge", "workers.dev", "googlegmail", "googleapis.com"):
             self.assertNotIn(legacy, combined, f"Legacy cloud endpoint leaked into PinePocket v2: {legacy}")
+
+    def test_packager_script_and_no_tracked_binaries(self) -> None:
+        self.assertTrue(PACKAGER_PATH.is_file(), "Missing scripts/package_sideloadly_ipa.ps1")
+        script = PACKAGER_PATH.read_text(encoding="utf-8")
+        for token in (
+            "CompressionLevel]::NoCompression",
+            "Payload/PinePocket.app/BundledModels/",
+            "_CodeSignature",
+            "Get-FileHash",
+            "SHA256SUMS.txt",
+            "2L * 1GB",
+            ".sha256",
+        ):
+            self.assertIn(token, script, f"Missing packager feature: {token}")
+
+        res = subprocess.run(
+            ["git", "ls-files"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        bad_tracked = [
+            line for line in res.stdout.splitlines()
+            if line.lower().endswith((".gguf", ".ipa", ".zip"))
+        ]
+        self.assertEqual(bad_tracked, [], f"Large binary/archive files tracked in Git: {bad_tracked}")
 
     def test_project_yml_and_github_workflow_produce_unsigned_ipa(self) -> None:
         yml = (IOS_DIR / "project.yml").read_text(encoding="utf-8")
@@ -140,6 +224,8 @@ class PinePocketV2Tests(unittest.TestCase):
         wf = WORKFLOW_PATH.read_text(encoding="utf-8")
         self.assertIn("aarch64-apple-ios", wf)
         self.assertIn("GGML_METAL=ON", wf)
+        self.assertIn("GGML_OPENMP=OFF", wf)
+        self.assertIn("GGML_RPC=OFF", wf)
         self.assertIn("PinePocket-v2-unsigned.ipa", wf)
         self.assertIn("cargo test --manifest-path crates/pinepocket-core/Cargo.toml", wf)
         self.assertNotIn("altool", wf)

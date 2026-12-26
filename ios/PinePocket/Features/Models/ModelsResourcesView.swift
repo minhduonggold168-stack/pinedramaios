@@ -30,6 +30,7 @@ struct ModelsResourcesView: View {
             .navigationBarTitleDisplayMode(.inline)
             .onAppear {
                 modelService.refresh()
+                brainEngine.syncDefaultModel(from: modelService, autoLoad: false)
                 appState.memoryArbitrator.refreshFootprint()
             }
             .fileImporter(
@@ -101,7 +102,7 @@ struct ModelsResourcesView: View {
     private var modelManagerCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Thư mục Import_Models (.gguf)")
+                Text("Mô hình cục bộ (.gguf)")
                     .font(.subheadline.weight(.semibold))
                 Spacer()
                 Button {
@@ -111,25 +112,37 @@ struct ModelsResourcesView: View {
                         .font(.caption)
                 }
             }
-            Text("Chỉ thư mục Documents/Import_Models được chia sẻ qua Files/iTunes. Vault và đồ thị SQLite luôn bị ẩn.")
+            Text("Hỗ trợ cả model nhúng sẵn Built-in (Bundle/BundledModels, mmap chỉ đọc) và Documents/Import_Models. Vault & đồ thị SQLite luôn ẩn.")
                 .font(.caption2)
                 .foregroundStyle(PinePocketTheme.tertiaryText)
 
             if modelService.models.isEmpty {
-                Text("Chưa có tệp .gguf. Chép '\(ModelLibraryService.expectedV2Filename)' vào Documents/Import_Models.")
+                Text("Chưa có tệp .gguf. Cài bản All-in-One Sideloadly hoặc chép '\(ModelLibraryService.expectedV2Filename)' vào Documents/Import_Models.")
                     .font(.caption)
                     .foregroundStyle(PinePocketTheme.secondaryText)
             } else {
                 ForEach(modelService.models) { model in
                     VStack(alignment: .leading, spacing: 6) {
-                        HStack {
+                        HStack(spacing: 6) {
                             Text(model.name)
                                 .font(.caption.monospaced().weight(.semibold))
                                 .lineLimit(1)
                             Spacer()
-                            Text(ByteCountFormatter.string(fromByteCount: model.sizeBytes, countStyle: .file))
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(PinePocketTheme.secondaryText)
+                            StatusBadge(
+                                text: model.source.badgeLabel,
+                                color: model.isBuiltIn ? PinePocketTheme.statusOK : PinePocketTheme.accent
+                            )
+                            if model.id == modelService.selectedModelID {
+                                StatusBadge(text: "Mặc định", color: PinePocketTheme.statusWarn)
+                            }
+                        }
+                        Text(ByteCountFormatter.string(fromByteCount: model.sizeBytes, countStyle: .file))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(PinePocketTheme.secondaryText)
+                        if model.isBuiltIn {
+                            Text("Nhúng sẵn trong Bundle (chỉ đọc, mở trực tiếp bằng mmap — không nhân đôi ~800 MB).")
+                                .font(.system(size: 10))
+                                .foregroundStyle(PinePocketTheme.tertiaryText)
                         }
                         if let sha = model.sha256 {
                             Text("SHA-256: \(sha.prefix(24))… \(model.matchesKnownV2Hash ? "(KHỚP v2)" : "")")
@@ -138,7 +151,12 @@ struct ModelsResourcesView: View {
                         }
                         HStack(spacing: 8) {
                             Button("Nạp Metal") {
-                                _ = brainEngine.loadModel(at: model.url)
+                                modelService.selectModel(model)
+                                _ = brainEngine.loadModel(
+                                    at: model.url,
+                                    isBuiltIn: model.isBuiltIn,
+                                    cachedSha256: model.sha256
+                                )
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.mini)
@@ -149,12 +167,20 @@ struct ModelsResourcesView: View {
                             .buttonStyle(.bordered)
                             .controlSize(.mini)
 
-                            Button("Đổi tên") {
-                                renameText = model.name
-                                itemToRename = model
+                            if !model.isBuiltIn {
+                                Button("Đổi tên") {
+                                    renameText = model.name
+                                    itemToRename = model
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+
+                                Button("Xóa", role: .destructive) {
+                                    modelService.deleteModel(model)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
                         }
                     }
                     .padding(8)
@@ -255,7 +281,7 @@ struct ModelsResourcesView: View {
                             StatusBadge(text: rcpt.status, color: rcpt.status == "success" ? PinePocketTheme.statusOK : PinePocketTheme.statusDanger)
                         }
                         Text(rcpt.summary).font(.caption2).foregroundStyle(PinePocketTheme.secondaryText)
-                        Text(rcpt.receiptHash.prefix(24) + "…")
+                        Text("\(rcpt.receiptHash.prefix(24))…")
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(PinePocketTheme.tertiaryText)
                     }

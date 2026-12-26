@@ -5,6 +5,7 @@ import SwiftUI
 struct BrainView: View {
     @EnvironmentObject private var appState: AppState
     @ObservedObject var engine: LocalBrainEngine
+    @ObservedObject var modelService: ModelLibraryService
     @State private var showGraphSheet = false
 
     var body: some View {
@@ -64,6 +65,7 @@ struct BrainView: View {
             }
             .onAppear {
                 engine.bind(appState: appState)
+                engine.syncDefaultModel(from: modelService, autoLoad: true)
             }
             .onChange(of: appState.pendingBrowserHandoff?.id) { _, _ in
                 engine.consumePendingBrowserHandoff()

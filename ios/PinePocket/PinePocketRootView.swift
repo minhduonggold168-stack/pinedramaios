@@ -20,7 +20,7 @@ struct PinePocketRootView: View {
                     }
                     .tag(PinePocketTab.browser)
 
-                BrainView(engine: brainEngine)
+                BrainView(engine: brainEngine, modelService: modelService)
                     .tabItem {
                         Label("AI Cục bộ", systemImage: "cpu")
                     }
@@ -63,6 +63,10 @@ struct PinePocketRootView: View {
             }
         }
         .animation(.easeOut(duration: 0.18), value: appState.toastMessage)
+        .onAppear {
+            modelService.refresh()
+            brainEngine.syncDefaultModel(from: modelService, autoLoad: false)
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background {
                 vaultManager.lockAll()
