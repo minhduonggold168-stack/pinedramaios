@@ -26,15 +26,18 @@ final class BrowserStore: ObservableObject {
     private var weakAppState: AppState?
 
     init() {
+        let initialCompartments: [BrowserCompartment]
         if let raw = UserDefaults.standard.data(forKey: Self.compartmentsKey),
            let decoded = try? JSONDecoder().decode([BrowserCompartment].self, from: raw),
            !decoded.isEmpty {
-            compartments = decoded
+            initialCompartments = decoded
         } else {
-            compartments = BrowserCompartment.defaults()
+            initialCompartments = BrowserCompartment.defaults()
         }
-        activeCompartmentID = compartments.first?.id ?? UUID()
-        createInitialTab(in: activeCompartmentID)
+        let initialID = initialCompartments.first?.id ?? UUID()
+        self.compartments = initialCompartments
+        self.activeCompartmentID = initialID
+        createInitialTab(in: initialID)
     }
 
     func bind(appState: AppState) {
