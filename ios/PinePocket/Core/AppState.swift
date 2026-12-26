@@ -60,7 +60,9 @@ final class AppState: ObservableObject {
         self.threatProfile = ThreatProfileID(rawValue: savedRaw) ?? .highPrivacy
         self.dohOrDotConfirmed = UserDefaults.standard.bool(forKey: "pinepocket.v2.doh_confirmed")
         refreshOpsecPolicy()
-        reloadGraphSnapshot()
+        Task { [weak self] in
+            await self?.reloadGraphSnapshotAsync()
+        }
     }
 
     func setThreatProfile(_ profile: ThreatProfileID) {
@@ -93,13 +95,25 @@ final class AppState: ObservableObject {
     }
 
     func reloadGraphSnapshot() {
-        let dbPath = storage.graphDBURL.path
-        if let snap = try? core.storeSnapshot(dbPath: dbPath) {
-            graphSnapshot = snap
-            recentReceipts = snap.receipts
-        } else {
-            recentReceipts = (try? core.listReceipts(dbPath: dbPath, limit: 100)) ?? []
+        Task { [weak self] in
+            await self?.reloadGraphSnapshotAsync()
         }
+    }
+
+    func reloadGraphSnapshotAsync() async {
+        let dbPath = storage.graphDBURL.path
+        let result = await Task.detached(priority: .utility) { () -> (GraphSnapshotDTO?, [ReceiptDTO]) in
+            let coreBridge = PinePocketCoreBridge.shared
+            if let snap = try? coreBridge.storeSnapshot(dbPath: dbPath) {
+                return (snap, snap.receipts)
+            }
+            let list = (try? coreBridge.listReceipts(dbPath: dbPath, limit: 100)) ?? []
+            return (nil, list)
+        }.value
+        if let snap = result.0 {
+            graphSnapshot = snap
+        }
+        recentReceipts = result.1
     }
 
     @discardableResult

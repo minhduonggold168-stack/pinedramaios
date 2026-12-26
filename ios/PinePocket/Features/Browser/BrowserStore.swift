@@ -24,6 +24,7 @@ final class BrowserStore: ObservableObject {
     private var dataStores: [UUID: WKWebsiteDataStore] = [:]
     private var webViews: [UUID: WKWebView] = [:]
     private var weakAppState: AppState?
+    private var isBound = false
 
     init() {
         let initialCompartments: [BrowserCompartment]
@@ -42,6 +43,8 @@ final class BrowserStore: ObservableObject {
 
     func bind(appState: AppState) {
         weakAppState = appState
+        guard !isBound else { return }
+        isBound = true
         syncProxyBannerToAppState()
         compileRules(for: appState.threatProfile)
         appState.memoryArbitrator.onSuspendBackgroundWebTabs = { [weak self] in

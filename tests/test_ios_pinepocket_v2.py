@@ -214,6 +214,79 @@ class PinePocketV2Tests(unittest.TestCase):
         ]
         self.assertEqual(bad_tracked, [], f"Large binary/archive files tracked in Git: {bad_tracked}")
 
+    def test_v201_chat_tool_modes_stops_keyboard_and_perf_fixes(self) -> None:
+        brain_engine = (IOS_DIR / "Features" / "Brain" / "LocalBrainEngine.swift").read_text(encoding="utf-8")
+        for token in (
+            "enum BrainMode",
+            "case chat",
+            "case toolJSON",
+            "numCtx: Int = 1024",
+            "enum InferenceBackend",
+            "case cpuSafe",
+            "gpuLayers: Int = 0",
+            "maxTokens = 256",
+            "maxTokens = 384",
+            "sanitizeChatReply",
+            "BrainLogger",
+            "stopOnBalancedJSON: stopOnBalancedJSON",
+        ):
+            self.assertIn(token, brain_engine, f"Missing LocalBrainEngine token: {token}")
+
+        llama_mm = (IOS_DIR / "Bridge" / "LlamaBridge.mm").read_text(encoding="utf-8")
+        init_block = llama_mm.split("- (instancetype)initPrivate")[1].split("- (BOOL)isModelLoaded")[0]
+        self.assertNotIn("llama_backend_init()", init_block, "llama_backend_init() must not run in initPrivate")
+        for token in (
+            "QOS_CLASS_USER_INITIATED",
+            "<start_of_turn>user",
+            "<end_of_turn>",
+            "<eos>",
+            "</s>",
+            "<start_of_turn>",
+            "stopOnBalancedJSON",
+            "CFAbsoluteTimeGetCurrent",
+        ):
+            self.assertIn(token, llama_mm, f"Missing LlamaBridge.mm token: {token}")
+
+        brain_view = (IOS_DIR / "Features" / "Brain" / "BrainView.swift").read_text(encoding="utf-8")
+        self.assertNotIn("autoLoad: true", brain_view, "BrainView must not auto-load model on appear")
+        for token in (
+            "@FocusState",
+            "ToolbarItemGroup(placement: .keyboard)",
+            "Ẩn phím",
+            "scrollDismissesKeyboard(.interactively)",
+            "onTapGesture",
+            "resignFirstResponder",
+            "Nạp model AI",
+            "Dỡ model",
+        ):
+            self.assertIn(token, brain_view, f"Missing BrainView token: {token}")
+
+        root_view = (IOS_DIR / "PinePocketRootView.swift").read_text(encoding="utf-8")
+        self.assertNotIn("autoLoad: true", root_view)
+        for token in ("mountedTabs", "resignFirstResponder", "StudioView(isActive:"):
+            self.assertIn(token, root_view, f"Missing PinePocketRootView token: {token}")
+
+        studio_view = (IOS_DIR / "Features" / "Studio" / "StudioView.swift").read_text(encoding="utf-8")
+        for token in ("isPlaying = isActive", "rendersContinuously = false"):
+            self.assertIn(token, studio_view, f"Missing StudioView token: {token}")
+
+        mem_arb = (IOS_DIR / "Core" / "MemoryArbitrator.swift").read_text(encoding="utf-8")
+        self.assertIn("warningThresholdMiB: UInt32 = 1350", mem_arb)
+        self.assertNotIn("PineLlamaBridge.shared()", mem_arb, "MemoryArbitrator must not eagerly touch PineLlamaBridge")
+
+        sandbox = (IOS_DIR / "Core" / "SandboxStorage.swift").read_text(encoding="utf-8")
+        self.assertIn('appSupportRoot.appendingPathComponent("logs"', sandbox)
+        self.assertIn('logsRoot.appendingPathComponent("brain.log"', sandbox)
+
+        models_view = (IOS_DIR / "Features" / "Models" / "ModelsResourcesView.swift").read_text(encoding="utf-8")
+        self.assertIn("BrainLogger.shared", models_view)
+        self.assertIn("brain.log", models_view)
+
+        yml = (IOS_DIR / "project.yml").read_text(encoding="utf-8")
+        self.assertIn('MARKETING_VERSION: "2.0.1"', yml)
+        self.assertIn('CURRENT_PROJECT_VERSION: "2"', yml)
+        self.assertIn("PRODUCT_BUNDLE_IDENTIFIER: com.pinepocket.app", yml)
+
     def test_project_yml_and_github_workflow_produce_unsigned_ipa(self) -> None:
         yml = (IOS_DIR / "project.yml").read_text(encoding="utf-8")
         self.assertIn("com.pinepocket.app", yml)

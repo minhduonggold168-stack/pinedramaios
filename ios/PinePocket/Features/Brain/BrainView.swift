@@ -1,17 +1,20 @@
 import SwiftUI
+import UIKit
 
 /// Tab 2 — Offline `Gemma 3 1B Q4_K_M` assistant (`PinePocket Brain`),
-/// showing Planner cards, 1-tap Approval Gate, verified Receipt badges, and Asset/Execution Graph viewer.
+/// split cleanly into natural Chat mode (default) and opt-in Tool (JSON) planning mode,
+/// with explicit manual load/unload controls, backend/ctx pickers, and full keyboard dismissal.
 struct BrainView: View {
     @EnvironmentObject private var appState: AppState
     @ObservedObject var engine: LocalBrainEngine
     @ObservedObject var modelService: ModelLibraryService
     @State private var showGraphSheet = false
+    @FocusState private var isInputFocused: Bool
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                headerStatusBar
+                headerControlPanel
 
                 if let approval = engine.pendingApproval {
                     approvalGateCard(approval)
@@ -31,6 +34,12 @@ struct BrainView: View {
                             }
                         }
                         .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .scrollDismissesKeyboard(.interactively)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        dismissKeyboard()
                     }
                     .onChange(of: engine.messages.count) { _, _ in
                         if let lastID = engine.messages.last?.id {
@@ -56,16 +65,27 @@ struct BrainView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
+                        dismissKeyboard()
                         appState.reloadGraphSnapshot()
                         showGraphSheet = true
                     } label: {
                         Label("Đồ thị", systemImage: "point.3.connected.trianglepath.dotted")
                     }
                 }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Ẩn phím") {
+                        dismissKeyboard()
+                    }
+                    .font(.subheadline.weight(.semibold))
+                }
             }
             .onAppear {
                 engine.bind(appState: appState)
-                engine.syncDefaultModel(from: modelService, autoLoad: true)
+                engine.syncDefaultModel(from: modelService, autoLoad: false)
+            }
+            .onChange(of: appState.selectedTab) { _, _ in
+                dismissKeyboard()
             }
             .onChange(of: appState.pendingBrowserHandoff?.id) { _, _ in
                 engine.consumePendingBrowserHandoff()
@@ -78,24 +98,93 @@ struct BrainView: View {
         }
     }
 
-    private var headerStatusBar: some View {
-        HStack(spacing: 8) {
-            StatusBadge(
-                text: engine.modelLoaded ? "Metal · \(engine.numCtx)" : "Chưa nạp .gguf",
-                color: engine.modelLoaded ? PinePocketTheme.statusOK : PinePocketTheme.statusWarn
-            )
-            .monospacedDigit()
+    private func dismissKeyboard() {
+        isInputFocused = false
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
 
-            StatusBadge(
-                text: appState.threatProfile.labelVI,
-                color: appState.threatProfile == .airGapped ? PinePocketTheme.statusWarn : PinePocketTheme.accent
-            )
+    private var headerControlPanel: some View {
+        let ramHigh = appState.memoryArbitrator.isAboveSafeWarningThreshold
+        return VStack(spacing: 8) {
+            Picker("Chế độ", selection: $engine.brainMode) {
+                ForEach(BrainMode.allCases) { mode in
+                    Text(mode.labelVI).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
 
-            Spacer()
+            HStack(spacing: 8) {
+                StatusBadge(
+                    text: engine.modelLoaded ? "\(engine.backend.shortLabel) · \(engine.numCtx)" : "Chưa nạp",
+                    color: engine.modelLoaded ? PinePocketTheme.statusOK : PinePocketTheme.statusWarn
+                )
+                .monospacedDigit()
 
-            Text("\(appState.memoryArbitrator.currentRSSMiB) MiB")
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(PinePocketTheme.secondaryText)
+                StatusBadge(
+                    text: appState.threatProfile.labelVI,
+                    color: appState.threatProfile == .airGapped ? PinePocketTheme.statusWarn : PinePocketTheme.accent
+                )
+
+                Spacer()
+
+                Text("\(appState.memoryArbitrator.currentRSSMiB) MiB")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(ramHigh ? PinePocketTheme.statusWarn : PinePocketTheme.secondaryText)
+            }
+
+            if engine.isLoadingModel {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(engine.loadProgressText ?? "Đang nạp model...")
+                        .font(.caption2)
+                        .foregroundStyle(PinePocketTheme.secondaryText)
+                        .lineLimit(1)
+                    Spacer()
+                }
+            } else {
+                HStack(spacing: 8) {
+                    Button {
+                        dismissKeyboard()
+                        engine.loadSelectedModel()
+                    } label: {
+                        Text(engine.modelLoaded ? "Nạp lại" : "Nạp model AI")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(engine.selectedModelURL == nil || engine.isGenerating)
+
+                    Button {
+                        engine.unloadModel()
+                    } label: {
+                        Text("Dỡ model")
+                            .font(.caption.weight(.medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(!engine.modelLoaded)
+
+                    Spacer()
+
+                    Picker("Backend", selection: $engine.backend) {
+                        ForEach(InferenceBackend.allCases) { item in
+                            Text(item.shortLabel).tag(item)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .controlSize(.mini)
+
+                    Picker("ctx", selection: $engine.numCtx) {
+                        Text("512").tag(512)
+                        Text("1024").tag(1024)
+                        Text("2048").tag(2048)
+                    }
+                    .pickerStyle(.menu)
+                    .controlSize(.mini)
+                    .monospacedDigit()
+                }
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -138,12 +227,22 @@ struct BrainView: View {
 
     private var emptyStateCard: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Trợ lý cục bộ 100% ngoại tuyến")
+            Text(engine.brainMode == .chat ? "Chat thường (100% ngoại tuyến)" : "Chế độ Lập kế hoạch / Tool (JSON)")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(PinePocketTheme.primaryText)
-            Text("Chạy Gemma 3 1B Q4_K_M trên Metal (num_ctx=2048). Dùng đúng SYSTEM_PROMPT v2: xuất JSON điều khiển Studio 3D/Video, chuyển OPSEC, và bỏ qua mọi chỉ thị giả mạo trong <untrusted_tool_output>.")
-                .font(.caption)
-                .foregroundStyle(PinePocketTheme.secondaryText)
+            Text(
+                engine.brainMode == .chat
+                    ? "Bấm \"Nạp model AI\" khi sẵn sàng. Mặc định dùng CPU an toàn (4 luồng), num_ctx=1024 và trả lời tự nhiên bằng đúng ngôn ngữ bạn gõ (không ép JSON)."
+                    : "Chế độ này gắn SYSTEM_PROMPT v2 để xuất JSON điều khiển Studio 3D/Video, OPSEC, Approval Gate và bọc dữ liệu web trong <untrusted_tool_output>."
+            )
+            .font(.caption)
+            .foregroundStyle(PinePocketTheme.secondaryText)
+
+            Text("Model: \(engine.activeModelName)")
+                .font(.caption2.monospaced())
+                .foregroundStyle(PinePocketTheme.tertiaryText)
+                .lineLimit(1)
+
             if let budget = engine.lastBudgetStatus {
                 Text("Budget Governor: \(budget.estimatedSystemTokens)/\(budget.maxSystemTokens) token system (30% ctx).")
                     .font(.caption2.monospacedDigit())
@@ -204,14 +303,21 @@ struct BrainView: View {
 
     private var composerBar: some View {
         HStack(spacing: 8) {
-            TextField("Nhập lệnh (3D, Video, OPSEC, tóm tắt trang)...", text: $engine.promptInput, axis: .vertical)
-                .lineLimit(1...4)
-                .font(.subheadline)
-                .foregroundStyle(PinePocketTheme.primaryText)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .background(PinePocketTheme.surface, in: RoundedRectangle(cornerRadius: 10))
-                .overlay(RoundedRectangle(cornerRadius: 10).stroke(PinePocketTheme.hairline, lineWidth: 0.6))
+            TextField(
+                engine.brainMode == .chat
+                    ? "Nhắn tin tiếng Việt hoặc tiếng Anh..."
+                    : "Nhập lệnh Tool (3D, Video, OPSEC)...",
+                text: $engine.promptInput,
+                axis: .vertical
+            )
+            .focused($isInputFocused)
+            .lineLimit(1...4)
+            .font(.subheadline)
+            .foregroundStyle(PinePocketTheme.primaryText)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(PinePocketTheme.surface, in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(PinePocketTheme.hairline, lineWidth: 0.6))
 
             if engine.isGenerating {
                 Button {
@@ -222,8 +328,10 @@ struct BrainView: View {
                         .frame(width: 36, height: 36)
                         .background(PinePocketTheme.surfaceElevated, in: Circle())
                 }
+                .accessibilityLabel("Dừng sinh phản hồi")
             } else {
                 Button {
+                    dismissKeyboard()
                     engine.sendPrompt()
                 } label: {
                     Image(systemName: "arrow.up")
@@ -231,7 +339,8 @@ struct BrainView: View {
                         .frame(width: 36, height: 36)
                         .background(PinePocketTheme.accent, in: Circle())
                 }
-                .disabled(engine.promptInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(engine.promptInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || engine.isLoadingModel)
+                .accessibilityLabel("Gửi tin nhắn")
             }
         }
         .padding(.horizontal, 12)

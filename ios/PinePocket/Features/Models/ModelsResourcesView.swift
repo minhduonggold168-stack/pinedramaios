@@ -1,8 +1,10 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Tab 5 — `.gguf` Model Manager (`Documents/Import_Models/`), live `MemoryArbitrator` RAM bar,
-/// inference tuning (`num_ctx`, threads), optional Remote MCP LAN (default OFF), and Receipts log.
+/// Tab 5 — `.gguf` Model Manager (`BundledModels/` + `Documents/Import_Models/`),
+/// live `MemoryArbitrator` RAM bar (Free Apple ID safe warning ~1350 MiB),
+/// inference tuning (`backend`, `num_ctx`, threads), `brain.log` viewer,
+/// optional Remote MCP LAN (default OFF), and Receipts log.
 struct ModelsResourcesView: View {
     @EnvironmentObject private var appState: AppState
     @ObservedObject var brainEngine: LocalBrainEngine
@@ -12,6 +14,7 @@ struct ModelsResourcesView: View {
     @State private var showFileImporter = false
     @State private var itemToRename: LocalModelFile?
     @State private var renameText = ""
+    @State private var brainLogText = "Chưa tải log..."
 
     var body: some View {
         NavigationStack {
@@ -20,6 +23,7 @@ struct ModelsResourcesView: View {
                     memoryCard
                     modelManagerCard
                     inferenceConfigCard
+                    brainLogCard
                     remoteMCPCard
                     receiptsLogCard
                 }
@@ -29,9 +33,12 @@ struct ModelsResourcesView: View {
             .navigationTitle("Mô hình, MCP & RAM")
             .navigationBarTitleDisplayMode(.inline)
             .onAppear {
-                modelService.refresh()
-                brainEngine.syncDefaultModel(from: modelService, autoLoad: false)
                 appState.memoryArbitrator.refreshFootprint()
+                Task {
+                    await modelService.refreshAsync()
+                    brainEngine.syncDefaultModel(from: modelService, autoLoad: false)
+                    brainLogText = await BrainLogger.shared.readRecent()
+                }
             }
             .fileImporter(
                 isPresented: $showFileImporter,
@@ -60,9 +67,10 @@ struct ModelsResourcesView: View {
 
     private var memoryCard: some View {
         let rss = Double(appState.memoryArbitrator.currentRSSMiB)
+        let warn = Double(appState.memoryArbitrator.warningThresholdMiB)
         let ceil = max(1.0, Double(appState.memoryArbitrator.ceilingMiB))
         let ratio = min(1.0, rss / ceil)
-        let color: Color = ratio > 0.88 ? PinePocketTheme.statusDanger : (ratio > 0.72 ? PinePocketTheme.statusWarn : PinePocketTheme.statusOK)
+        let color: Color = ratio > 0.88 ? PinePocketTheme.statusDanger : (rss >= warn ? PinePocketTheme.statusWarn : PinePocketTheme.statusOK)
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
@@ -76,6 +84,10 @@ struct ModelsResourcesView: View {
 
             ProgressView(value: ratio)
                 .tint(color)
+
+            Text("Ngưỡng cảnh báo an toàn iPhone 11 (Free Apple ID): \(appState.memoryArbitrator.warningThresholdMiB) MiB")
+                .font(.system(size: 10).monospacedDigit())
+                .foregroundStyle(rss >= warn ? PinePocketTheme.statusWarn : PinePocketTheme.tertiaryText)
 
             HStack(spacing: 8) {
                 Button("Xả KV-cache") {
@@ -116,6 +128,15 @@ struct ModelsResourcesView: View {
                 .font(.caption2)
                 .foregroundStyle(PinePocketTheme.tertiaryText)
 
+            if brainEngine.isLoadingModel {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(brainEngine.loadProgressText ?? "Đang nạp model...")
+                        .font(.caption2)
+                        .foregroundStyle(PinePocketTheme.secondaryText)
+                }
+            }
+
             if modelService.models.isEmpty {
                 Text("Chưa có tệp .gguf. Cài bản All-in-One Sideloadly hoặc chép '\(ModelLibraryService.expectedV2Filename)' vào Documents/Import_Models.")
                     .font(.caption)
@@ -150,9 +171,9 @@ struct ModelsResourcesView: View {
                                 .foregroundStyle(model.matchesKnownV2Hash ? PinePocketTheme.statusOK : PinePocketTheme.secondaryText)
                         }
                         HStack(spacing: 8) {
-                            Button("Nạp Metal") {
+                            Button("Nạp model") {
                                 modelService.selectModel(model)
-                                _ = brainEngine.loadModel(
+                                brainEngine.loadModelAsync(
                                     at: model.url,
                                     isBuiltIn: model.isBuiltIn,
                                     cachedSha256: model.sha256
@@ -160,6 +181,7 @@ struct ModelsResourcesView: View {
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.mini)
+                            .disabled(brainEngine.isLoadingModel)
 
                             Button("SHA-256") {
                                 Task { await modelService.verifySHA256(for: model, appState: appState) }
@@ -198,12 +220,64 @@ struct ModelsResourcesView: View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Cấu hình suy luận cục bộ")
                 .font(.subheadline.weight(.semibold))
-            Stepper("num_ctx: \(brainEngine.numCtx)", value: $brainEngine.numCtx, in: 512...2048, step: 512)
-                .font(.caption.monospacedDigit())
+
+            Picker("Backend", selection: $brainEngine.backend) {
+                ForEach(InferenceBackend.allCases) { item in
+                    Text(item.labelVI).tag(item)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            Picker("Ngữ cảnh (num_ctx)", selection: $brainEngine.numCtx) {
+                Text("512").tag(512)
+                Text("1024 (mặc định)").tag(1024)
+                Text("2048").tag(2048)
+            }
+            .pickerStyle(.segmented)
+            .monospacedDigit()
+
             Stepper("Luồng CPU: \(brainEngine.threads)", value: $brainEngine.threads, in: 1...6)
                 .font(.caption.monospacedDigit())
-            Stepper("Metal GPU layers: \(brainEngine.gpuLayers)", value: $brainEngine.gpuLayers, in: 0...99, step: 11)
-                .font(.caption.monospacedDigit())
+
+            Text("Áp dụng khi bấm \"Nạp model\" ở trên hoặc trên thanh Tab 2 (gpu_layers=\(brainEngine.gpuLayers)).")
+                .font(.system(size: 10).monospacedDigit())
+                .foregroundStyle(PinePocketTheme.tertiaryText)
+        }
+        .technicalCard()
+    }
+
+    private var brainLogCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Nhật ký AI & RAM (brain.log)")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Button("Làm mới") {
+                    Task { brainLogText = await BrainLogger.shared.readRecent() }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+
+                Button("Xóa log", role: .destructive) {
+                    Task {
+                        await BrainLogger.shared.clear()
+                        brainLogText = await BrainLogger.shared.readRecent()
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+
+            ScrollView {
+                Text(brainLogText)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(PinePocketTheme.secondaryText)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+            }
+            .frame(maxHeight: 150)
+            .padding(8)
+            .background(PinePocketTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 8))
         }
         .technicalCard()
     }

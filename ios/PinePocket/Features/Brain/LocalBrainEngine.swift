@@ -1,5 +1,47 @@
 import Foundation
 
+enum BrainMode: String, CaseIterable, Identifiable {
+    case chat = "chat"
+    case toolJSON = "tool_json"
+
+    var id: String { rawValue }
+
+    var labelVI: String {
+        switch self {
+        case .chat: return "Chat thường"
+        case .toolJSON: return "Tool (JSON)"
+        }
+    }
+}
+
+enum InferenceBackend: String, CaseIterable, Identifiable {
+    case cpuSafe = "cpu_safe"
+    case metalGPU = "metal_gpu"
+
+    var id: String { rawValue }
+
+    var labelVI: String {
+        switch self {
+        case .cpuSafe: return "CPU an toàn (4 luồng)"
+        case .metalGPU: return "Metal GPU"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .cpuSafe: return "CPU · 4T"
+        case .metalGPU: return "Metal"
+        }
+    }
+
+    var gpuLayers: Int {
+        switch self {
+        case .cpuSafe: return 0
+        case .metalGPU: return 99
+        }
+    }
+}
+
 struct BrainMessage: Identifiable, Equatable {
     let id = UUID()
     let role: String // "user", "assistant", "system_note"
@@ -22,48 +64,70 @@ struct PendingApprovalItem: Identifiable {
     let rawJSON: String?
 }
 
-/// Manages offline Gemma 3 1B Q4_K_M inference via `PineLlamaBridge` (Metal, `num_ctx=2048`),
-/// ARTEX Planner/Approval Gate, Receipt verification, and Budget Governor checks.
+/// Manages offline Gemma 3 1B Q4_K_M inference via async `PineLlamaBridge`,
+/// separating natural Chat mode from opt-in JSON Tool planning, with ARTEX Approval Gate,
+/// Receipt verification, Budget Governor checks, and explicit manual load/unload controls.
 @MainActor
 final class LocalBrainEngine: ObservableObject {
+    static let chatSystemPrompt =
+        "Bạn là trợ lý cá nhân PinePocket chạy ngoại tuyến trên iPhone. Trả lời tự nhiên, ngắn gọn, thân thiện bằng đúng ngôn ngữ người dùng (tiếng Việt hoặc tiếng Anh). Không xuất mã JSON, không bọc ```json và không liệt kê công cụ trừ khi được yêu cầu rõ ràng."
+
     @Published var messages: [BrainMessage] = []
     @Published var promptInput: String = ""
+    @Published var brainMode: BrainMode = .chat
+    @Published var backend: InferenceBackend = .cpuSafe {
+        didSet {
+            gpuLayers = backend.gpuLayers
+        }
+    }
     @Published var isGenerating: Bool = false
+    @Published var isLoadingModel: Bool = false
+    @Published var loadProgressText: String?
     @Published var pendingApproval: PendingApprovalItem?
     @Published var modelLoaded: Bool = false
+    @Published private(set) var kvCacheActive: Bool = false
     @Published var activeModelName: String = "Chưa nạp .gguf"
     @Published var selectedModelURL: URL?
     @Published var selectedModelIsBuiltIn: Bool = false
     @Published var lastBudgetStatus: BudgetCheckDTO?
     @Published var lastError: String?
-    @Published var numCtx: Int = 2048
+    @Published var numCtx: Int = 1024
     @Published var threads: Int = 4
-    @Published var gpuLayers: Int = 99
+    @Published var gpuLayers: Int = 0
 
     private weak var appState: AppState?
     private let core = PinePocketCoreBridge.shared
+    private var isBound = false
+    private var bridgeInitialized = false
+    private var activeGenerationID: UUID?
 
     func bind(appState: AppState) {
         self.appState = appState
-        modelLoaded = PineLlamaBridge.shared().isModelLoaded
-        if let path = PineLlamaBridge.shared().loadedModelPath {
-            activeModelName = (path as NSString).lastPathComponent
-            selectedModelURL = URL(fileURLWithPath: path)
+        guard !isBound else {
+            consumePendingBrowserHandoff()
+            return
+        }
+        isBound = true
+        appState.memoryArbitrator.isModelLoadedProvider = { [weak self] in
+            self?.modelLoaded ?? false
+        }
+        appState.memoryArbitrator.isKVCacheActiveProvider = { [weak self] in
+            self?.kvCacheActive ?? false
         }
         appState.memoryArbitrator.onUnloadLLMModel = { [weak self] in
-            self?.modelLoaded = false
-            self?.activeModelName = "Đã tạm dỡ (MemoryArbitrator)"
+            guard let self, self.modelLoaded else { return }
+            self.unloadModel()
+            self.lastError = "Đã tạm dỡ model để giữ RAM dưới ngưỡng an toàn iPhone 11."
         }
         appState.memoryArbitrator.onFlushLLMKVCache = { [weak self] in
-            self?.lastError = "Đã tự xả KV-cache để giữ RAM dưới trần iPhone 11."
+            guard let self, self.modelLoaded else { return }
+            self.flushKVCache()
+            self.lastError = "Đã tự xả KV-cache để giữ RAM dưới ngưỡng an toàn iPhone 11."
         }
         consumePendingBrowserHandoff()
     }
 
     func syncDefaultModel(from modelService: ModelLibraryService, autoLoad: Bool) {
-        if modelService.models.isEmpty {
-            modelService.refresh()
-        }
         if let chosen = modelService.selectedModel {
             selectedModelURL = chosen.url
             selectedModelIsBuiltIn = chosen.isBuiltIn
@@ -71,8 +135,8 @@ final class LocalBrainEngine: ObservableObject {
                 activeModelName = chosen.isBuiltIn ? "\(chosen.name) (Built-in)" : chosen.name
             }
         }
-        if autoLoad, !modelLoaded, let url = selectedModelURL {
-            _ = loadModel(at: url, isBuiltIn: selectedModelIsBuiltIn)
+        if autoLoad, !modelLoaded, !isLoadingModel, let url = selectedModelURL {
+            loadModelAsync(at: url, isBuiltIn: selectedModelIsBuiltIn)
         }
     }
 
@@ -86,56 +150,147 @@ final class LocalBrainEngine: ObservableObject {
         appState?.pendingBrowserHandoff = nil
     }
 
-    func loadModel(at url: URL, isBuiltIn: Bool = false, cachedSha256: String? = nil) -> Bool {
-        appState?.memoryArbitrator.arbitrate(activeTask: "local_ai", openWebTabs: 1)
-        do {
-            try PineLlamaBridge.shared().loadModel(
-                atPath: url.path,
-                contextSize: numCtx,
-                threads: threads,
-                gpuLayers: gpuLayers
-            )
-            modelLoaded = true
-            selectedModelURL = url
-            selectedModelIsBuiltIn = isBuiltIn
-            activeModelName = isBuiltIn ? "\(url.lastPathComponent) (Built-in)" : url.lastPathComponent
-            lastError = nil
-            let modeLabel = isBuiltIn ? "Built-in, mmap" : "Import_Models, mmap"
-            appState?.recordReceipt(
-                toolName: "llama_load_model",
-                paramsJSON: "{\"model\":\"\(url.lastPathComponent)\",\"source\":\"\(isBuiltIn ? "bundled" : "imported")\",\"num_ctx\":\(numCtx),\"gpu_layers\":\(gpuLayers)}",
-                status: "success",
-                exitCode: 0,
-                artifactSha256: cachedSha256,
-                summary: "Đã nạp mô hình \(url.lastPathComponent) (\(modeLabel), num_ctx=\(numCtx))."
-            )
-            return true
-        } catch {
-            modelLoaded = false
-            lastError = error.localizedDescription
-            return false
+    func loadSelectedModel() {
+        guard let url = selectedModelURL else {
+            lastError = "Chưa tìm thấy tệp .gguf. Vào Tab 5 (Mô hình) để kiểm tra BundledModels hoặc Import_Models."
+            return
         }
+        loadModelAsync(at: url, isBuiltIn: selectedModelIsBuiltIn)
+    }
+
+    func loadModelAsync(at url: URL, isBuiltIn: Bool = false, cachedSha256: String? = nil) {
+        guard !isLoadingModel else { return }
+        isLoadingModel = true
+        lastError = nil
+        loadProgressText = "Đang chuẩn bị nạp model..."
+        selectedModelURL = url
+        selectedModelIsBuiltIn = isBuiltIn
+        bridgeInitialized = true
+
+        let targetCtx = numCtx
+        let targetThreads = threads
+        let targetGPU = gpuLayers
+        let selectedBackend = backend
+        let startedAt = Date()
+
+        appState?.memoryArbitrator.arbitrate(activeTask: "local_ai", openWebTabs: 1)
+        BrainLogger.shared.log(
+            event: "model_load_start",
+            detail: "\(url.lastPathComponent) backend=\(selectedBackend.rawValue) ctx=\(targetCtx) threads=\(targetThreads) gpu=\(targetGPU)",
+            rssMiB: MemoryArbitrator.readProcessFootprintMiB()
+        )
+
+        PineLlamaBridge.shared().loadModel(
+            atPath: url.path,
+            contextSize: targetCtx,
+            threads: targetThreads,
+            gpuLayers: targetGPU,
+            onProgress: { [weak self] step in
+                Task { @MainActor [weak self] in
+                    self?.loadProgressText = step
+                }
+            },
+            completion: { [weak self] success, error in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.isLoadingModel = false
+                    self.loadProgressText = nil
+                    let elapsedMs = Int64(Date().timeIntervalSince(startedAt) * 1000)
+                    let rss = MemoryArbitrator.readProcessFootprintMiB()
+
+                    if success {
+                        self.modelLoaded = true
+                        self.kvCacheActive = false
+                        self.activeModelName = isBuiltIn ? "\(url.lastPathComponent) (Built-in)" : url.lastPathComponent
+                        self.lastError = nil
+                        BrainLogger.shared.log(
+                            event: "model_load_ok",
+                            detail: "\(url.lastPathComponent) elapsed=\(elapsedMs)ms ctx=\(targetCtx) backend=\(selectedBackend.rawValue)",
+                            rssMiB: rss
+                        )
+                        let modeLabel = isBuiltIn ? "Built-in, mmap" : "Import_Models, mmap"
+                        self.appState?.recordReceipt(
+                            toolName: "llama_load_model",
+                            paramsJSON: "{\"model\":\"\(url.lastPathComponent)\",\"source\":\"\(isBuiltIn ? "bundled" : "imported")\",\"backend\":\"\(selectedBackend.rawValue)\",\"num_ctx\":\(targetCtx),\"gpu_layers\":\(targetGPU)}",
+                            status: "success",
+                            exitCode: 0,
+                            artifactSha256: cachedSha256,
+                            summary: "Đã nạp mô hình \(url.lastPathComponent) (\(modeLabel), \(selectedBackend.shortLabel), num_ctx=\(targetCtx))."
+                        )
+                    } else {
+                        let message = error?.localizedDescription ?? "Không thể nạp mô hình."
+                        self.modelLoaded = false
+                        self.kvCacheActive = false
+                        self.lastError = message
+                        BrainLogger.shared.log(
+                            event: "model_load_fail",
+                            detail: "\(url.lastPathComponent) elapsed=\(elapsedMs)ms err=\(message)",
+                            rssMiB: rss
+                        )
+                    }
+                }
+            }
+        )
     }
 
     func unloadModel() {
-        PineLlamaBridge.shared().unloadModel()
+        activeGenerationID = nil
+        isGenerating = false
         modelLoaded = false
-        activeModelName = "Đã dỡ (giải phóng RAM)"
+        kvCacheActive = false
+        isLoadingModel = false
+        loadProgressText = nil
+        if let url = selectedModelURL {
+            activeModelName = selectedModelIsBuiltIn ? "\(url.lastPathComponent) (Built-in)" : url.lastPathComponent
+        } else {
+            activeModelName = "Đã dỡ (giải phóng RAM)"
+        }
+        guard bridgeInitialized else { return }
+        PineLlamaBridge.shared().unloadModel(completion: {
+            BrainLogger.shared.log(
+                event: "model_unload",
+                detail: "released",
+                rssMiB: MemoryArbitrator.readProcessFootprintMiB()
+            )
+        })
     }
 
     func flushKVCache() {
+        guard bridgeInitialized, modelLoaded else { return }
+        kvCacheActive = false
         PineLlamaBridge.shared().flushKVCache()
+        BrainLogger.shared.log(
+            event: "kv_cache_flush",
+            detail: "manual_or_arbitrator",
+            rssMiB: MemoryArbitrator.readProcessFootprintMiB()
+        )
         appState?.showToast("Đã xả KV-cache.")
     }
 
     func stopGeneration() {
-        PineLlamaBridge.shared().cancelGeneration()
+        let wasGenerating = isGenerating || activeGenerationID != nil
+        activeGenerationID = nil
         isGenerating = false
+        guard wasGenerating else { return }
+        if bridgeInitialized {
+            PineLlamaBridge.shared().cancelGeneration()
+        }
+        if let lastIdx = messages.indices.last,
+           messages[lastIdx].role == "assistant",
+           !messages[lastIdx].text.contains("[Đã dừng]") {
+            let trimmed = messages[lastIdx].text.trimmingCharacters(in: .whitespacesAndNewlines)
+            messages[lastIdx].text = trimmed.isEmpty ? "[Đã dừng]" : "\(trimmed)\n[Đã dừng]"
+        }
+        BrainLogger.shared.log(
+            event: "inference_stopped",
+            detail: "user_tap",
+            rssMiB: MemoryArbitrator.readProcessFootprintMiB()
+        )
     }
 
     func sendPrompt() {
         let userText = promptInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !userText.isEmpty, !isGenerating, let appState else { return }
+        guard !userText.isEmpty, !isGenerating, !isLoadingModel, let appState else { return }
 
         // 1. Deterministic Rust Sandbox Guard check BEFORE calling the LLM.
         if let guardDec = try? core.guardCheck(userText), guardDec.blocked {
@@ -157,8 +312,26 @@ final class LocalBrainEngine: ObservableObject {
             return
         }
 
-        // 2. Budget Governor check (system prompt <= 30% num_ctx=2048, retries <= 2/2).
-        let sysPrompt = core.systemPromptV2()
+        // 2. Select system prompt & decoding budget based on explicit mode.
+        let mode = brainMode
+        let sysPrompt: String
+        let maxTokens: Int
+        let temperature: Float
+        let stopOnBalancedJSON: Bool
+        switch mode {
+        case .chat:
+            sysPrompt = Self.chatSystemPrompt
+            maxTokens = 256
+            temperature = 0.45
+            stopOnBalancedJSON = false
+        case .toolJSON:
+            sysPrompt = core.systemPromptV2()
+            maxTokens = 384
+            temperature = 0.15
+            stopOnBalancedJSON = true
+        }
+
+        // 3. Budget Governor check.
         let budget = try? core.budgetCheck(systemPrompt: sysPrompt, numCtx: UInt32(numCtx), retriesUsed: 0)
         lastBudgetStatus = budget
         guard budget?.allowed ?? true else {
@@ -166,68 +339,136 @@ final class LocalBrainEngine: ObservableObject {
             return
         }
 
-        // 3. Arbitrate RAM so background webview tabs suspend before Metal inference.
-        appState.memoryArbitrator.arbitrate(activeTask: "local_ai", openWebTabs: 2)
-
         messages.append(BrainMessage(role: "user", text: userText))
         promptInput = ""
         lastError = nil
 
-        if !PineLlamaBridge.shared().isModelLoaded, let url = selectedModelURL {
-            _ = loadModel(at: url, isBuiltIn: selectedModelIsBuiltIn)
-        }
-
-        guard PineLlamaBridge.shared().isModelLoaded else {
+        // Do NOT auto-load on send to avoid stalling UI; instruct user to tap explicit load button.
+        guard modelLoaded, bridgeInitialized else {
             messages.append(BrainMessage(
                 role: "system_note",
-                text: "Chưa tìm thấy mô hình Built-in (BundledModels) hoặc trong Documents/Import_Models. Vào Tab 5 (Mô hình) để kiểm tra SHA-256 và nạp pinepocket-v2-gemma3-1b-heretic-q4_k_m.gguf."
+                text: "Mô hình chưa được nạp. Hãy chọn backend/num_ctx ở thanh trên và bấm \"Nạp model AI\" trước khi gửi tin nhắn."
             ))
             return
         }
 
+        // 4. Arbitrate RAM so background webview tabs suspend before inference.
+        appState.memoryArbitrator.arbitrate(activeTask: "local_ai", openWebTabs: 2)
+
+        let genID = UUID()
+        activeGenerationID = genID
         isGenerating = true
+        kvCacheActive = true
+
         let assistantIdx = messages.count
         messages.append(BrainMessage(role: "assistant", text: ""))
         let startedAt = Date()
         let planID = "plan_\(UUID().uuidString.prefix(8))"
 
+        BrainLogger.shared.log(
+            event: "inference_start",
+            detail: "mode=\(mode.rawValue) ctx=\(numCtx) max_tokens=\(maxTokens)",
+            rssMiB: MemoryArbitrator.readProcessFootprintMiB()
+        )
+
         PineLlamaBridge.shared().generatePrompt(
             userText,
             systemPrompt: sysPrompt,
-            maxTokens: 320,
-            temperature: 0.2,
+            maxTokens: maxTokens,
+            temperature: temperature,
+            stopOnBalancedJSON: stopOnBalancedJSON,
             onToken: { [weak self] chunk in
                 Task { @MainActor [weak self] in
-                    guard let self, self.messages.indices.contains(assistantIdx) else { return }
+                    guard let self,
+                          self.activeGenerationID == genID,
+                          self.messages.indices.contains(assistantIdx) else { return }
                     self.messages[assistantIdx].text += chunk
                 }
             },
             completion: { [weak self] fullText, cancelled, error in
                 Task { @MainActor [weak self] in
-                    guard let self, self.messages.indices.contains(assistantIdx) else { return }
+                    guard let self,
+                          self.activeGenerationID == genID else { return }
+                    self.activeGenerationID = nil
                     self.isGenerating = false
                     let elapsedMs = Int64(Date().timeIntervalSince(startedAt) * 1000)
+                    let rss = MemoryArbitrator.readProcessFootprintMiB()
+
+                    guard self.messages.indices.contains(assistantIdx) else { return }
 
                     if let error {
                         self.lastError = error.localizedDescription
                         self.messages[assistantIdx].text = "Lỗi suy luận: \(error.localizedDescription)"
+                        BrainLogger.shared.log(
+                            event: "inference_error",
+                            detail: "mode=\(mode.rawValue) elapsed=\(elapsedMs)ms err=\(error.localizedDescription)",
+                            rssMiB: rss
+                        )
                         return
                     }
 
-                    let finalReply = fullText.isEmpty ? self.messages[assistantIdx].text : fullText
+                    let rawReply = fullText.isEmpty ? self.messages[assistantIdx].text : fullText
                     // Second-layer output Sandbox Guard check.
-                    if !finalReply.lowercased().contains("[blocked]"),
-                       let outGuard = try? self.core.guardCheck(finalReply),
+                    if !rawReply.lowercased().contains("[blocked]"),
+                       let outGuard = try? self.core.guardCheck(rawReply),
                        outGuard.blocked {
                         self.messages[assistantIdx].text = "[BLOCKED] Đầu ra bị lớp bảo vệ chặn: \(outGuard.reason)"
                         self.messages[assistantIdx].validationStatus = "Chặn lớp 2 (Rust Guard)"
+                        BrainLogger.shared.log(
+                            event: "inference_blocked_layer2",
+                            detail: "elapsed=\(elapsedMs)ms",
+                            rssMiB: rss
+                        )
                         return
                     }
 
-                    self.messages[assistantIdx].text = cancelled ? "\(finalReply)\n[Đã dừng]" : finalReply
-                    self.inspectAssistantOutput(at: assistantIdx, text: finalReply, planID: planID, durationMs: elapsedMs)
+                    BrainLogger.shared.log(
+                        event: cancelled ? "inference_cancelled" : "inference_done",
+                        detail: "mode=\(mode.rawValue) elapsed=\(elapsedMs)ms chars=\(rawReply.count)",
+                        rssMiB: rss
+                    )
+
+                    switch mode {
+                    case .chat:
+                        let sanitized = Self.sanitizeChatReply(raw: rawReply, userPrompt: userText)
+                        let displayText = cancelled
+                            ? (sanitized.text.isEmpty ? "[Đã dừng]" : "\(sanitized.text)\n[Đã dừng]")
+                            : sanitized.text
+                        self.messages[assistantIdx].text = displayText
+                        self.messages[assistantIdx].jsonPayload = nil
+                        self.messages[assistantIdx].validationStatus = sanitized.note
+                        self.recordInferenceAudit(taskType: "chat", planID: planID, durationMs: elapsedMs)
+                    case .toolJSON:
+                        let cleaned = Self.stripStopMarkers(rawReply)
+                        self.messages[assistantIdx].text = cancelled
+                            ? (cleaned.isEmpty ? "[Đã dừng]" : "\(cleaned)\n[Đã dừng]")
+                            : cleaned
+                        self.inspectAssistantOutput(at: assistantIdx, text: cleaned, planID: planID, durationMs: elapsedMs)
+                    }
                 }
             }
+        )
+    }
+
+    private func recordInferenceAudit(taskType: String, planID: String, durationMs: Int64) {
+        guard let appState else { return }
+        let workerName = backend == .metalGPU ? "llama_metal" : "llama_cpu"
+        let rcpt = appState.recordReceipt(
+            toolName: "local_ai_inference",
+            paramsJSON: "{\"model\":\"\(activeModelName)\",\"num_ctx\":\(numCtx),\"task_type\":\"\(taskType)\",\"backend\":\"\(backend.rawValue)\"}",
+            status: "success",
+            exitCode: 0,
+            artifactSha256: nil,
+            summary: "Suy luận ngoại tuyến hoàn tất (\(durationMs) ms)."
+        )
+        appState.recordExecutionStep(
+            planID: planID,
+            stepIndex: 0,
+            intent: "gemma3_inference",
+            worker: workerName,
+            status: "done",
+            durationMs: durationMs,
+            receiptID: rcpt?.receiptId
         )
     }
 
@@ -264,7 +505,6 @@ final class LocalBrainEngine: ObservableObject {
                 messages[idx].validationStatus = val?.valid == true ? "Schema hợp lệ (\(taskType))" : "Schema lỗi: \(val?.reason ?? "")"
             }
 
-            // If Planner emitted a step needing approval, surface 1-tap Approval Gate.
             if taskType == "planner_json",
                let steps = obj["steps"] as? [[String: Any]],
                let firstNeedsApproval = steps.enumerated().first(where: { ($0.element["needs_approval"] as? Bool) == true }) {
@@ -285,23 +525,7 @@ final class LocalBrainEngine: ObservableObject {
             }
         }
 
-        let rcpt = appState.recordReceipt(
-            toolName: "local_ai_inference",
-            paramsJSON: "{\"model\":\"\(activeModelName)\",\"num_ctx\":\(numCtx),\"task_type\":\"\(taskType)\"}",
-            status: "success",
-            exitCode: 0,
-            artifactSha256: nil,
-            summary: "Suy luận ngoại tuyến hoàn tất (\(durationMs) ms)."
-        )
-        appState.recordExecutionStep(
-            planID: planID,
-            stepIndex: 0,
-            intent: "gemma3_inference",
-            worker: "llama_metal",
-            status: "done",
-            durationMs: durationMs,
-            receiptID: rcpt?.receiptId
-        )
+        recordInferenceAudit(taskType: taskType, planID: planID, durationMs: durationMs)
     }
 
     func approvePendingAction() {
@@ -340,6 +564,77 @@ final class LocalBrainEngine: ObservableObject {
         )
         pendingApproval = nil
         appState.showToast("Đã từ chối bước cần duyệt.")
+    }
+
+    static func stripStopMarkers(_ text: String) -> String {
+        var cleaned = text
+        for marker in ["<end_of_turn>", "<eos>", "</s>", "<start_of_turn>"] {
+            cleaned = cleaned.replacingOccurrences(of: marker, with: "")
+        }
+        return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func sanitizeChatReply(raw: String, userPrompt: String) -> (text: String, note: String?) {
+        let cleaned = stripStopMarkers(raw)
+        guard !cleaned.isEmpty else { return ("", nil) }
+
+        let userLower = userPrompt.lowercased()
+        let userAskedForJSON = userLower.contains("json")
+        guard !userAskedForJSON else {
+            return (cleaned, nil)
+        }
+
+        let trimmedLower = cleaned.lowercased()
+        let startsWithFence = trimmedLower.hasPrefix("```json") || trimmedLower.hasPrefix("```")
+        let looksLikeJSON = cleaned.hasPrefix("{") || startsWithFence
+
+        guard looksLikeJSON,
+              let jsonText = extractJSONObject(from: cleaned),
+              let data = jsonText.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return (cleaned, nil)
+        }
+
+        for key in ["answer", "reply", "message", "response", "summary", "text"] {
+            if let value = obj[key] as? String {
+                let candidate = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !candidate.isEmpty {
+                    return (candidate, "Đã trích nội dung tự nhiên (chế độ Chat thường)")
+                }
+            }
+        }
+
+        if let greeting = naturalGreetingIfApplicable(for: userPrompt) {
+            return (greeting, "Đã lọc khối JSON thừa (chế độ Chat thường)")
+        }
+
+        let toolKeys = ["preset", "steps", "aspect", "threat_profile", "action", "receipt_ids"]
+        if toolKeys.contains(where: { obj[$0] != nil }) {
+            return (
+                "Mô hình trả về cấu trúc lệnh JSON. Hãy chuyển sang chế độ \"Tool (JSON)\" trên thanh đầu để chạy lệnh tự động.",
+                "Gợi ý chuyển sang chế độ Tool (JSON)"
+            )
+        }
+
+        return (
+            "Mô hình vừa xuất khối JSON kỹ thuật không khớp câu trò chuyện thường. Bạn có thể hỏi lại ngắn gọn hoặc chuyển sang chế độ \"Tool (JSON)\".",
+            "Đã ẩn JSON kỹ thuật ở chế độ Chat thường"
+        )
+    }
+
+    private static func naturalGreetingIfApplicable(for prompt: String) -> String? {
+        let trimmed = prompt
+            .lowercased()
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+        let viGreetings = ["xin chào", "chào", "chào bạn", "alo", "hello bạn", "hi bạn"]
+        if viGreetings.contains(trimmed) {
+            return "Chào bạn! Mình là PinePocket chạy ngoại tuyến. Bạn cần mình hỗ trợ gì?"
+        }
+        let enGreetings = ["hello", "hi", "hey", "good morning", "good afternoon", "good evening"]
+        if enGreetings.contains(trimmed) {
+            return "Hi! I'm PinePocket running offline. How can I help you?"
+        }
+        return nil
     }
 
     private static func extractJSONObject(from text: String) -> String? {

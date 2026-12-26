@@ -11,6 +11,8 @@ final class SandboxStorage {
     let vaultsRoot: URL
     let compartmentsRoot: URL
     let exportsRoot: URL
+    let logsRoot: URL
+    let brainLogURL: URL
     let importModelsRoot: URL
 
     private let fm = FileManager.default
@@ -26,18 +28,21 @@ final class SandboxStorage {
         vaultsRoot = appSupportRoot.appendingPathComponent("Vaults", isDirectory: true)
         compartmentsRoot = appSupportRoot.appendingPathComponent("Compartments", isDirectory: true)
         exportsRoot = appSupportRoot.appendingPathComponent("Exports", isDirectory: true)
+        logsRoot = appSupportRoot.appendingPathComponent("logs", isDirectory: true)
+        brainLogURL = logsRoot.appendingPathComponent("brain.log", isDirectory: false)
         importModelsRoot = baseDocs.appendingPathComponent("Import_Models", isDirectory: true)
 
         bootstrapDirectories()
     }
 
     func bootstrapDirectories() {
-        let dirs = [appSupportRoot, vaultsRoot, compartmentsRoot, exportsRoot, importModelsRoot]
+        let dirs = [appSupportRoot, vaultsRoot, compartmentsRoot, exportsRoot, logsRoot, importModelsRoot]
         for dir in dirs {
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
             markExcludedFromBackup(dir)
         }
         markExcludedFromBackup(graphDBURL)
+        markExcludedFromBackup(brainLogURL)
     }
 
     @discardableResult
@@ -86,7 +91,7 @@ final class SandboxStorage {
     }
 
     var allProtectedExcluded: Bool {
-        [appSupportRoot, vaultsRoot, compartmentsRoot, exportsRoot, importModelsRoot]
+        [appSupportRoot, vaultsRoot, compartmentsRoot, exportsRoot, logsRoot, importModelsRoot]
             .allSatisfy { isExcludedFromBackup($0) }
     }
 }

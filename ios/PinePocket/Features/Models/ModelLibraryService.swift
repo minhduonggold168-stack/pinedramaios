@@ -61,11 +61,27 @@ final class ModelLibraryService: ObservableObject {
         return models.first(where: { $0.id == selectedModelID })
     }
 
+    func refreshAsync() async {
+        let cachedHashes: [String: (String?, Bool)] = Dictionary(
+            uniqueKeysWithValues: models.map { ($0.id, ($0.sha256, $0.matchesKnownV2Hash)) }
+        )
+        let sorted = await Task.detached(priority: .userInitiated) {
+            Self.scanModelsOnDisk(cachedHashes: cachedHashes)
+        }.value
+        applyScannedModels(sorted)
+    }
+
     func refresh() {
         let cachedHashes: [String: (String?, Bool)] = Dictionary(
             uniqueKeysWithValues: models.map { ($0.id, ($0.sha256, $0.matchesKnownV2Hash)) }
         )
+        applyScannedModels(Self.scanModelsOnDisk(cachedHashes: cachedHashes))
+    }
 
+    nonisolated private static func scanModelsOnDisk(
+        cachedHashes: [String: (String?, Bool)]
+    ) -> [LocalModelFile] {
+        let fm = FileManager.default
         var discovered: [LocalModelFile] = []
 
         // (a) Read-only built-in models bundled inside Payload/PinePocket.app/BundledModels/
@@ -119,12 +135,16 @@ final class ModelLibraryService: ObservableObject {
             )
         }
 
-        models = discovered.sorted { lhs, rhs in
+        return discovered.sorted { lhs, rhs in
             if lhs.source != rhs.source {
                 return lhs.isBuiltIn && !rhs.isBuiltIn
             }
             return lhs.name < rhs.name
         }
+    }
+
+    private func applyScannedModels(_ sorted: [LocalModelFile]) {
+        models = sorted
 
         // Restore saved selection if still present, otherwise auto-select best default.
         let savedID = selectedModelID ?? UserDefaults.standard.string(forKey: Self.selectedModelKey)

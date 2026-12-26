@@ -1,6 +1,8 @@
 import SwiftUI
+import UIKit
 
 /// Root 5-tab navigation shell tailored for one-handed iPhone 11 use.
+/// Mounts heavy tabs lazily and dismisses the keyboard cleanly on tab switch.
 struct PinePocketRootView: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.scenePhase) private var scenePhase
@@ -11,6 +13,8 @@ struct PinePocketRootView: View {
     @StateObject private var modelService = ModelLibraryService()
     @StateObject private var mcpService = MCPClientService()
 
+    @State private var mountedTabs: Set<PinePocketTab> = [.browser]
+
     var body: some View {
         ZStack(alignment: .top) {
             TabView(selection: $appState.selectedTab) {
@@ -20,29 +24,53 @@ struct PinePocketRootView: View {
                     }
                     .tag(PinePocketTab.browser)
 
-                BrainView(engine: brainEngine, modelService: modelService)
-                    .tabItem {
-                        Label("AI Cục bộ", systemImage: "cpu")
+                Group {
+                    if mountedTabs.contains(.brain) {
+                        BrainView(engine: brainEngine, modelService: modelService)
+                    } else {
+                        PinePocketTheme.canvas
                     }
-                    .tag(PinePocketTab.brain)
+                }
+                .tabItem {
+                    Label("AI Cục bộ", systemImage: "cpu")
+                }
+                .tag(PinePocketTab.brain)
 
-                StudioView()
-                    .tabItem {
-                        Label("Studio", systemImage: "cube.transparent")
+                Group {
+                    if mountedTabs.contains(.studio) {
+                        StudioView(isActive: appState.selectedTab == .studio)
+                    } else {
+                        PinePocketTheme.canvas
                     }
-                    .tag(PinePocketTab.studio)
+                }
+                .tabItem {
+                    Label("Studio", systemImage: "cube.transparent")
+                }
+                .tag(PinePocketTab.studio)
 
-                VaultOpsecView(vaultManager: vaultManager)
-                    .tabItem {
-                        Label("Vault", systemImage: "lock.shield")
+                Group {
+                    if mountedTabs.contains(.vault) {
+                        VaultOpsecView(vaultManager: vaultManager)
+                    } else {
+                        PinePocketTheme.canvas
                     }
-                    .tag(PinePocketTab.vault)
+                }
+                .tabItem {
+                    Label("Vault", systemImage: "lock.shield")
+                }
+                .tag(PinePocketTab.vault)
 
-                ModelsResourcesView(
-                    brainEngine: brainEngine,
-                    modelService: modelService,
-                    mcpService: mcpService
-                )
+                Group {
+                    if mountedTabs.contains(.models) {
+                        ModelsResourcesView(
+                            brainEngine: brainEngine,
+                            modelService: modelService,
+                            mcpService: mcpService
+                        )
+                    } else {
+                        PinePocketTheme.canvas
+                    }
+                }
                 .tabItem {
                     Label("Mô hình", systemImage: "slider.horizontal.3")
                 }
@@ -64,8 +92,11 @@ struct PinePocketRootView: View {
         }
         .animation(.easeOut(duration: 0.18), value: appState.toastMessage)
         .onAppear {
-            modelService.refresh()
-            brainEngine.syncDefaultModel(from: modelService, autoLoad: false)
+            brainEngine.bind(appState: appState)
+            Task {
+                await modelService.refreshAsync()
+                brainEngine.syncDefaultModel(from: modelService, autoLoad: false)
+            }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background {
@@ -74,6 +105,8 @@ struct PinePocketRootView: View {
             }
         }
         .onChange(of: appState.selectedTab) { _, tab in
+            mountedTabs.insert(tab)
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
             let taskName: String
             switch tab {
             case .browser: taskName = "browser"

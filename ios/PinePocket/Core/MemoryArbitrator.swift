@@ -4,16 +4,21 @@ import UIKit
 
 /// Monitors live process RAM footprint (`task_vm_info`) and `didReceiveMemoryWarningNotification`,
 /// delegating arbitration decisions to Rust `pinepocket_memory_arbitrate` to keep iPhone 11 peak <= 1.8–2.0 GiB.
+/// Never touches the llama bridge directly so startup and tab switches stay completely lazy.
 @MainActor
 final class MemoryArbitrator: ObservableObject {
     @Published private(set) var currentRSSMiB: UInt32 = 0
+    @Published private(set) var warningThresholdMiB: UInt32 = 1350
     @Published private(set) var ceilingMiB: UInt32 = 1950
+    @Published private(set) var isAboveSafeWarningThreshold: Bool = false
     @Published private(set) var severity: String = "normal"
     @Published private(set) var lastReasons: [String] = []
     @Published private(set) var recommendedVideoResolution: String = "1080p"
     @Published private(set) var recommendedClayMode: Bool = false
     @Published private(set) var memoryWarningCount: Int = 0
 
+    var isModelLoadedProvider: (() -> Bool)?
+    var isKVCacheActiveProvider: (() -> Bool)?
     var onSuspendBackgroundWebTabs: (() -> Void)?
     var onFlushLLMKVCache: (() -> Void)?
     var onUnloadLLMModel: (() -> Void)?
@@ -22,6 +27,7 @@ final class MemoryArbitrator: ObservableObject {
     private var pollTimer: Timer?
     private var lastActiveTask: String = "browser"
     private var lastOpenWebTabs: Int = 1
+    private var lastWarningLogAt: Date?
 
     init() {
         refreshFootprint()
@@ -34,7 +40,7 @@ final class MemoryArbitrator: ObservableObject {
                 self?.handleMemoryWarning()
             }
         }
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.refreshFootprint()
             }
@@ -49,7 +55,14 @@ final class MemoryArbitrator: ObservableObject {
     }
 
     func refreshFootprint() {
-        currentRSSMiB = Self.readProcessFootprintMiB()
+        let latest = Self.readProcessFootprintMiB()
+        if latest != currentRSSMiB {
+            currentRSSMiB = latest
+        }
+        let above = latest >= warningThresholdMiB
+        if above != isAboveSafeWarningThreshold {
+            isAboveSafeWarningThreshold = above
+        }
     }
 
     func arbitrate(activeTask: String, openWebTabs: Int, forceWarning: Bool = false) {
@@ -57,12 +70,15 @@ final class MemoryArbitrator: ObservableObject {
         lastOpenWebTabs = openWebTabs
         refreshFootprint()
 
+        let modelLoaded = isModelLoadedProvider?() ?? false
+        let kvActive = isKVCacheActiveProvider?() ?? false
+
         let snap = MemorySnapshotDTO(
             currentRssMib: currentRSSMiB,
             activeTask: activeTask,
             openWebTabs: UInt32(max(0, openWebTabs)),
-            modelLoaded: PineLlamaBridge.shared().isModelLoaded,
-            kvCacheActive: PineLlamaBridge.shared().isKVCacheActive,
+            modelLoaded: modelLoaded,
+            kvCacheActive: kvActive,
             receivedMemoryWarning: forceWarning
         )
 
@@ -70,31 +86,61 @@ final class MemoryArbitrator: ObservableObject {
             return
         }
 
+        var nextSeverity = plan.severity
+        var nextReasons = plan.reasons
+        var nextClayMode = plan.recommended3dClayMode
+        var shouldFlushKV = plan.flushLlmKvCache && (kvActive || modelLoaded)
+
+        if currentRSSMiB >= warningThresholdMiB {
+            isAboveSafeWarningThreshold = true
+            if nextSeverity == "normal" {
+                nextSeverity = "elevated"
+            }
+            nextClayMode = true
+            nextReasons.append("RAM đạt \(currentRSSMiB) MiB (ngưỡng cảnh báo Free Apple ID \(warningThresholdMiB) MiB).")
+            if kvActive {
+                shouldFlushKV = true
+            }
+            let now = Date()
+            if forceWarning || lastWarningLogAt == nil || now.timeIntervalSince(lastWarningLogAt ?? .distantPast) >= 30.0 {
+                lastWarningLogAt = now
+                BrainLogger.shared.log(
+                    event: "ram_warning",
+                    detail: "task=\(activeTask) rss=\(currentRSSMiB)MiB threshold=\(warningThresholdMiB)MiB",
+                    rssMiB: currentRSSMiB
+                )
+            }
+        }
+
         ceilingMiB = plan.ceilingMib
-        severity = plan.severity
-        lastReasons = plan.reasons
+        severity = nextSeverity
+        lastReasons = nextReasons
         recommendedVideoResolution = plan.recommendedVideoResolution
-        recommendedClayMode = plan.recommended3dClayMode
+        recommendedClayMode = nextClayMode
 
         if plan.suspendBackgroundWebTabs || plan.releaseWebviewSnapshots {
             onSuspendBackgroundWebTabs?()
         }
-        if plan.flushLlmKvCache {
-            PineLlamaBridge.shared().flushKVCache()
+        if shouldFlushKV {
             onFlushLLMKVCache?()
         }
-        if plan.unloadLlmModel {
-            PineLlamaBridge.shared().unloadModel()
+        if plan.unloadLlmModel && modelLoaded {
             onUnloadLLMModel?()
         }
     }
 
     func handleMemoryWarning() {
         memoryWarningCount += 1
+        refreshFootprint()
+        BrainLogger.shared.log(
+            event: "ios_memory_warning",
+            detail: "count=\(memoryWarningCount)",
+            rssMiB: currentRSSMiB
+        )
         arbitrate(activeTask: lastActiveTask, openWebTabs: lastOpenWebTabs, forceWarning: true)
     }
 
-    private static func readProcessFootprintMiB() -> UInt32 {
+    nonisolated static func readProcessFootprintMiB() -> UInt32 {
         var info = task_vm_info_data_t()
         var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
         let kerr = withUnsafeMutablePointer(to: &info) { ptr in

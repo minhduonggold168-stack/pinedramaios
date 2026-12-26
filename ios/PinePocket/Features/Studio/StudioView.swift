@@ -6,6 +6,7 @@ import SwiftUI
 /// with default-ON EXIF/GPS/Metadata scrubbing and SHA-256 Receipt after every export.
 struct StudioView: View {
     @EnvironmentObject private var appState: AppState
+    var isActive: Bool = true
 
     @State private var selectedPreset: Studio3DPreset = .voxelDay
     @State private var clayMode = false
@@ -56,7 +57,7 @@ struct StudioView: View {
     private var viewport3DCard: some View {
         VStack(alignment: .leading, spacing: 8) {
             ZStack(alignment: .topLeading) {
-                SceneKitPreview(preset: selectedPreset, clayMode: clayMode, wireframe: wireframe)
+                SceneKitPreview(preset: selectedPreset, clayMode: clayMode, wireframe: wireframe, isActive: isActive)
                     .frame(height: 240)
                     .clipShape(RoundedRectangle(cornerRadius: 10))
 
@@ -298,18 +299,44 @@ private struct SceneKitPreview: UIViewRepresentable {
     let preset: Studio3DPreset
     let clayMode: Bool
     let wireframe: Bool
+    let isActive: Bool
+
+    final class Coordinator {
+        var lastPreset: Studio3DPreset?
+        var lastClayMode: Bool?
+        var lastWireframe: Bool?
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
 
     func makeUIView(context: Context) -> SCNView {
         let view = SCNView()
         view.allowsCameraControl = true
         view.autoenablesDefaultLighting = false
         view.antialiasingMode = .multisampling2X
-        view.preferredFramesPerSecond = 30
+        view.preferredFramesPerSecond = 24
+        view.rendersContinuously = false
         view.scene = Studio3DSceneBuilder.buildScene(preset: preset, clayMode: clayMode, wireframe: wireframe)
+        view.isPlaying = isActive
+        view.scene?.isPaused = !isActive
+        context.coordinator.lastPreset = preset
+        context.coordinator.lastClayMode = clayMode
+        context.coordinator.lastWireframe = wireframe
         return view
     }
 
     func updateUIView(_ uiView: SCNView, context: Context) {
-        uiView.scene = Studio3DSceneBuilder.buildScene(preset: preset, clayMode: clayMode, wireframe: wireframe)
+        let coord = context.coordinator
+        if coord.lastPreset != preset || coord.lastClayMode != clayMode || coord.lastWireframe != wireframe {
+            uiView.scene = Studio3DSceneBuilder.buildScene(preset: preset, clayMode: clayMode, wireframe: wireframe)
+            coord.lastPreset = preset
+            coord.lastClayMode = clayMode
+            coord.lastWireframe = wireframe
+        }
+        uiView.rendersContinuously = false
+        uiView.isPlaying = isActive
+        uiView.scene?.isPaused = !isActive
     }
 }
