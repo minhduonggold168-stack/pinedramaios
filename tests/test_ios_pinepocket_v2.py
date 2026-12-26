@@ -220,14 +220,28 @@ class PinePocketV2Tests(unittest.TestCase):
         self.assertIn("-lpinepocket_core", yml)
         self.assertIn("-lllama_ios", yml)
         self.assertIn("CODE_SIGNING_ALLOWED: NO", yml)
+        self.assertIn("- path: Bridge", yml)
+        self.assertIn("- path: Core", yml)
+        self.assertIn("- path: Features", yml)
+        self.assertNotIn("- path: .", yml)
 
         wf = WORKFLOW_PATH.read_text(encoding="utf-8")
-        self.assertIn("aarch64-apple-ios", wf)
-        self.assertIn("GGML_METAL=ON", wf)
-        self.assertIn("GGML_OPENMP=OFF", wf)
-        self.assertIn("GGML_RPC=OFF", wf)
-        self.assertIn("PinePocket-v2-unsigned.ipa", wf)
-        self.assertIn("cargo test --manifest-path crates/pinepocket-core/Cargo.toml", wf)
+        for token in (
+            "aarch64-apple-ios",
+            "GGML_METAL=ON",
+            "GGML_OPENMP=OFF",
+            "GGML_RPC=OFF",
+            "PinePocket-v2-unsigned.ipa",
+            "SHA256SUMS.txt",
+            "cargo test --manifest-path crates/pinepocket-core/Cargo.toml",
+            "contents: write",
+            "pinepocket-v2.*",
+            "publish_release",
+            "release_tag",
+            "gh release create",
+            "--latest=false",
+        ):
+            self.assertIn(token, wf, f"Missing workflow token: {token}")
         self.assertNotIn("altool", wf)
 
 

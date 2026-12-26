@@ -20,13 +20,12 @@ targets:
     type: application
     platform: iOS
     sources:
-      - path: .
-        excludes:
-          - project.yml
-          - Info.plist
-          - Vendor/llama.cpp
-          - Vendor/lib
-          - Vendor/include
+      - path: PinePocketApp.swift
+      - path: PinePocketRootView.swift
+      - path: Assets.xcassets
+      - path: Bridge
+      - path: Core
+      - path: Features
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.pinepocket.app
