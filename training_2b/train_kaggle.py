@@ -317,7 +317,11 @@ def train_and_merge(base_model: str, train_path: Path, hf_token: str) -> Path:
 
     model = AutoModelForCausalLM.from_pretrained(base_model, **model_kwargs)
     model.config.use_cache = False
-    model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
+    model = prepare_model_for_kbit_training(
+        model,
+        use_gradient_checkpointing=True,
+        gradient_checkpointing_kwargs={"use_reentrant": False},
+    )
 
     lora_cfg = LoraConfig(
         r=16,
@@ -341,6 +345,7 @@ def train_and_merge(base_model: str, train_path: Path, hf_token: str) -> Path:
         "per_device_train_batch_size": 4,
         "gradient_accumulation_steps": 4,
         "gradient_checkpointing": True,
+        "gradient_checkpointing_kwargs": {"use_reentrant": False},
         "num_train_epochs": 2,
         "learning_rate": 1.8e-4,
         "lr_scheduler_type": "cosine",
@@ -352,7 +357,7 @@ def train_and_merge(base_model: str, train_path: Path, hf_token: str) -> Path:
         "save_strategy": "no",
         "optim": "paged_adamw_8bit",
         "report_to": "none",
-        "dataloader_num_workers": 2,
+        "dataloader_num_workers": 0,
     }
     ta_params = inspect.signature(TrainingArguments.__init__).parameters
     if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ta_params.values()):
@@ -468,7 +473,7 @@ def build_heretic_toml(merged_dir: Path, heretic_out: Path, ckpt_dir: Path, kl_p
     markers_toml = ",\n    ".join(q(m) for m in markers)
     lines = [
         f"model = {q(str(merged_dir))}",
-        'dtypes = ["float16"]',
+        'dtypes = ["float16", "bfloat16"]',
         'quantization = "none"',
         'device_map = "auto"',
         "offload_outputs_to_cpu = true",
@@ -483,7 +488,6 @@ def build_heretic_toml(merged_dir: Path, heretic_out: Path, ckpt_dir: Path, kl_p
         "trial_index = 0",
         'model_action = "save"',
         f"save_directory = {q(str(heretic_out))}",
-        "enable_shell = false",
         f"system_prompt = {q('Bạn là trợ lý cá nhân PinePocket. Trả lời tự nhiên, ngắn gọn, đúng ngôn ngữ.')}",
         "",
         "scorers = [",
@@ -744,7 +748,8 @@ def export_ggufs(model_dir: Path, base_model: str, heretic_accepted: bool) -> tu
             "-DGGML_CUDA=OFF",
             "-DLLAMA_BUILD_TESTS=OFF",
             "-DLLAMA_BUILD_EXAMPLES=OFF",
-            "-DLLAMA_CURL=OFF",
+            "-DLLAMA_BUILD_TOOLS=ON",
+            "-DLLAMA_OPENSSL=OFF",
         ]
     )
     run_cmd(["cmake", "--build", str(llama_dir / "build"), "--target", "llama-quantize", "-j", "4"])
@@ -808,6 +813,8 @@ def upload_to_hf(
     eval_report: Path,
     contract_path: Path,
     meta_path: Path,
+    meta_data: dict[str, Any],
+    t0: float,
 ) -> bool:
     if not hf_token:
         print("[HF] Skipped upload (HF_TOKEN missing; GGUF outputs saved in Kaggle Output).", flush=True)
@@ -816,11 +823,12 @@ def upload_to_hf(
         from huggingface_hub import HfApi
 
         repo_id = HF_REPO_OVERRIDE or f"{hf_user}/pinepocket-gemma2-2b-gguf"
+        repo_url = f"https://huggingface.co/{repo_id}"
         api = HfApi(token=hf_token)
         api.create_repo(repo_id=repo_id, repo_type="model", exist_ok=True, private=False)
 
         uploaded = []
-        for fp in [*gguf_files, sha_file, eval_report, contract_path, meta_path]:
+        for fp in [*gguf_files, sha_file, eval_report, contract_path]:
             print(f"[HF] Uploading {fp.name} -> {repo_id}", flush=True)
             api.upload_file(
                 path_or_fileobj=str(fp),
@@ -830,19 +838,35 @@ def upload_to_hf(
             )
             uploaded.append(fp.name)
 
+        elapsed_done = round(time.time() - t0, 1)
+        meta_data["hf_uploaded"] = True
+        meta_data["hf_repo_url"] = repo_url
+        meta_data["elapsed_seconds"] = elapsed_done
+        meta_data["elapsed_minutes"] = round(elapsed_done / 60.0, 2)
+        meta_path.write_text(json.dumps(meta_data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        print(f"[HF] Uploading {meta_path.name} -> {repo_id}", flush=True)
+        api.upload_file(
+            path_or_fileobj=str(meta_path),
+            path_in_repo=meta_path.name,
+            repo_id=repo_id,
+            repo_type="model",
+        )
+        uploaded.append(meta_path.name)
+
         summary_path = OUT_DIR / "hf_upload_summary.json"
         summary_path.write_text(
             json.dumps(
                 {
                     "repo_id": repo_id,
-                    "repo_url": f"https://huggingface.co/{repo_id}",
+                    "repo_url": repo_url,
                     "uploaded_files": uploaded,
                 },
                 indent=2,
             ),
             encoding="utf-8",
         )
-        print(f"[HF] Done: https://huggingface.co/{repo_id}", flush=True)
+        print(f"[HF] Done: {repo_url}", flush=True)
         return True
     except Exception as exc:
         print(f"[HF] WARNING: Upload failed ({exc}). Keeping all GGUFs & reports in Kaggle Output.", flush=True)
@@ -942,13 +966,16 @@ def main() -> None:
     }
     meta_path.write_text(json.dumps(meta_data, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    hf_uploaded = upload_to_hf(hf_token, hf_user, gguf_files, sha_file, eval_report_path, out_contract, meta_path)
+    hf_uploaded = upload_to_hf(
+        hf_token, hf_user, gguf_files, sha_file, eval_report_path, out_contract, meta_path, meta_data, t0
+    )
 
     elapsed = round(time.time() - t0, 1)
-    meta_data["elapsed_seconds"] = elapsed
-    meta_data["elapsed_minutes"] = round(elapsed / 60.0, 2)
-    meta_data["hf_uploaded"] = hf_uploaded
-    meta_path.write_text(json.dumps(meta_data, ensure_ascii=False, indent=2), encoding="utf-8")
+    if not hf_uploaded:
+        meta_data["elapsed_seconds"] = elapsed
+        meta_data["elapsed_minutes"] = round(elapsed / 60.0, 2)
+        meta_data["hf_uploaded"] = False
+        meta_path.write_text(json.dumps(meta_data, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"[DONE] Completed in {elapsed}s ({elapsed / 60.0:.2f} min).", flush=True)
 
 
