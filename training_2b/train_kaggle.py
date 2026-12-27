@@ -15,6 +15,7 @@ Steps:
 
 import gc
 import hashlib
+import inspect
 import json
 import os
 
@@ -335,25 +336,31 @@ def train_and_merge(base_model: str, train_path: Path, hf_token: str) -> Path:
     ds = Dataset.from_dict({"text": texts}).map(tok_fn, batched=True, remove_columns=["text"])
     adapter_dir = WORK_DIR / "lora_adapter"
 
-    args = TrainingArguments(
-        output_dir=str(WORK_DIR / "checkpoints"),
-        per_device_train_batch_size=4,
-        gradient_accumulation_steps=4,
-        group_by_length=True,
-        gradient_checkpointing=True,
-        num_train_epochs=2,
-        learning_rate=1.8e-4,
-        lr_scheduler_type="cosine",
-        warmup_steps=12,
-        max_grad_norm=0.3,
-        fp16=True,
-        bf16=False,
-        logging_steps=20,
-        save_strategy="no",
-        optim="paged_adamw_8bit",
-        report_to="none",
-        dataloader_num_workers=2,
-    )
+    ta_kwargs: dict[str, Any] = {
+        "output_dir": str(WORK_DIR / "checkpoints"),
+        "per_device_train_batch_size": 4,
+        "gradient_accumulation_steps": 4,
+        "gradient_checkpointing": True,
+        "num_train_epochs": 2,
+        "learning_rate": 1.8e-4,
+        "lr_scheduler_type": "cosine",
+        "warmup_steps": 12,
+        "max_grad_norm": 0.3,
+        "fp16": True,
+        "bf16": False,
+        "logging_steps": 20,
+        "save_strategy": "no",
+        "optim": "paged_adamw_8bit",
+        "report_to": "none",
+        "dataloader_num_workers": 2,
+    }
+    ta_params = inspect.signature(TrainingArguments.__init__).parameters
+    if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ta_params.values()):
+        for k in list(ta_kwargs.keys()):
+            if k not in ta_params:
+                print(f"[TRAIN] Dropping unsupported TrainingArguments key: {k}", flush=True)
+                ta_kwargs.pop(k)
+    args = TrainingArguments(**ta_kwargs)
     trainer = Trainer(
         model=model,
         args=args,
