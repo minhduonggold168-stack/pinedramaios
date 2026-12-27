@@ -248,9 +248,9 @@ def install_python_deps() -> None:
         "bitsandbytes>=0.45.0",
         "peft>=0.15.0",
         "accelerate>=1.0.0",
-        "transformers>=4.46.0",
+        "transformers>=5.18.0,<5.25.0",
         "datasets>=3.0.0",
-        "huggingface_hub>=0.25.0",
+        "huggingface_hub>=1.33.0,<2.0.0",
         "sentencepiece",
         "protobuf",
         "pyyaml",
@@ -878,6 +878,8 @@ def main() -> None:
     WORK_DIR.mkdir(parents=True, exist_ok=True)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     hf_token, token_source = get_hf_token()
+    if hf_token:
+        os.environ["HF_TOKEN"] = hf_token
     base_model, hf_user = resolve_base_model_and_hf_user(hf_token, token_source)
 
     contract_path = ensure_data_file("schema_contract.json")
