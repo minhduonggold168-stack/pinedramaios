@@ -92,11 +92,13 @@ $cfg = Get-Content $ConfigPath -Raw | ConvertFrom-Json
 $HfRepo = [string]$cfg.hf_repo
 $GgufName = if ($cfg.gguf_filename) { [string]$cfg.gguf_filename } else { "pineplay-pc-gemma4-e4b-q4_k_m.gguf" }
 $OllamaModel = if ($cfg.ollama_model) { [string]$cfg.ollama_model } else { "pineplay-pc-v1" }
-$KernelId = [string]$cfg.kaggle_kernel_id
-$AuthDatasetId = [string]$cfg.kaggle_auth_dataset_id
-$HasKaggleCli = [bool](Get-Command kaggle -ErrorAction SilentlyContinue)
+$HfOnly = if ($null -ne $cfg.hf_only) { [bool]$cfg.hf_only } else { -not [bool]$cfg.kaggle_kernel_id }
+$KernelId = if ($HfOnly) { "" } else { [string]$cfg.kaggle_kernel_id }
+$AuthDatasetId = if ($HfOnly) { "" } else { [string]$cfg.kaggle_auth_dataset_id }
+$HasKaggleCli = (-not $HfOnly) -and [bool](Get-Command kaggle -ErrorAction SilentlyContinue)
+$ModeLabel = if ($HfOnly) { "hf_only" } else { "kaggle+hf" }
 
-Write-WatchLog "Watcher started | hf_repo=$HfRepo | gguf=$GgufName | target_ollama=$OllamaModel | kernel=$KernelId | max_hours=$MaxHours"
+Write-WatchLog "Watcher started | mode=$ModeLabel | hf_repo=$HfRepo | gguf=$GgufName | target_ollama=$OllamaModel | kernel=$KernelId | max_hours=$MaxHours"
 
 $MaxTicks = [int](($MaxHours * 3600) / $PollIntervalSec)
 $QueuedSince = $null
@@ -107,9 +109,9 @@ $KernelTerminalError = $false
 
 for ($tick = 1; $tick -le $MaxTicks; $tick++) {
     $hfToken = Get-HfToken
-    $statusText = "no_kernel_configured"
+    $statusText = if ($HfOnly) { "hf_only" } else { "no_kernel_configured" }
 
-    if ($KernelId -and $HasKaggleCli) {
+    if ((-not $HfOnly) -and $KernelId -and $HasKaggleCli) {
         try {
             $statusText = ((kaggle kernels status $KernelId 2>&1) -join " ").Trim()
         } catch {
