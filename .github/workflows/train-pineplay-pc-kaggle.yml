@@ -1,0 +1,73 @@
+name: Train PinePlay PC (Gemma 4 E4B) on Kaggle GPU
+
+on:
+  push:
+    branches:
+      - feat/pineplay-pc-model
+    paths:
+      - "training_pc/**"
+      - ".github/workflows/train-pineplay-pc-kaggle.yml"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Execution mode"
+        required: true
+        default: "validate_only"
+        type: choice
+        options:
+          - validate_only
+          - push_only
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate training_pc scripts, dataset & secrets hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Syntax check & validate dataset
+        run: |
+          set -euo pipefail
+          python3 -m py_compile training_pc/build_dataset.py training_pc/train_pc_kaggle.py
+          python3 training_pc/build_dataset.py --check
+          python3 - <<'PY'
+          import json, pathlib
+          meta = json.loads(pathlib.Path("training_pc/kernel-metadata.json").read_text(encoding="utf-8"))
+          assert isinstance(meta, dict) and meta.get("enable_gpu") is True
+          print("OK kernel-metadata.json")
+          PY
+
+      - name: Scan for leaked secrets or forbidden binaries
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re, subprocess, sys
+          tracked = subprocess.check_output(["git", "ls-files"]).decode("utf-8").splitlines()
+          bad = [f for f in tracked if f.lower().endswith((".gguf", ".safetensors", ".zip")) or f.endswith(("kaggle.json", ".env"))]
+          if bad:
+              print("ERROR: forbidden tracked files:", bad)
+              sys.exit(1)
+          pats = [
+              re.compile(r"hf_[A-Za-z0-9]{12,}"),
+              re.compile(r"KGAT_[A-Za-z0-9_]{12,}"),
+              re.compile(r"ghp_[A-Za-z0-9]{16,}"),
+              re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+          ]
+          for f in tracked:
+              if f.startswith("training_pc/") or f == ".github/workflows/train-pineplay-pc-kaggle.yml":
+                  txt = open(f, "r", encoding="utf-8").read()
+                  for p in pats:
+                      if p.search(txt):
+                          print("ERROR: secret pattern in", f)
+                          sys.exit(1)
+          print("OK: zero leaked secrets")
+          PY
