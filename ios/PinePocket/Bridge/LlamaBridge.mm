@@ -2,8 +2,10 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <mach/mach.h>
 #import <os/lock.h>
+#import <os/proc.h>
 #include <atomic>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #if __has_include("llama.h")
@@ -23,9 +25,47 @@ static uint64_t PineCurrentFootprintMiB(void) {
     return (uint64_t)(info.phys_footprint / (1024 * 1024));
 }
 
+static uint64_t PineAvailableMemoryMiB(void) {
+#if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+    size_t avail = os_proc_available_memory();
+    return (uint64_t)(avail / (1024 * 1024));
+#else
+    return 0;
+#endif
+}
+
 static BOOL PineIsLowRAMDevice(void) {
     return [NSProcessInfo processInfo].physicalMemory <= 4500000000ULL;
 }
+
+#if PINE_HAS_LLAMA_CPP
+template <typename T, typename = void>
+struct PineHasUseMmap : std::false_type {};
+template <typename T>
+struct PineHasUseMmap<T, std::void_t<decltype(std::declval<T &>().use_mmap)>> : std::true_type {};
+
+template <typename T>
+static inline void PineTryEnableMmap(T &mparams) {
+    if constexpr (PineHasUseMmap<T>::value) {
+        mparams.use_mmap = true;
+    }
+}
+
+template <typename T, typename = void>
+struct PineHasKVTypes : std::false_type {};
+template <typename T>
+struct PineHasKVTypes<T, std::void_t<decltype(std::declval<T &>().type_k), decltype(std::declval<T &>().type_v)>> : std::true_type {};
+
+template <typename T>
+static inline bool PineTryEnableQ8KVCache(T &cparams) {
+    if constexpr (PineHasKVTypes<T>::value) {
+        cparams.type_k = GGML_TYPE_Q8_0;
+        cparams.type_v = GGML_TYPE_Q8_0;
+        return true;
+    }
+    return false;
+}
+#endif
 
 static NSArray<NSString *> *PineStopSequences(void) {
     static NSArray<NSString *> *stops = nil;
@@ -66,6 +106,8 @@ static BOOL PineTruncateAtStopSequence(NSMutableString *output) {
 #endif
 }
 @property (nonatomic, readwrite, copy, nullable) NSString *loadedModelPath;
+@property (nonatomic, readwrite, copy, nullable) NSString *loadedModelDisplayName;
+@property (nonatomic, readwrite, copy, nullable) NSString *lastLoadError;
 @property (nonatomic, readwrite) NSInteger activeContextSize;
 @end
 
@@ -78,6 +120,14 @@ static BOOL PineTruncateAtStopSequence(NSMutableString *output) {
         instance = [[PineLlamaBridge alloc] initPrivate];
     });
     return instance;
+}
+
++ (uint64_t)availableMemoryMiB {
+    return PineAvailableMemoryMiB();
+}
+
++ (uint64_t)currentFootprintMiBStatic {
+    return PineCurrentFootprintMiB();
 }
 
 - (instancetype)initPrivate {
@@ -187,6 +237,7 @@ static BOOL PineTruncateAtStopSequence(NSMutableString *output) {
     _ctx = nullptr;
     _model = nullptr;
     self.loadedModelPath = nil;
+    self.loadedModelDisplayName = nil;
     self.activeContextSize = 0;
     os_unfair_lock_unlock(&_stateLock);
 
@@ -211,16 +262,27 @@ static BOOL PineTruncateAtStopSequence(NSMutableString *output) {
     _cancelRequested.store(true);
 
     dispatch_async(_inferenceQueue, ^{
-        if (![[NSFileManager defaultManager] fileExistsAtPath:pathCopy]) {
-            NSError *err = [self makeErrorWithCode:404 message:@"Không tìm thấy tệp mô hình .gguf."];
+        NSString *modelName = [pathCopy lastPathComponent] ?: @"model.gguf";
+        NSFileManager *fm = [NSFileManager defaultManager];
+        if (![fm fileExistsAtPath:pathCopy]) {
+            NSString *msg = [NSString stringWithFormat:@"[file_missing] Không tìm thấy tệp %@ tại %@", modelName, pathCopy];
+            self.lastLoadError = msg;
+            NSError *err = [self makeErrorWithCode:404 message:msg];
             dispatch_async(dispatch_get_main_queue(), ^{
                 completion(NO, err);
             });
             return;
         }
 
+        unsigned long long fileSizeBytes = 0;
+        NSDictionary *attrs = [fm attributesOfItemAtPath:pathCopy error:nil];
+        if (attrs[NSFileSize]) {
+            fileSizeBytes = [attrs[NSFileSize] unsignedLongLongValue];
+        }
+
 #if PINE_HAS_LLAMA_CPP
         [self unloadModelOnQueue];
+        self.lastLoadError = nil;
 
         [self emitProgress:onProgress step:@"1/4 Khởi tạo llama.cpp backend..."];
         if (!self->_backendInitialized.exchange(true)) {
@@ -228,22 +290,31 @@ static BOOL PineTruncateAtStopSequence(NSMutableString *output) {
         }
 
         BOOL lowRAM = PineIsLowRAMDevice();
+        BOOL isLargeModel = (fileSizeBytes >= 1000000000ULL);
         uint64_t footprintBefore = PineCurrentFootprintMiB();
-        if (lowRAM && footprintBefore >= 1450) {
-            NSError *err = [self makeErrorWithCode:507 message:@"Bộ nhớ hiện tại quá cao (≥1450 MiB). Hãy dùng Q3_K_M hoặc dỡ mô hình cũ."];
+        uint64_t availBefore = PineAvailableMemoryMiB();
+        if (lowRAM && ((availBefore > 0 && availBefore < 160) || (availBefore == 0 && footprintBefore >= 1650))) {
+            NSString *msg = [NSString stringWithFormat:@"[oom_guard] RAM quá thấp trước khi nạp %@ (phys_footprint=%llu MiB, còn trống=%llu MiB).", modelName, (unsigned long long)footprintBefore, (unsigned long long)availBefore];
+            self.lastLoadError = msg;
+            NSError *err = [self makeErrorWithCode:507 message:msg];
             dispatch_async(dispatch_get_main_queue(), ^{
                 completion(NO, err);
             });
             return;
         }
 
-        [self emitProgress:onProgress step:@"2/4 Nạp mô hình .gguf (mmap)..."];
+        [self emitProgress:onProgress step:[NSString stringWithFormat:@"2/4 Nạp %@ (mmap)...", modelName]];
         llama_model_params mparams = llama_model_default_params();
         mparams.n_gpu_layers = (int32_t)MAX(0, gpuLayers);
+        PineTryEnableMmap(mparams);
 
         llama_model *loadedModel = llama_model_load_from_file([pathCopy UTF8String], mparams);
         if (!loadedModel) {
-            NSError *err = [self makeErrorWithCode:500 message:@"llama.cpp không thể nạp tệp .gguf (kiểm tra định dạng hoặc bộ nhớ)."];
+            uint64_t fpFail = PineCurrentFootprintMiB();
+            uint64_t avFail = PineAvailableMemoryMiB();
+            NSString *msg = [NSString stringWithFormat:@"[load_failed] llama.cpp không nạp được %@ (%.0f MB; phys_footprint=%llu MiB, còn trống=%llu MiB). Kiểm tra định dạng/SHA hoặc dung lượng RAM.", modelName, (double)fileSizeBytes / (1024.0 * 1024.0), (unsigned long long)fpFail, (unsigned long long)avFail];
+            self.lastLoadError = msg;
+            NSError *err = [self makeErrorWithCode:500 message:msg];
             dispatch_async(dispatch_get_main_queue(), ^{
                 completion(NO, err);
             });
@@ -251,31 +322,49 @@ static BOOL PineTruncateAtStopSequence(NSMutableString *output) {
         }
 
         uint64_t footprintAfterModel = PineCurrentFootprintMiB();
-        if (lowRAM && footprintAfterModel >= 1500) {
+        uint64_t availAfterModel = PineAvailableMemoryMiB();
+        if (lowRAM && ((availAfterModel > 0 && availAfterModel < 140) || (availAfterModel == 0 && footprintAfterModel >= 1750))) {
             llama_model_free(loadedModel);
-            NSError *err = [self makeErrorWithCode:507 message:[NSString stringWithFormat:@"Mô hình vượt ngưỡng an toàn %llu MiB trên máy 4 GB RAM. Đã tự hủy nạp để tránh sập app.", (unsigned long long)footprintAfterModel]];
+            NSString *msg = [NSString stringWithFormat:@"[oom_guard] %@ vượt ngưỡng bộ nhớ sau nạp trọng số (phys_footprint=%llu MiB, còn trống=%llu MiB).", modelName, (unsigned long long)footprintAfterModel, (unsigned long long)availAfterModel];
+            self.lastLoadError = msg;
+            NSError *err = [self makeErrorWithCode:507 message:msg];
             dispatch_async(dispatch_get_main_queue(), ^{
                 completion(NO, err);
             });
             return;
         }
 
-        int32_t safeCtx = lowRAM ? 1024 : (int32_t)MAX(512, MIN(4096, contextSize));
+        int32_t safeCtx;
+        int32_t safeBatch;
+        if (lowRAM) {
+            safeCtx = isLargeModel ? 768 : (int32_t)MAX(512, MIN(1024, contextSize));
+            safeBatch = 128;
+        } else {
+            safeCtx = (int32_t)MAX(512, MIN(4096, contextSize));
+            safeBatch = (int32_t)MIN(256, safeCtx);
+        }
         int32_t safeThreads = (int32_t)MAX(1, MIN(6, threads));
 
-        NSString *step3 = [NSString stringWithFormat:@"3/4 Khởi tạo ngữ cảnh (num_ctx=%d)...", safeCtx];
+        NSString *step3 = [NSString stringWithFormat:@"3/4 Khởi tạo ngữ cảnh (n_ctx=%d, n_batch=%d)...", safeCtx, safeBatch];
         [self emitProgress:onProgress step:step3];
 
         llama_context_params cparams = llama_context_default_params();
         cparams.n_ctx = (uint32_t)safeCtx;
-        cparams.n_batch = (uint32_t)MIN(256, safeCtx);
+        cparams.n_batch = (uint32_t)safeBatch;
         cparams.n_threads = safeThreads;
         cparams.n_threads_batch = safeThreads;
+        if (lowRAM) {
+            PineTryEnableQ8KVCache(cparams);
+        }
 
         llama_context *ctx = llama_init_from_model(loadedModel, cparams);
         if (!ctx) {
             llama_model_free(loadedModel);
-            NSError *err = [self makeErrorWithCode:501 message:@"Không thể khởi tạo ngữ cảnh llama.cpp (áp lực RAM hoặc Metal)."];
+            uint64_t fpCtx = PineCurrentFootprintMiB();
+            uint64_t avCtx = PineAvailableMemoryMiB();
+            NSString *msg = [NSString stringWithFormat:@"[ctx_failed] Không tạo được context cho %@ (n_ctx=%d, n_batch=%d, gpu=%ld; phys_footprint=%llu MiB, còn trống=%llu MiB).", modelName, safeCtx, safeBatch, (long)gpuLayers, (unsigned long long)fpCtx, (unsigned long long)avCtx];
+            self.lastLoadError = msg;
+            NSError *err = [self makeErrorWithCode:501 message:msg];
             dispatch_async(dispatch_get_main_queue(), ^{
                 completion(NO, err);
             });
@@ -283,10 +372,13 @@ static BOOL PineTruncateAtStopSequence(NSMutableString *output) {
         }
 
         uint64_t footprintAfterCtx = PineCurrentFootprintMiB();
-        if (lowRAM && footprintAfterCtx >= 1550) {
+        uint64_t availAfterCtx = PineAvailableMemoryMiB();
+        if (lowRAM && ((availAfterCtx > 0 && availAfterCtx < 120) || (availAfterCtx == 0 && footprintAfterCtx >= 1800))) {
             llama_free(ctx);
             llama_model_free(loadedModel);
-            NSError *err = [self makeErrorWithCode:507 message:[NSString stringWithFormat:@"Bộ nhớ sau nạp đạt %llu MiB trên máy 4 GB RAM. Vui lòng chuyển sang Q3_K_M hoặc Bonsai 2.5 Q2_0.", (unsigned long long)footprintAfterCtx]];
+            NSString *msg = [NSString stringWithFormat:@"[oom_guard] %@ chạm sát giới hạn RAM sau tạo context (phys_footprint=%llu MiB, còn trống=%llu MiB).", modelName, (unsigned long long)footprintAfterCtx, (unsigned long long)availAfterCtx];
+            self.lastLoadError = msg;
+            NSError *err = [self makeErrorWithCode:507 message:msg];
             dispatch_async(dispatch_get_main_queue(), ^{
                 completion(NO, err);
             });
@@ -297,7 +389,9 @@ static BOOL PineTruncateAtStopSequence(NSMutableString *output) {
         self->_model = loadedModel;
         self->_ctx = ctx;
         self.loadedModelPath = pathCopy;
+        self.loadedModelDisplayName = modelName;
         self.activeContextSize = safeCtx;
+        self.lastLoadError = nil;
         os_unfair_lock_unlock(&self->_stateLock);
 
         self->_atomicModelLoaded.store(true);
@@ -339,7 +433,12 @@ static BOOL PineTruncateAtStopSequence(NSMutableString *output) {
 
         if (!model || !ctx || activeCtx <= 0) {
             self->_atomicGenerating.store(false);
-            NSError *err = [self makeErrorWithCode:400 message:@"Mô hình Gemma 3 1B chưa được nạp."];
+            uint64_t fp = PineCurrentFootprintMiB();
+            uint64_t av = PineAvailableMemoryMiB();
+            NSString *reason = self.lastLoadError.length > 0
+                ? self.lastLoadError
+                : [NSString stringWithFormat:@"Mô hình cục bộ chưa sẵn sàng (có thể vừa bị giải phóng RAM: phys_footprint=%llu MiB, còn trống=%llu MiB).", (unsigned long long)fp, (unsigned long long)av];
+            NSError *err = [self makeErrorWithCode:400 message:reason];
             dispatch_async(dispatch_get_main_queue(), ^{
                 completion(@"", NO, err);
             });
@@ -452,10 +551,14 @@ static BOOL PineTruncateAtStopSequence(NSMutableString *output) {
                 cancelled = YES;
                 break;
             }
-            if (lowRAMGen && (step % 16 == 0) && PineCurrentFootprintMiB() >= 1550) {
-                cancelled = YES;
-                hitMemoryCeiling = YES;
-                break;
+            if (lowRAMGen && (step % 16 == 0)) {
+                uint64_t avNow = PineAvailableMemoryMiB();
+                uint64_t fpNow = PineCurrentFootprintMiB();
+                if ((avNow > 0 && avNow < 130) || (avNow == 0 && fpNow >= 1800)) {
+                    cancelled = YES;
+                    hitMemoryCeiling = YES;
+                    break;
+                }
             }
             llama_token nextToken = llama_sampler_sample(genSampler, ctx, -1);
             if (llama_vocab_is_eog(vocab, nextToken)) {

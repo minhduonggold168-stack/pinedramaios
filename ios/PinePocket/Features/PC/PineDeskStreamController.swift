@@ -21,7 +21,10 @@ enum PineDeskStreamMode: String, CaseIterable, Identifiable {
 final class PineDeskStreamController: ObservableObject {
     @Published var streamMode: PineDeskStreamMode = .mjpeg
     @Published private(set) var isConnected: Bool = false
+    @Published private(set) var isConnecting: Bool = false
     @Published private(set) var statusText: String = "Chưa kết nối"
+    @Published private(set) var targetEndpoint: String = ""
+    @Published private(set) var errorSummary: String?
     @Published private(set) var latestFrame: UIImage?
     @Published var webRTCURL: URL?
 
@@ -34,13 +37,18 @@ final class PineDeskStreamController: ObservableObject {
         disconnect()
         boundClient = client
         guard client.isConfigured else {
-            statusText = "Chưa nhập IP Tailscale/LAN của PineDesk PC."
+            isConnecting = false
+            errorSummary = "Chưa nhập IP Tailscale/LAN của PineDesk PC."
+            statusText = errorSummary ?? ""
             client.updateConnectionState(connected: false, message: statusText)
             return
         }
 
-        statusText = "Đang kết nối \(client.host)..."
+        isConnecting = true
+        errorSummary = nil
+        latestFrame = nil
         let token = client.currentToken()
+        let hostPort = "\(client.host):\(client.port)"
 
         // Open WebSocket input channel.
         if let inputURL = client.webSocketURL(path: "/ws/input") {
@@ -55,6 +63,7 @@ final class PineDeskStreamController: ObservableObject {
 
         switch streamMode {
         case .webRTC:
+            targetEndpoint = "http://\(hostPort)/remote/viewer"
             if let base = client.baseURL,
                var comps = URLComponents(url: base.appendingPathComponent("remote/viewer"), resolvingAgainstBaseURL: false) {
                 if let token, !token.isEmpty {
@@ -64,12 +73,16 @@ final class PineDeskStreamController: ObservableObject {
             } else {
                 webRTCURL = client.baseURL?.appendingPathComponent("remote/viewer")
             }
+            isConnecting = false
             isConnected = true
-            statusText = "H.264 · \(client.host)"
-            client.updateConnectionState(connected: true, message: "Đang kết nối PineDesk (\(client.host):\(client.port))")
+            statusText = "H.264 · \(hostPort)"
+            client.updateConnectionState(connected: true, message: "Đang kết nối PineDesk (\(hostPort))")
         case .mjpeg:
+            targetEndpoint = "ws://\(hostPort)/ws/screen"
             guard let screenURL = client.webSocketURL(path: "/ws/screen") else {
-                statusText = "Địa chỉ máy tính không hợp lệ."
+                isConnecting = false
+                errorSummary = "Địa chỉ máy tính không hợp lệ (\(hostPort))."
+                statusText = errorSummary ?? ""
                 client.updateConnectionState(connected: false, message: statusText)
                 return
             }
@@ -80,9 +93,9 @@ final class PineDeskStreamController: ObservableObject {
             let task = URLSession.shared.webSocketTask(with: req)
             task.resume()
             screenSocket = task
-            isConnected = true
-            statusText = "Đang nhận hình ảnh từ \(client.host)"
-            receiveFrames(from: task)
+            isConnected = false
+            statusText = "Đang nhận hình ảnh từ \(hostPort)..."
+            receiveFrames(from: task, client: client)
         }
     }
 
@@ -95,10 +108,13 @@ final class PineDeskStreamController: ObservableObject {
         inputSocket = nil
         webRTCURL = nil
         isConnected = false
+        isConnecting = false
+        errorSummary = nil
         statusText = "Đã ngắt kết nối"
     }
 
-    private func receiveFrames(from socket: URLSessionWebSocketTask) {
+    private func receiveFrames(from socket: URLSessionWebSocketTask, client: PineDeskClient) {
+        let endpoint = targetEndpoint
         receiveTask = Task { [weak self] in
             while !Task.isCancelled {
                 do {
@@ -111,10 +127,13 @@ final class PineDeskStreamController: ObservableObject {
                         }.value
                         if let decoded {
                             self.latestFrame = decoded
+                            self.isConnecting = false
+                            self.errorSummary = nil
                             if !self.isConnected {
                                 self.isConnected = true
+                                self.statusText = "Đã kết nối \(endpoint)"
                             }
-                            if let client = self.boundClient, !client.isConnected {
+                            if !client.isConnected {
                                 client.updateConnectionState(
                                     connected: true,
                                     message: "Đã kết nối PineDesk (\(client.host):\(client.port))"
@@ -127,7 +146,10 @@ final class PineDeskStreamController: ObservableObject {
                            let data = Data(base64Encoded: String(text[text.index(after: comma)...])),
                            let img = UIImage(data: data) {
                             self.latestFrame = img
-                            if let client = self.boundClient, !client.isConnected {
+                            self.isConnecting = false
+                            self.errorSummary = nil
+                            self.isConnected = true
+                            if !client.isConnected {
                                 client.updateConnectionState(
                                     connected: true,
                                     message: "Đã kết nối PineDesk (\(client.host):\(client.port))"
@@ -138,15 +160,55 @@ final class PineDeskStreamController: ObservableObject {
                         break
                     }
                 } catch {
+                    guard let self, !Task.isCancelled else { break }
+                    self.isConnecting = false
+                    self.isConnected = false
+                    let nsErr = error as NSError
+                    let baseDetail = "Mất kết nối luồng màn hình (\(nsErr.domain) \(nsErr.code)): \(error.localizedDescription)"
+                    self.statusText = baseDetail
+                    self.errorSummary = baseDetail
+                    let diagnosed = await self.diagnoseHealthEndpoint(client: client, wsError: error)
                     if !Task.isCancelled {
-                        self?.isConnected = false
-                        let msg = "Mất kết nối luồng màn hình: \(error.localizedDescription)"
-                        self?.statusText = msg
-                        self?.boundClient?.updateConnectionState(connected: false, message: msg, errorDetail: msg)
+                        self.errorSummary = diagnosed
+                        self.statusText = diagnosed
+                        client.updateConnectionState(connected: false, message: diagnosed, errorDetail: diagnosed)
                     }
                     break
                 }
             }
+        }
+    }
+
+    private func diagnoseHealthEndpoint(client: PineDeskClient, wsError: Error) async -> String {
+        let hostPort = "\(client.host):\(client.port)"
+        let nsErr = wsError as NSError
+        guard let base = client.baseURL else {
+            return "Sai địa chỉ máy tính (\(hostPort))."
+        }
+        var req = URLRequest(url: base.appendingPathComponent("health"), timeoutInterval: 3.5)
+        req.httpMethod = "GET"
+        if let token = client.currentToken(), !token.isEmpty {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        do {
+            let (_, response) = try await URLSession.shared.data(for: req)
+            if let http = response as? HTTPURLResponse {
+                switch http.statusCode {
+                case 401:
+                    return "HTTP 401 (Sai Mã kết nối) tại \(hostPort). Kiểm tra lại Mã ghép đôi trong Kho → Kết nối máy tính."
+                case 403:
+                    return "HTTP 403 (Bị chặn truy cập) tại \(hostPort). Chỉ cho phép LAN/Tailscale."
+                case 200...299:
+                    return "Server \(hostPort) đang bật nhưng WebSocket /ws/screen lỗi (code \(nsErr.code)): \(wsError.localizedDescription)"
+                default:
+                    return "HTTP \(http.statusCode) từ \(hostPort) (WebSocket code \(nsErr.code))."
+                }
+            }
+            return "Không đọc được phản hồi HTTP từ \(hostPort) (code \(nsErr.code))."
+        } catch let urlErr as URLError {
+            return "URLError \(urlErr.code.rawValue) khi gọi \(hostPort): \(urlErr.localizedDescription)"
+        } catch {
+            return "Lỗi kết nối \(hostPort) (code \(nsErr.code)): \(error.localizedDescription)"
         }
     }
 

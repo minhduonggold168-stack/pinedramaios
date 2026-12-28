@@ -10,6 +10,8 @@ typedef void (^PineLlamaTokenCallback)(NSString *token);
 @property (nonatomic, readonly) BOOL isKVCacheActive;
 @property (nonatomic, readonly) BOOL isGenerating;
 @property (nonatomic, readonly, copy, nullable) NSString *loadedModelPath;
+@property (nonatomic, readonly, copy, nullable) NSString *loadedModelDisplayName;
+@property (nonatomic, readonly, copy, nullable) NSString *lastLoadError;
 @property (nonatomic, readonly) NSInteger activeContextSize;
 @property (nonatomic, readonly) BOOL backendCompiledWithLlamaCpp;
 @property (nonatomic, readonly, copy) NSString *runtimeVersionLabel;
@@ -17,6 +19,8 @@ typedef void (^PineLlamaTokenCallback)(NSString *token);
 @property (nonatomic, readonly) uint64_t currentFootprintMiB;
 
 + (instancetype)shared;
++ (uint64_t)availableMemoryMiB;
++ (uint64_t)currentFootprintMiBStatic;
 
 - (void)loadModelAtPath:(NSString *)path
             contextSize:(NSInteger)contextSize

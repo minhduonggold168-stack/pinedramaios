@@ -147,6 +147,7 @@ struct PineDeskRemoteView: View {
             }
             .safeAreaPadding(.horizontal)
             .safeAreaPadding(.vertical, 4)
+            .zIndex(10)
         }
         .statusBarHidden(true)
         .onAppear {
@@ -203,20 +204,44 @@ struct PineDeskRemoteView: View {
                         .aspectRatio(contentMode: .fit)
                         .frame(width: geo.size.width, height: geo.size.height)
                 } else {
-                    VStack(spacing: 10) {
-                        ProgressView()
-                            .tint(.white)
-                        Text(stream.statusText)
+                    VStack(spacing: 12) {
+                        if stream.isConnecting {
+                            ProgressView()
+                                .controlSize(.large)
+                                .tint(.white)
+                        } else {
+                            Image(systemName: "wifi.exclamationmark")
+                                .font(.system(size: 32, weight: .semibold))
+                                .foregroundStyle(PinePocketTheme.statusWarn)
+                        }
+
+                        if !stream.targetEndpoint.isEmpty {
+                            Text(stream.targetEndpoint)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.white.opacity(0.65))
+                                .lineLimit(1)
+                        }
+
+                        Text(stream.errorSummary ?? stream.statusText)
                             .font(.subheadline)
-                            .foregroundStyle(.white.opacity(0.85))
+                            .foregroundStyle(.white.opacity(0.9))
+                            .multilineTextAlignment(.center)
+                            .lineLimit(4)
+                            .padding(.horizontal, 28)
+
                         Button("Kết nối lại") {
                             stream.connect(client: pineDeskClient)
                         }
-                        .buttonStyle(.bordered)
-                        .tint(.white)
+                        .buttonStyle(.borderedProminent)
+                        .tint(PinePocketTheme.geminiAccent)
+                        .padding(.top, 2)
                     }
+                    .padding(.top, 44)
+                    .padding(.bottom, 44)
+                    .frame(maxWidth: 520)
                 }
             }
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .center)
             .contentShape(Rectangle())
             .gesture(
                 SpatialTapGesture()

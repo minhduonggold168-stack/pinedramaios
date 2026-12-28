@@ -2,14 +2,24 @@ import Darwin
 import Foundation
 import UIKit
 
-/// Monitors live process RAM footprint (`task_vm_info.phys_footprint`) and `didReceiveMemoryWarningNotification`,
-/// delegating arbitration decisions to Rust `pinepocket_memory_arbitrate`.
-/// Enforces `num_ctx = 1024` and automatic Q4 -> Q3 fallback on <= 4 GB RAM devices (iPhone 11).
+struct MemoryArbitrationOutcome: Equatable {
+    let didUnloadLLM: Bool
+    let didFlushKV: Bool
+    let footprintMiB: UInt32
+    let availableMiB: UInt32
+    let reason: String?
+}
+
+/// Monitors live process memory (`phys_footprint` + `os_proc_available_memory`) and
+/// `didReceiveMemoryWarningNotification`. Releases auxiliary memory (background WebViews,
+/// URLCache, stream/UI buffers) and flushes KV-cache BEFORE touching the loaded LLM so
+/// continuous chat turns on iPhone 11 (4 GB RAM) never thrash into unload loops.
 @MainActor
 final class MemoryArbitrator: ObservableObject {
     @Published private(set) var currentRSSMiB: UInt32 = 0
-    @Published private(set) var warningThresholdMiB: UInt32 = MemoryArbitrator.isLowRAMDevice ? 1250 : 1450
-    @Published private(set) var ceilingMiB: UInt32 = MemoryArbitrator.isLowRAMDevice ? 1450 : 1950
+    @Published private(set) var availableMemoryMiB: UInt32 = 0
+    @Published private(set) var warningThresholdMiB: UInt32 = MemoryArbitrator.isLowRAMDevice ? 1400 : 1650
+    @Published private(set) var ceilingMiB: UInt32 = MemoryArbitrator.isLowRAMDevice ? 1750 : 1950
     @Published private(set) var isAboveSafeWarningThreshold: Bool = false
     @Published private(set) var severity: String = "normal"
     @Published private(set) var lastReasons: [String] = []
@@ -33,6 +43,7 @@ final class MemoryArbitrator: ObservableObject {
     var isKVCacheActiveProvider: (() -> Bool)?
     var isQ4ModelActiveProvider: (() -> Bool)?
     var onSuspendBackgroundWebTabs: (() -> Void)?
+    var onReleaseAuxiliaryMemory: (() -> Void)?
     var onFlushLLMKVCache: (() -> Void)?
     var onUnloadLLMModel: (() -> Void)?
     var onAutoFallbackFromQ4: (() -> Void)?
@@ -58,9 +69,10 @@ final class MemoryArbitrator: ObservableObject {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 4_000_000_000)
                 if Task.isCancelled { break }
-                let latest = Self.readProcessFootprintMiB()
+                let latestFP = Self.readProcessFootprintMiB()
+                let latestAvail = Self.readAvailableMemoryMiB()
                 await MainActor.run { [weak self] in
-                    self?.applySampledFootprint(latest)
+                    self?.applySampledFootprint(latestFP, available: latestAvail)
                 }
             }
         }
@@ -74,39 +86,55 @@ final class MemoryArbitrator: ObservableObject {
     }
 
     func refreshFootprint() {
-        let latest = Self.readProcessFootprintMiB()
-        applySampledFootprint(latest)
+        applySampledFootprint(Self.readProcessFootprintMiB(), available: Self.readAvailableMemoryMiB())
     }
 
-    private func applySampledFootprint(_ latest: UInt32) {
+    private func applySampledFootprint(_ latest: UInt32, available: UInt32) {
         if latest != currentRSSMiB {
             currentRSSMiB = latest
         }
-        let above = latest >= warningThresholdMiB
-        if above != isAboveSafeWarningThreshold {
-            isAboveSafeWarningThreshold = above
+        if available != availableMemoryMiB {
+            availableMemoryMiB = available
         }
-        if Self.isLowRAMDevice && latest >= ceilingMiB {
+        let isLowHeadroom = (available > 0 && available < 280) || (available == 0 && latest >= warningThresholdMiB)
+        if isLowHeadroom != isAboveSafeWarningThreshold {
+            isAboveSafeWarningThreshold = isLowHeadroom
+        }
+
+        // Only act automatically on critical headroom; release auxiliary caches first.
+        let isCritical = Self.isLowRAMDevice && ((available > 0 && available < 150) || (available == 0 && latest >= ceilingMiB))
+        if isCritical {
+            releaseAuxiliaryCaches()
+            if (isKVCacheActiveProvider?() ?? false) {
+                onFlushLLMKVCache?()
+            }
             if (isQ4ModelActiveProvider?() ?? false) {
                 onAutoFallbackFromQ4?()
-            } else if (isModelLoadedProvider?() ?? false) {
+            } else if (isModelLoadedProvider?() ?? false) && ((available > 0 && available < 120) || (available == 0 && latest >= ceilingMiB)) {
                 onUnloadLLMModel?()
-            } else if (isKVCacheActiveProvider?() ?? false) {
-                onFlushLLMKVCache?()
             }
         }
     }
 
-    func arbitrate(activeTask: String, openWebTabs: Int, forceWarning: Bool = false) {
+    private func releaseAuxiliaryCaches() {
+        URLCache.shared.removeAllCachedResponses()
+        onSuspendBackgroundWebTabs?()
+        onReleaseAuxiliaryMemory?()
+    }
+
+    @discardableResult
+    func arbitrate(activeTask: String, openWebTabs: Int, forceWarning: Bool = false) -> MemoryArbitrationOutcome {
         lastActiveTask = activeTask
         lastOpenWebTabs = openWebTabs
         refreshFootprint()
 
         let modelLoaded = isModelLoadedProvider?() ?? false
         let kvActive = isKVCacheActiveProvider?() ?? false
+        let avail = availableMemoryMiB
+        let fp = currentRSSMiB
 
         let snap = MemorySnapshotDTO(
-            currentRssMib: currentRSSMiB,
+            currentRssMib: fp,
             activeTask: activeTask,
             openWebTabs: UInt32(max(0, openWebTabs)),
             modelLoaded: modelLoaded,
@@ -114,55 +142,85 @@ final class MemoryArbitrator: ObservableObject {
             receivedMemoryWarning: forceWarning
         )
 
-        guard let plan = try? PinePocketCoreBridge.shared.arbitrateMemory(snap) else {
-            return
+        let plan = try? PinePocketCoreBridge.shared.arbitrateMemory(snap)
+        var nextSeverity = plan?.severity ?? "normal"
+        var nextReasons = plan?.reasons ?? []
+        var nextClayMode = plan?.recommended3dClayMode ?? false
+
+        // Step 1: Always reclaim auxiliary caches (WebViews, URLCache, UI/stream buffers) first when AI/Studio runs.
+        if activeTask == "local_ai" || activeTask == "studio_3d" || (plan?.suspendBackgroundWebTabs ?? false) || (plan?.releaseWebviewSnapshots ?? false) || forceWarning {
+            releaseAuxiliaryCaches()
         }
 
-        var nextSeverity = plan.severity
-        var nextReasons = plan.reasons
-        var nextClayMode = plan.recommended3dClayMode
-        var shouldFlushKV = plan.flushLlmKvCache && (kvActive || modelLoaded)
+        // Step 2: Decide KV-cache flush & LLM unload strictly using real `os_proc_available_memory()` headroom.
+        // Never unload a working LLM during `local_ai` when sufficient headroom remains (>= 200 MiB).
+        let hasSafeHeadroom = (avail > 0 && avail >= 200) || (avail == 0 && fp < ceilingMiB)
+        var shouldFlushKV = false
+        var shouldUnloadLLM = false
+        var unloadReason: String?
 
-        if currentRSSMiB >= warningThresholdMiB {
-            isAboveSafeWarningThreshold = true
-            if nextSeverity == "normal" {
-                nextSeverity = "elevated"
-            }
+        if (avail > 0 && avail < 300) || (avail == 0 && fp >= warningThresholdMiB) || forceWarning {
+            nextSeverity = "elevated"
             nextClayMode = true
-            nextReasons.append("RAM đạt \(currentRSSMiB) MiB (ngưỡng cảnh báo Free Apple ID \(warningThresholdMiB) MiB).")
-            if kvActive {
-                shouldFlushKV = true
-            }
+            shouldFlushKV = kvActive
+            nextReasons.append("Áp lực bộ nhớ (phys_footprint=\(fp) MiB, còn trống=\(avail) MiB).")
             let now = Date()
             if forceWarning || lastWarningLogAt == nil || now.timeIntervalSince(lastWarningLogAt ?? .distantPast) >= 30.0 {
                 lastWarningLogAt = now
                 BrainLogger.shared.log(
-                    event: "ram_warning",
-                    detail: "task=\(activeTask) rss=\(currentRSSMiB)MiB threshold=\(warningThresholdMiB)MiB",
-                    rssMiB: currentRSSMiB
+                    event: "ram_pressure",
+                    detail: "task=\(activeTask) avail=\(avail)MiB",
+                    rssMiB: fp
                 )
             }
         }
 
-        ceilingMiB = plan.ceilingMib
+        let needsCriticalUnload: Bool
+        if activeTask == "local_ai" {
+            needsCriticalUnload = !hasSafeHeadroom && (
+                (avail > 0 && avail < 140)
+                || (forceWarning && avail > 0 && avail < 180)
+                || (avail == 0 && fp >= ceilingMiB)
+            )
+        } else {
+            needsCriticalUnload = (plan?.unloadLlmModel ?? false) && !hasSafeHeadroom
+        }
+
+        if needsCriticalUnload && modelLoaded {
+            shouldUnloadLLM = true
+            unloadReason = "RAM sát giới hạn hệ thống (phys_footprint=\(fp) MiB, còn trống=\(avail) MiB) — đã giải phóng phụ trợ & dỡ mô hình để tránh sập app."
+            nextSeverity = "critical"
+        }
+
+        ceilingMiB = Self.isLowRAMDevice ? 1750 : (plan?.ceilingMib ?? 1950)
         severity = nextSeverity
         lastReasons = nextReasons
-        recommendedVideoResolution = plan.recommendedVideoResolution
+        recommendedVideoResolution = plan?.recommendedVideoResolution ?? "1080p"
         recommendedClayMode = nextClayMode
 
-        if plan.suspendBackgroundWebTabs || plan.releaseWebviewSnapshots {
-            onSuspendBackgroundWebTabs?()
-        }
-        if shouldFlushKV {
+        var didFlushKV = false
+        if shouldFlushKV && !shouldUnloadLLM {
             onFlushLLMKVCache?()
+            didFlushKV = true
         }
-        if plan.unloadLlmModel && modelLoaded {
+
+        var didUnloadLLM = false
+        if shouldUnloadLLM {
             if isQ4ModelActiveProvider?() ?? false {
                 onAutoFallbackFromQ4?()
             } else {
                 onUnloadLLMModel?()
             }
+            didUnloadLLM = true
         }
+
+        return MemoryArbitrationOutcome(
+            didUnloadLLM: didUnloadLLM,
+            didFlushKV: didFlushKV,
+            footprintMiB: fp,
+            availableMiB: avail,
+            reason: unloadReason
+        )
     }
 
     func handleMemoryWarning() {
@@ -170,10 +228,15 @@ final class MemoryArbitrator: ObservableObject {
         refreshFootprint()
         BrainLogger.shared.log(
             event: "ios_memory_warning",
-            detail: "count=\(memoryWarningCount)",
+            detail: "count=\(memoryWarningCount) avail=\(availableMemoryMiB)MiB",
             rssMiB: currentRSSMiB
         )
-        arbitrate(activeTask: lastActiveTask, openWebTabs: lastOpenWebTabs, forceWarning: true)
+        _ = arbitrate(activeTask: lastActiveTask, openWebTabs: lastOpenWebTabs, forceWarning: true)
+    }
+
+    nonisolated static func readAvailableMemoryMiB() -> UInt32 {
+        let avail = PineLlamaBridge.availableMemoryMiB()
+        return UInt32(min(avail, UInt64(UInt32.max)))
     }
 
     nonisolated static func readProcessFootprintMiB() -> UInt32 {

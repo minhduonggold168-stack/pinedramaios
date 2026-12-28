@@ -198,9 +198,26 @@ final class LocalBrainEngine: ObservableObject {
         consumePendingBrowserHandoff()
     }
 
+    func syncBridgeModelState() {
+        let bridge = PineLlamaBridge.shared()
+        let liveLoaded = bridge.isModelLoaded
+        if modelLoaded != liveLoaded {
+            modelLoaded = liveLoaded
+        }
+        if liveLoaded {
+            if let displayName = bridge.loadedModelDisplayName, !displayName.isEmpty {
+                activeModelName = displayName
+            }
+            if let loadedPath = bridge.loadedModelPath, !loadedPath.isEmpty {
+                selectedModelURL = URL(fileURLWithPath: loadedPath)
+            }
+        }
+    }
+
     func enforceHardwareConstraints() {
         if MemoryArbitrator.isLowRAMDevice {
-            numCtx = 1024
+            let isLarge = (selectedModelURL.flatMap { try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize } ?? 0) >= 1_000_000_000
+            numCtx = isLarge ? 768 : 1024
         } else if numCtx > 2048 || numCtx < 512 {
             numCtx = 1024
         }
@@ -331,9 +348,10 @@ final class LocalBrainEngine: ObservableObject {
         let filenameLower = url.lastPathComponent.lowercased()
         let isQ4 = filenameLower.contains("q4_k") || filenameLower.contains("q4_")
         let currentFootprint = MemoryArbitrator.readProcessFootprintMiB()
-        if MemoryArbitrator.isLowRAMDevice && isQ4 && currentFootprint >= 950 {
+        let currentAvail = MemoryArbitrator.readAvailableMemoryMiB()
+        if MemoryArbitrator.isLowRAMDevice && isQ4 && ((currentAvail > 0 && currentAvail < 260) || (currentAvail == 0 && currentFootprint >= 950)) {
             if let safe = modelService?.preferredFallbackModel(excludingQ4: true), safe.url != url {
-                runtimeBanner = "Q4 có nguy cơ tràn RAM (\(currentFootprint) MiB). Tự động dùng \(safe.quantProfile.displayName)."
+                runtimeBanner = "Q4 có nguy cơ tràn RAM (phys_footprint=\(currentFootprint) MiB, còn trống=\(currentAvail) MiB). Tự động dùng \(safe.quantProfile.displayName)."
                 loadModelAsync(at: safe.url, isBuiltIn: safe.isBuiltIn)
                 return
             } else {
@@ -343,7 +361,7 @@ final class LocalBrainEngine: ObservableObject {
 
         isLoadingModel = true
         lastError = nil
-        loadProgressText = "Đang nạp mô hình..."
+        loadProgressText = "Đang nạp \(url.lastPathComponent)..."
         selectedModelURL = url
         selectedModelIsBuiltIn = isBuiltIn
         selectedModelQuant = isQ4 ? .q4KM : (filenameLower.contains("q2_0") || filenameLower.contains("bonsai") ? .bonsai25Q20 : .q3KM)
@@ -354,8 +372,8 @@ final class LocalBrainEngine: ObservableObject {
         let targetGPU = gpuLayers
         let startedAt = Date()
 
-        appState?.memoryArbitrator.arbitrate(activeTask: "local_ai", openWebTabs: 1)
-        BrainLogger.shared.log(event: "model_load_start", detail: "ctx=\(targetCtx) threads=\(targetThreads) gpu=\(targetGPU)", rssMiB: currentFootprint)
+        _ = appState?.memoryArbitrator.arbitrate(activeTask: "local_ai", openWebTabs: 1)
+        BrainLogger.shared.log(event: "model_load_start", detail: "ctx=\(targetCtx) threads=\(targetThreads) gpu=\(targetGPU) avail=\(currentAvail)MiB", rssMiB: currentFootprint)
 
         PineLlamaBridge.shared().loadModel(
             atPath: url.path,
@@ -374,19 +392,43 @@ final class LocalBrainEngine: ObservableObject {
                     self.loadProgressText = nil
                     let elapsedMs = Int64(Date().timeIntervalSince(startedAt) * 1000)
                     let rss = MemoryArbitrator.readProcessFootprintMiB()
+                    let avail = MemoryArbitrator.readAvailableMemoryMiB()
 
                     if success {
                         self.modelLoaded = true
                         self.kvCacheActive = false
-                        self.activeModelName = url.lastPathComponent
+                        self.activeModelName = PineLlamaBridge.shared().loadedModelDisplayName ?? url.lastPathComponent
+                        self.numCtx = max(512, Int(PineLlamaBridge.shared().activeContextSize))
                         self.lastError = nil
-                        BrainLogger.shared.log(event: "model_load_ok", detail: "elapsed=\(elapsedMs)ms ctx=\(targetCtx)", rssMiB: rss)
+                        if let lastIdx = self.messages.indices.last,
+                           self.messages[lastIdx].role == "assistant",
+                           self.messages[lastIdx].text.contains("Đang nạp mô hình cục bộ") {
+                            self.messages[lastIdx].text = "Đã nạp sẵn sàng \(self.activeModelName) (n_ctx=\(self.numCtx), còn trống \(avail) MiB). Bạn có thể nhắn ngay!"
+                            self.messages[lastIdx].actionKind = nil
+                            self.persistSession()
+                        }
+                        BrainLogger.shared.log(event: "model_load_ok", detail: "elapsed=\(elapsedMs)ms ctx=\(self.numCtx) avail=\(avail)MiB", rssMiB: rss)
                     } else {
                         self.modelLoaded = false
                         self.kvCacheActive = false
-                        let msg = error?.localizedDescription ?? "Không thể nạp mô hình."
+                        let msg = error?.localizedDescription
+                            ?? PineLlamaBridge.shared().lastLoadError
+                            ?? "Không thể nạp \(url.lastPathComponent) (phys_footprint=\(rss) MiB, còn trống=\(avail) MiB)."
                         self.lastError = msg
-                        BrainLogger.shared.log(event: "model_load_fail", detail: "elapsed=\(elapsedMs)ms", rssMiB: rss)
+                        self.runtimeBanner = msg
+                        if let lastIdx = self.messages.indices.last,
+                           self.messages[lastIdx].role == "assistant",
+                           self.messages[lastIdx].text.contains("Đang nạp mô hình cục bộ") {
+                            self.messages[lastIdx].text = "Không nạp được mô hình cục bộ:\n\(msg)"
+                        } else {
+                            self.messages.append(BrainMessage(
+                                role: "assistant",
+                                text: "Không nạp được mô hình cục bộ:\n\(msg)",
+                                actionKind: "missing_local_model"
+                            ))
+                        }
+                        self.persistSession()
+                        BrainLogger.shared.log(event: "model_load_fail", detail: "elapsed=\(elapsedMs)ms avail=\(avail)MiB", rssMiB: rss)
                         if isQ4 && error != nil {
                             self.autoFallbackFromQ4()
                         }
@@ -474,8 +516,9 @@ final class LocalBrainEngine: ObservableObject {
             return
         }
 
-        // 4. Local Chat mode (`PineRing Q3` / `Bonsai 2.5`): NEVER silently redirect to PineDesk PC.
-        if !modelLoaded || !bridgeInitialized {
+        // 4. Local Chat mode (`PineRing Q3` / `Bonsai 2.5`): sync live bridge state first, NEVER silently redirect to PC.
+        syncBridgeModelState()
+        if !modelLoaded || !bridgeInitialized || !PineLlamaBridge.shared().isModelLoaded {
             let matchingModel: LocalModelFile? = (selectedModelChoice == .bonsai25)
                 ? modelService?.preferredModel(forProfile: .bonsai25Q20)
                 : (modelService?.preferredModel(forProfile: .q3KM) ?? modelService?.preferredFallbackModel(excludingQ4: true))
@@ -483,14 +526,14 @@ final class LocalBrainEngine: ObservableObject {
             if let matchingModel {
                 messages.append(BrainMessage(
                     role: "assistant",
-                    text: "Đang nạp mô hình cục bộ \(matchingModel.name). Bạn chờ giây lát rồi gửi lại nhé.",
+                    text: "Đang nạp mô hình cục bộ \(matchingModel.name) (sẽ báo ngay khi sẵn sàng hoặc nếu gặp lỗi).",
                     actionKind: "missing_local_model"
                 ))
                 loadModelAsync(at: matchingModel.url, isBuiltIn: matchingModel.isBuiltIn)
             } else {
                 messages.append(BrainMessage(
                     role: "assistant",
-                    text: "Chưa tìm thấy tệp mô hình \(selectedModelChoice.label) (.gguf) trên iPhone. Hãy nhập tệp mô hình trong Cài đặt hoặc mở mục chọn phía trên chuyển sang PineDesk PC để chat bằng máy tính.",
+                    text: "Chưa tìm thấy tệp mô hình \(selectedModelChoice.label) (.gguf) trên iPhone. Hãy nhập tệp mô hình trong Cài đặt hoặc đổi sang PineDesk PC.",
                     actionKind: "missing_local_model"
                 ))
             }
@@ -584,7 +627,24 @@ final class LocalBrainEngine: ObservableObject {
         onDone: @escaping (Int, String, Bool) -> Void
     ) {
         enforceHardwareConstraints()
-        appState?.memoryArbitrator.arbitrate(activeTask: "local_ai", openWebTabs: 1)
+        // Synchronously reclaim auxiliary caches and inspect whether the LLM remained loaded (prevents unload/generate race).
+        let memOutcome = appState?.memoryArbitrator.arbitrate(activeTask: "local_ai", openWebTabs: 1)
+        syncBridgeModelState()
+
+        if (memOutcome?.didUnloadLLM == true) || !modelLoaded || !PineLlamaBridge.shared().isModelLoaded {
+            let fp = memOutcome?.footprintMiB ?? MemoryArbitrator.readProcessFootprintMiB()
+            let av = memOutcome?.availableMiB ?? MemoryArbitrator.readAvailableMemoryMiB()
+            let detail = memOutcome?.reason
+                ?? PineLlamaBridge.shared().lastLoadError
+                ?? "Mô hình \(activeModelName) chưa sẵn sàng (phys_footprint=\(fp) MiB, còn trống=\(av) MiB)."
+            messages.append(BrainMessage(
+                role: "assistant",
+                text: "Không thể chạy suy luận cục bộ:\n\(detail)",
+                actionKind: "missing_local_model"
+            ))
+            persistSession()
+            return
+        }
 
         let genID = UUID()
         activeGenerationID = genID
