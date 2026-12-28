@@ -1,424 +1,664 @@
+import PhotosUI
 import SwiftUI
-import UIKit
+import UniformTypeIdentifiers
 
-/// Tab 2 — Offline `Gemma 3 1B Q4_K_M` assistant (`PinePocket Brain`),
-/// split cleanly into natural Chat mode (default) and opt-in Tool (JSON) planning mode,
-/// with explicit manual load/unload controls, backend/ctx pickers, and full keyboard dismissal.
+/// Unified Gemini-inspired dark AI experience combining Chat and Task modes in a single canvas.
+/// Technical specs (CPU/Metal/num_ctx/RAM) stay hidden inside the left drawer's Settings sheet.
 struct BrainView: View {
     @EnvironmentObject private var appState: AppState
     @ObservedObject var engine: LocalBrainEngine
+    @ObservedObject var chatStore: ChatSessionStore
     @ObservedObject var modelService: ModelLibraryService
-    @State private var showGraphSheet = false
-    @FocusState private var isInputFocused: Bool
+    @ObservedObject var pineDeskClient: PineDeskClient
+    @ObservedObject var mcpService: MCPClientService
+    @ObservedObject var browserStore: BrowserStore
+
+    @StateObject private var speech = SpeechInputController()
+    @State private var showDrawer = false
+    @State private var showSettings = false
+    @State private var showVideoPicker = false
+    @State private var showFilePicker = false
+    @State private var pickedVideoItem: PhotosPickerItem?
+    @State private var showNewFolderAlert = false
+    @State private var newFolderName = ""
+    @FocusState private var isComposerFocused: Bool
 
     var body: some View {
-        NavigationStack {
+        ZStack(alignment: .leading) {
+            PinePocketTheme.geminiCanvas.ignoresSafeArea()
+
             VStack(spacing: 0) {
-                headerControlPanel
+                topBar
+                modePillSwitcher
 
-                if let approval = engine.pendingApproval {
-                    approvalGateCard(approval)
-                        .padding(.horizontal, 12)
-                        .padding(.top, 8)
+                if let banner = engine.runtimeBanner {
+                    HStack(spacing: 8) {
+                        Image(systemName: "info.circle")
+                            .foregroundStyle(PinePocketTheme.geminiAccent)
+                        Text(banner)
+                            .font(.caption)
+                            .foregroundStyle(PinePocketTheme.primaryText)
+                            .lineLimit(2)
+                        Spacer()
+                        Button {
+                            engine.runtimeBanner = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2)
+                                .foregroundStyle(PinePocketTheme.secondaryText)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(PinePocketTheme.geminiSurface)
                 }
 
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 10) {
-                            if engine.messages.isEmpty {
-                                emptyStateCard
-                            }
-                            ForEach(engine.messages) { msg in
-                                messageRow(msg)
-                                    .id(msg.id)
-                            }
-                        }
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .scrollDismissesKeyboard(.interactively)
-                    .contentShape(Rectangle())
+                conversationArea
+                floatingComposer
+            }
+            .onTapGesture {
+                if isComposerFocused { isComposerFocused = false }
+            }
+
+            if showDrawer {
+                Color.black.opacity(0.52)
+                    .ignoresSafeArea()
                     .onTapGesture {
-                        dismissKeyboard()
+                        withAnimation(.easeOut(duration: 0.2)) { showDrawer = false }
                     }
-                    .onChange(of: engine.messages.count) { _, _ in
-                        if let lastID = engine.messages.last?.id {
-                            withAnimation { proxy.scrollTo(lastID, anchor: .bottom) }
-                        }
-                    }
+                leftDrawer
+                    .transition(.move(edge: .leading))
+            }
+        }
+        .animation(.easeOut(duration: 0.22), value: showDrawer)
+        .onAppear {
+            engine.consumePendingBrowserHandoff()
+        }
+        .sheet(isPresented: $showSettings) {
+            AISettingsSheet(
+                brainEngine: engine,
+                modelService: modelService,
+                pineDeskClient: pineDeskClient,
+                mcpService: mcpService
+            )
+        }
+        .photosPicker(isPresented: $showVideoPicker, selection: $pickedVideoItem, matching: .videos)
+        .onChange(of: pickedVideoItem) { _, item in
+            guard let item else { return }
+            Task {
+                if let data = try? await item.loadTransferable(type: Data.self) {
+                    let filename = "clip_\(Int(Date().timeIntervalSince1970)).mp4"
+                    let dest = SandboxStorage.shared.exportURL(filename: filename)
+                    await Task.detached(priority: .utility) {
+                        try? data.write(to: dest, options: .atomic)
+                        SandboxStorage.shared.markExcludedFromBackup(dest)
+                    }.value
+                    engine.addAttachment(ChatAttachment(kind: .video, title: filename, filePath: dest.path))
                 }
-
-                if let err = engine.lastError {
-                    Text(err)
-                        .font(.caption2)
-                        .foregroundStyle(PinePocketTheme.statusWarn)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 12)
-                        .padding(.bottom, 4)
-                }
-
-                composerBar
+                pickedVideoItem = nil
             }
-            .background(PinePocketTheme.canvas)
-            .navigationTitle("PinePocket Brain")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        dismissKeyboard()
-                        appState.reloadGraphSnapshot()
-                        showGraphSheet = true
-                    } label: {
-                        Label("Đồ thị", systemImage: "point.3.connected.trianglepath.dotted")
-                    }
-                }
-                ToolbarItemGroup(placement: .keyboard) {
-                    Spacer()
-                    Button("Ẩn phím") {
-                        dismissKeyboard()
-                    }
-                    .font(.subheadline.weight(.semibold))
-                }
+        }
+        .fileImporter(
+            isPresented: $showFilePicker,
+            allowedContentTypes: [.data, .text, .pdf, .movie, .audio],
+            allowsMultipleSelection: false
+        ) { result in
+            if case .success(let urls) = result, let url = urls.first {
+                engine.addAttachment(ChatAttachment(kind: .file, title: url.lastPathComponent, filePath: url.path))
             }
-            .onAppear {
-                engine.bind(appState: appState)
-                engine.syncDefaultModel(from: modelService, autoLoad: false)
-            }
-            .onChange(of: appState.selectedTab) { _, _ in
-                dismissKeyboard()
-            }
-            .onChange(of: appState.pendingBrowserHandoff?.id) { _, _ in
-                engine.consumePendingBrowserHandoff()
-            }
-            .sheet(isPresented: $showGraphSheet) {
-                GraphAndReceiptsSheet()
-                    .environmentObject(appState)
-                    .presentationDetents([.medium, .large])
+        }
+        .alert("Tạo sổ tay mới", isPresented: $showNewFolderAlert) {
+            TextField("Tên sổ tay", text: $newFolderName)
+            Button("Hủy", role: .cancel) { newFolderName = "" }
+            Button("Tạo") {
+                chatStore.createFolder(name: newFolderName)
+                newFolderName = ""
             }
         }
     }
 
-    private func dismissKeyboard() {
-        isInputFocused = false
-        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-    }
+    private var topBar: some View {
+        HStack {
+            Button {
+                isComposerFocused = false
+                withAnimation(.easeOut(duration: 0.22)) { showDrawer = true }
+            } label: {
+                Image(systemName: "line.3.horizontal")
+                    .font(.title3.weight(.medium))
+                    .foregroundStyle(PinePocketTheme.primaryText)
+                    .frame(width: 40, height: 40)
+            }
+            .accessibilityLabel("Mở lịch sử trò chuyện")
 
-    private var headerControlPanel: some View {
-        let ramHigh = appState.memoryArbitrator.isAboveSafeWarningThreshold
-        return VStack(spacing: 8) {
-            Picker("Chế độ", selection: $engine.brainMode) {
-                ForEach(BrainMode.allCases) { mode in
-                    Text(mode.labelVI).tag(mode)
+            Spacer()
+
+            Menu {
+                ForEach(AIModelChoice.allCases) { choice in
+                    Button {
+                        engine.selectModelChoice(choice)
+                    } label: {
+                        HStack {
+                            Text(choice.label)
+                            if engine.selectedModelChoice == choice {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
                 }
-            }
-            .pickerStyle(.segmented)
-
-            HStack(spacing: 8) {
-                StatusBadge(
-                    text: engine.modelLoaded ? "\(engine.backend.shortLabel) · \(engine.numCtx)" : "Chưa nạp",
-                    color: engine.modelLoaded ? PinePocketTheme.statusOK : PinePocketTheme.statusWarn
-                )
-                .monospacedDigit()
-
-                StatusBadge(
-                    text: appState.threatProfile.labelVI,
-                    color: appState.threatProfile == .airGapped ? PinePocketTheme.statusWarn : PinePocketTheme.accent
-                )
-
-                Spacer()
-
-                Text("\(appState.memoryArbitrator.currentRSSMiB) MiB")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(ramHigh ? PinePocketTheme.statusWarn : PinePocketTheme.secondaryText)
-            }
-
-            if engine.isLoadingModel {
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text(engine.loadProgressText ?? "Đang nạp model...")
-                        .font(.caption2)
+            } label: {
+                HStack(spacing: 6) {
+                    Text(engine.selectedModelChoice.label)
+                        .font(.headline.weight(.semibold))
+                        .foregroundStyle(PinePocketTheme.primaryText)
+                    Image(systemName: "chevron.down")
+                        .font(.caption.weight(.semibold))
                         .foregroundStyle(PinePocketTheme.secondaryText)
-                        .lineLimit(1)
-                    Spacer()
                 }
-            } else {
-                HStack(spacing: 8) {
-                    Button {
-                        dismissKeyboard()
-                        engine.loadSelectedModel()
-                    } label: {
-                        Text(engine.modelLoaded ? "Nạp lại" : "Nạp model AI")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(engine.selectedModelURL == nil || engine.isGenerating)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(PinePocketTheme.geminiPill, in: Capsule())
+            }
 
-                    Button {
-                        engine.unloadModel()
-                    } label: {
-                        Text("Dỡ model")
-                            .font(.caption.weight(.medium))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(!engine.modelLoaded)
+            Spacer()
 
-                    Spacer()
+            Button {
+                engine.startNewChat()
+            } label: {
+                Image(systemName: "square.and.pencil")
+                    .font(.title3.weight(.medium))
+                    .foregroundStyle(PinePocketTheme.primaryText)
+                    .frame(width: 40, height: 40)
+            }
+            .accessibilityLabel("Cuộc trò chuyện mới")
+        }
+        .padding(.horizontal, 10)
+        .padding(.top, 4)
+        .padding(.bottom, 6)
+    }
 
-                    Picker("Backend", selection: $engine.backend) {
-                        ForEach(InferenceBackend.allCases) { item in
-                            Text(item.shortLabel).tag(item)
+    private var modePillSwitcher: some View {
+        HStack(spacing: 4) {
+            ForEach(BrainMode.allCases) { mode in
+                Button {
+                    engine.brainMode = mode
+                } label: {
+                    Text(mode.labelVI)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(engine.brainMode == mode ? Color.black : PinePocketTheme.secondaryText)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 7)
+                        .background(
+                            engine.brainMode == mode ? PinePocketTheme.primaryText : Color.clear,
+                            in: Capsule()
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(4)
+        .background(PinePocketTheme.geminiPill, in: Capsule())
+        .padding(.bottom, 8)
+    }
+
+    private var conversationArea: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 14) {
+                    if engine.messages.isEmpty {
+                        welcomeGreeting
+                    } else {
+                        ForEach(engine.messages) { msg in
+                            messageRow(msg)
+                                .id(msg.id)
                         }
                     }
-                    .pickerStyle(.menu)
-                    .controlSize(.mini)
-
-                    Picker("ctx", selection: $engine.numCtx) {
-                        Text("512").tag(512)
-                        Text("1024").tag(1024)
-                        Text("2048").tag(2048)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .onChange(of: engine.messages.count) { _, _ in
+                if let last = engine.messages.last {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        proxy.scrollTo(last.id, anchor: .bottom)
                     }
-                    .pickerStyle(.menu)
-                    .controlSize(.mini)
-                    .monospacedDigit()
                 }
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(PinePocketTheme.surface)
-        .overlay(alignment: .bottom) {
-            Divider().background(PinePocketTheme.hairline)
-        }
     }
 
-    private func approvalGateCard(_ item: PendingApprovalItem) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+    private var welcomeGreeting: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Spacer(minLength: 48)
+            Image(systemName: "sparkles")
+                .font(.system(size: 34))
+                .foregroundStyle(PinePocketTheme.geminiAccent)
+
+            Text(engine.brainMode == .chat ? "Xin chào, mình là PineRing" : "Bạn muốn giao nhiệm vụ gì?")
+                .font(.title.weight(.semibold))
+                .foregroundStyle(PinePocketTheme.primaryText)
+
+            Text(engine.brainMode == .chat
+                 ? "Hỏi đáp tự nhiên, tóm tắt trang web đang mở hoặc trò chuyện ngay trên máy."
+                 : "Mình biến yêu cầu tiếng Việt thành tác vụ cắt video, tạo mô hình 3D hoặc thao tác web.")
+                .font(.subheadline)
+                .foregroundStyle(PinePocketTheme.secondaryText)
+
+            VStack(spacing: 8) {
+                quickSuggestion("Tóm tắt trang web đang mở")
+                quickSuggestion("Cắt video dọc 9:16 gửi sang PineDesk PC")
+                quickSuggestion("Tạo mô hình 3D cảnh thành phố hoàng hôn")
+            }
+            .padding(.top, 8)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func quickSuggestion(_ text: String) -> some View {
+        Button {
+            engine.promptInput = text
+            if text.contains("video") || text.contains("3D") {
+                engine.brainMode = .task
+            }
+        } label: {
             HStack {
-                Image(systemName: "hand.raised.fill")
-                    .foregroundStyle(PinePocketTheme.statusWarn)
-                Text("Approval Gate · Duyệt 1 chạm")
-                    .font(.caption.weight(.semibold))
+                Text(text)
+                    .font(.subheadline)
                     .foregroundStyle(PinePocketTheme.primaryText)
                 Spacer()
-                StatusBadge(text: item.worker, color: PinePocketTheme.statusWarn)
+                Image(systemName: "arrow.up.left")
+                    .font(.caption)
+                    .foregroundStyle(PinePocketTheme.secondaryText)
             }
-            Text(item.reason)
-                .font(.caption)
-                .foregroundStyle(PinePocketTheme.secondaryText)
-            Text("Mục tiêu: \(item.target)")
-                .font(.caption2.monospaced())
-                .foregroundStyle(PinePocketTheme.primaryText)
-            HStack(spacing: 10) {
-                Button("Từ chối", role: .destructive) {
-                    engine.rejectPendingAction()
-                }
-                .buttonStyle(.bordered)
-                Button("Duyệt thực thi") {
-                    engine.approvePendingAction()
-                }
-                .buttonStyle(.borderedProminent)
-            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .background(PinePocketTheme.geminiSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
-        .technicalCard()
+        .buttonStyle(.plain)
     }
 
-    private var emptyStateCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(engine.brainMode == .chat ? "Chat thường (100% ngoại tuyến)" : "Chế độ Lập kế hoạch / Tool (JSON)")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(PinePocketTheme.primaryText)
-            Text(
-                engine.brainMode == .chat
-                    ? "Bấm \"Nạp model AI\" khi sẵn sàng. Mặc định dùng CPU an toàn (4 luồng), num_ctx=1024 và trả lời tự nhiên bằng đúng ngôn ngữ bạn gõ (không ép JSON)."
-                    : "Chế độ này gắn SYSTEM_PROMPT v2 để xuất JSON điều khiển Studio 3D/Video, OPSEC, Approval Gate và bọc dữ liệu web trong <untrusted_tool_output>."
-            )
-            .font(.caption)
-            .foregroundStyle(PinePocketTheme.secondaryText)
-
-            Text("Model: \(engine.activeModelName)")
-                .font(.caption2.monospaced())
-                .foregroundStyle(PinePocketTheme.tertiaryText)
-                .lineLimit(1)
-
-            if let budget = engine.lastBudgetStatus {
-                Text("Budget Governor: \(budget.estimatedSystemTokens)/\(budget.maxSystemTokens) token system (30% ctx).")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(PinePocketTheme.tertiaryText)
-            }
-        }
-        .technicalCard()
-    }
-
+    @ViewBuilder
     private func messageRow(_ msg: BrainMessage) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        if msg.role == "user" {
             HStack {
-                Text(msg.role == "user" ? "Bạn" : (msg.role == "assistant" ? "Gemma 3 1B" : "Hệ thống"))
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(msg.role == "user" ? PinePocketTheme.accent : PinePocketTheme.secondaryText)
+                Spacer(minLength: 48)
+                VStack(alignment: .trailing, spacing: 6) {
+                    if !msg.attachments.isEmpty {
+                        HStack(spacing: 6) {
+                            ForEach(msg.attachments) { att in
+                                Label(att.title, systemImage: iconForAttachment(att.kind))
+                                    .font(.caption2)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(PinePocketTheme.geminiPill, in: Capsule())
+                            }
+                        }
+                    }
+                    Text(msg.text)
+                        .font(.body)
+                        .foregroundStyle(PinePocketTheme.primaryText)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(PinePocketTheme.geminiUserBubble, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                }
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "sparkles")
+                        .font(.subheadline)
+                        .foregroundStyle(PinePocketTheme.geminiAccent)
+                        .padding(.top, 3)
+
+                    Text(msg.text.isEmpty ? "Đang suy nghĩ..." : msg.text)
+                        .font(.body)
+                        .foregroundStyle(PinePocketTheme.primaryText)
+                        .textSelection(.enabled)
+                }
+
+                if let job = msg.job {
+                    jobProgressCard(job)
+                        .padding(.leading, 26)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func jobProgressCard(_ job: TaskJobProgress) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label(jobTitle(job.jobType), systemImage: jobIcon(job.jobType))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(PinePocketTheme.geminiAccent)
                 Spacer()
-                if let val = msg.validationStatus {
-                    Text(val)
-                        .font(.system(size: 10))
-                        .foregroundStyle(msg.verifiedByReceipt ? PinePocketTheme.statusOK : PinePocketTheme.secondaryText)
+                Text(jobStatusText(job))
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(jobStatusColor(job.status))
+            }
+
+            if job.status == .running || job.status == .completed {
+                ProgressView(value: job.progress)
+                    .tint(job.status == .completed ? PinePocketTheme.statusOK : PinePocketTheme.geminiAccent)
+            }
+
+            if let note = job.note, !note.isEmpty {
+                Text(note)
+                    .font(.caption2)
+                    .foregroundStyle(PinePocketTheme.secondaryText)
+            }
+
+            HStack {
+                if job.jobType == "3d_scene_job" && job.status == .completed {
+                    Button("Mở trong Studio") {
+                        appState.openStudio3D(job.outputURL)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                } else if job.jobType == "video_edit_job" && job.status == .completed, let out = job.outputURL {
+                    Button("Xem video") {
+                        appState.openStudioVideo(out)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                } else if job.status == .needsPC {
+                    Button("Mở Tab PC") {
+                        appState.selectedTab = .pc
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                Spacer()
+            }
+        }
+        .padding(12)
+        .background(PinePocketTheme.geminiSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.white.opacity(0.08), lineWidth: 0.7))
+    }
+
+    private var floatingComposer: some View {
+        VStack(spacing: 8) {
+            if !engine.pendingAttachments.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(engine.pendingAttachments) { att in
+                            HStack(spacing: 6) {
+                                Image(systemName: iconForAttachment(att.kind))
+                                    .font(.caption2)
+                                Text(att.title)
+                                    .font(.caption2)
+                                    .lineLimit(1)
+                                Button {
+                                    engine.removeAttachment(att.id)
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.caption2)
+                                }
+                            }
+                            .foregroundStyle(PinePocketTheme.primaryText)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(PinePocketTheme.geminiPill, in: Capsule())
+                        }
+                    }
+                    .padding(.horizontal, 14)
                 }
             }
 
-            Text(msg.text)
-                .font(.subheadline)
-                .foregroundStyle(PinePocketTheme.primaryText)
-                .textSelection(.enabled)
-
-            if let json = msg.jsonPayload {
-                HStack(spacing: 8) {
+            HStack(alignment: .bottom, spacing: 8) {
+                Menu {
                     Button {
-                        if let note = appState.applyAIActionJSON(json) {
-                            appState.showToast(note)
-                        } else {
-                            appState.showToast("JSON không khớp lệnh chuyển tab nào.")
+                        showVideoPicker = true
+                    } label: {
+                        Label("Đính kèm video", systemImage: "video")
+                    }
+                    Button {
+                        showFilePicker = true
+                    } label: {
+                        Label("Đính kèm tệp", systemImage: "doc")
+                    }
+                    Button {
+                        Task {
+                            if let ctx = await browserStore.captureActivePageContext() {
+                                engine.addAttachment(ChatAttachment(
+                                    kind: .webPage,
+                                    title: ctx.title.isEmpty ? "Trang web" : ctx.title,
+                                    urlString: ctx.url,
+                                    contentPreview: ctx.content
+                                ))
+                            } else {
+                                appState.showToast("Chưa có trang web đang mở.")
+                            }
                         }
                     } label: {
-                        Label("Áp JSON sang tab đích", systemImage: "arrow.up.right.square")
-                            .font(.caption.weight(.medium))
+                        Label("Trang web đang mở", systemImage: "safari")
                     }
-                    .buttonStyle(.bordered)
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.title3.weight(.medium))
+                        .foregroundStyle(PinePocketTheme.primaryText)
+                        .frame(width: 36, height: 36)
+                        .background(PinePocketTheme.geminiPill, in: Circle())
+                }
+
+                TextField(engine.brainMode == .chat ? "Hỏi PineRing..." : "Mô tả nhiệm vụ...", text: $engine.promptInput, axis: .vertical)
+                    .lineLimit(1...5)
+                    .focused($isComposerFocused)
+                    .font(.body)
+                    .foregroundStyle(PinePocketTheme.primaryText)
+                    .padding(.vertical, 7)
+
+                Button {
+                    speech.toggleListening { spoken in
+                        engine.promptInput = spoken
+                    }
+                } label: {
+                    Image(systemName: speech.isListening ? "waveform" : "mic")
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(speech.isListening ? PinePocketTheme.statusDanger : PinePocketTheme.secondaryText)
+                        .frame(width: 36, height: 36)
+                }
+                .accessibilityLabel("Nhập bằng giọng nói")
+
+                if engine.isGenerating {
+                    Button {
+                        engine.stopGeneration()
+                    } label: {
+                        Image(systemName: "stop.fill")
+                            .font(.caption)
+                            .foregroundStyle(PinePocketTheme.statusDanger)
+                            .frame(width: 36, height: 36)
+                            .background(PinePocketTheme.geminiPill, in: Circle())
+                    }
+                } else {
+                    Button {
+                        isComposerFocused = false
+                        speech.stopListening()
+                        engine.sendPrompt()
+                    } label: {
+                        Image(systemName: "arrow.up")
+                            .font(.body.weight(.bold))
+                            .foregroundStyle(Color.black)
+                            .frame(width: 36, height: 36)
+                            .background(PinePocketTheme.geminiAccent, in: Circle())
+                    }
+                    .disabled(engine.promptInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && engine.pendingAttachments.isEmpty)
                 }
             }
-
-            if !msg.receiptIDs.isEmpty {
-                HStack(spacing: 6) {
-                    Image(systemName: "checkmark.seal.fill")
-                        .foregroundStyle(PinePocketTheme.statusOK)
-                        .font(.caption2)
-                    Text("Receipt thật: \(msg.receiptIDs.map { String($0.prefix(12)) }.joined(separator: ", "))")
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(PinePocketTheme.statusOK)
-                }
-            }
-        }
-        .technicalCard()
-    }
-
-    private var composerBar: some View {
-        HStack(spacing: 8) {
-            TextField(
-                engine.brainMode == .chat
-                    ? "Nhắn tin tiếng Việt hoặc tiếng Anh..."
-                    : "Nhập lệnh Tool (3D, Video, OPSEC)...",
-                text: $engine.promptInput,
-                axis: .vertical
-            )
-            .focused($isInputFocused)
-            .lineLimit(1...4)
-            .font(.subheadline)
-            .foregroundStyle(PinePocketTheme.primaryText)
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
-            .background(PinePocketTheme.surface, in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(PinePocketTheme.hairline, lineWidth: 0.6))
-
-            if engine.isGenerating {
-                Button {
-                    engine.stopGeneration()
-                } label: {
-                    Image(systemName: "stop.fill")
-                        .foregroundStyle(PinePocketTheme.statusDanger)
-                        .frame(width: 36, height: 36)
-                        .background(PinePocketTheme.surfaceElevated, in: Circle())
-                }
-                .accessibilityLabel("Dừng sinh phản hồi")
-            } else {
-                Button {
-                    dismissKeyboard()
-                    engine.sendPrompt()
-                } label: {
-                    Image(systemName: "arrow.up")
-                        .foregroundStyle(.white)
-                        .frame(width: 36, height: 36)
-                        .background(PinePocketTheme.accent, in: Circle())
-                }
-                .disabled(engine.promptInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || engine.isLoadingModel)
-                .accessibilityLabel("Gửi tin nhắn")
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(PinePocketTheme.surface)
-        .overlay(alignment: .top) {
-            Divider().background(PinePocketTheme.hairline)
+            .background(PinePocketTheme.geminiSurface, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 26, style: .continuous).stroke(Color.white.opacity(0.08), lineWidth: 0.8))
+            .padding(.horizontal, 12)
+            .padding(.bottom, 8)
         }
     }
-}
 
-struct GraphAndReceiptsSheet: View {
-    @EnvironmentObject private var appState: AppState
-    @Environment(\.dismiss) private var dismiss
+    private var leftDrawer: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("PineRing")
+                    .font(.title3.weight(.bold))
+                    .foregroundStyle(PinePocketTheme.primaryText)
+                Spacer()
+                Button {
+                    withAnimation(.easeOut(duration: 0.2)) { showDrawer = false }
+                } label: {
+                    Image(systemName: "xmark")
+                        .foregroundStyle(PinePocketTheme.secondaryText)
+                }
+            }
 
-    var body: some View {
-        NavigationStack {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(PinePocketTheme.secondaryText)
+                TextField("Tìm kiếm trò chuyện", text: $chatStore.searchQuery)
+                    .font(.subheadline)
+                    .foregroundStyle(PinePocketTheme.primaryText)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(PinePocketTheme.geminiPill, in: Capsule())
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Sổ tay")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(PinePocketTheme.secondaryText)
+                    Spacer()
+                    Button {
+                        showNewFolderAlert = true
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.caption)
+                            .foregroundStyle(PinePocketTheme.geminiAccent)
+                    }
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        folderChip(title: "Tất cả", isSelected: chatStore.selectedFolderID == nil) {
+                            chatStore.selectedFolderID = nil
+                        }
+                        ForEach(chatStore.folders) { folder in
+                            folderChip(title: folder.name, isSelected: chatStore.selectedFolderID == folder.id) {
+                                chatStore.selectedFolderID = folder.id
+                            }
+                        }
+                    }
+                }
+            }
+
+            Text("Gần đây")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(PinePocketTheme.secondaryText)
+
             List {
-                if let stats = appState.graphSnapshot?.stats {
-                    Section("Thống kê Đồ thị SQLite (Sandbox)") {
-                        LabeledContent("Asset Nodes", value: "\(stats.assets)").monospacedDigit()
-                        LabeledContent("Asset Edges", value: "\(stats.assetEdges)").monospacedDigit()
-                        LabeledContent("Execution Steps", value: "\(stats.executionSteps)").monospacedDigit()
-                        LabeledContent("Receipts SHA-256", value: "\(stats.receipts)").monospacedDigit()
-                    }
-                }
-
-                Section("Asset Graph") {
-                    ForEach(appState.graphSnapshot?.assets ?? []) { asset in
+                ForEach(chatStore.filteredSessions) { session in
+                    Button {
+                        engine.loadSession(session)
+                        withAnimation(.easeOut(duration: 0.2)) { showDrawer = false }
+                    } label: {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("\(asset.name) (\(asset.kind))")
+                            Text(session.title)
                                 .font(.subheadline)
-                            Text(asset.pathOrUri)
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(PinePocketTheme.secondaryText)
-                        }
-                    }
-                }
-
-                Section("Execution Graph") {
-                    ForEach(appState.graphSnapshot?.executionSteps ?? []) { step in
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack {
-                                Text("\(step.worker) · \(step.intent)")
-                                    .font(.subheadline)
-                                Spacer()
-                                StatusBadge(text: step.status, color: step.status == "rejected" ? PinePocketTheme.statusDanger : PinePocketTheme.statusOK)
-                            }
-                            Text("\(step.durationMs) ms · Receipt: \(step.receiptId.map { String($0.prefix(12)) } ?? "none")")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(PinePocketTheme.secondaryText)
-                        }
-                    }
-                }
-
-                Section("Receipts gần nhất") {
-                    ForEach(appState.recentReceipts.prefix(30)) { rcpt in
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack {
-                                Text(rcpt.toolName).font(.caption.weight(.semibold))
-                                Spacer()
-                                StatusBadge(text: rcpt.status, color: rcpt.status == "success" ? PinePocketTheme.statusOK : PinePocketTheme.statusDanger)
-                            }
-                            Text(rcpt.summary).font(.caption2)
-                            Text("SHA-256: \(rcpt.receiptHash.prefix(24))…")
-                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(PinePocketTheme.primaryText)
+                                .lineLimit(1)
+                            Text(session.updatedAt, style: .relative)
+                                .font(.caption2)
                                 .foregroundStyle(PinePocketTheme.tertiaryText)
                         }
                     }
+                    .listRowBackground(session.id == chatStore.activeSessionID ? PinePocketTheme.geminiPill : Color.clear)
+                    .swipeActions {
+                        Button("Xóa", role: .destructive) {
+                            chatStore.deleteSession(session.id)
+                        }
+                    }
                 }
             }
-            .navigationTitle("Đồ thị & Bằng chứng")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Xong") { dismiss() }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+
+            Divider().background(Color.white.opacity(0.08))
+
+            Button {
+                showDrawer = false
+                showSettings = true
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "gearshape")
+                    Text("Cài đặt")
+                        .font(.subheadline.weight(.medium))
+                    Spacer()
                 }
+                .foregroundStyle(PinePocketTheme.primaryText)
+                .padding(.vertical, 8)
             }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 16)
+        .padding(.bottom, 12)
+        .frame(width: 286)
+        .frame(maxHeight: .infinity)
+        .background(PinePocketTheme.geminiSurface)
+    }
+
+    private func folderChip(title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(isSelected ? Color.black : PinePocketTheme.primaryText)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(isSelected ? PinePocketTheme.geminiAccent : PinePocketTheme.geminiPill, in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func iconForAttachment(_ kind: ChatAttachmentKind) -> String {
+        switch kind {
+        case .video: return "video.fill"
+        case .file: return "doc.fill"
+        case .webPage: return "safari.fill"
+        }
+    }
+
+    private func jobTitle(_ jobType: String) -> String {
+        switch jobType {
+        case "video_edit_job": return "Nhiệm vụ Video"
+        case "3d_scene_job": return "Nhiệm vụ 3D"
+        default: return "Thao tác Web"
+        }
+    }
+
+    private func jobIcon(_ jobType: String) -> String {
+        switch jobType {
+        case "video_edit_job": return "film"
+        case "3d_scene_job": return "cube"
+        default: return "safari"
+        }
+    }
+
+    private func jobStatusText(_ job: TaskJobProgress) -> String {
+        switch job.status {
+        case .queued: return "Đang chờ"
+        case .running: return "\(job.percentInt)%"
+        case .completed: return "100%"
+        case .failed: return "Lỗi"
+        case .needsPC: return "Cần PC"
+        }
+    }
+
+    private func jobStatusColor(_ status: TaskJobStatus) -> Color {
+        switch status {
+        case .completed: return PinePocketTheme.statusOK
+        case .failed: return PinePocketTheme.statusDanger
+        case .needsPC: return PinePocketTheme.statusWarn
+        default: return PinePocketTheme.geminiAccent
         }
     }
 }

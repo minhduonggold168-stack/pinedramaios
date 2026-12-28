@@ -2,14 +2,14 @@ import Darwin
 import Foundation
 import UIKit
 
-/// Monitors live process RAM footprint (`task_vm_info`) and `didReceiveMemoryWarningNotification`,
-/// delegating arbitration decisions to Rust `pinepocket_memory_arbitrate` to keep iPhone 11 peak <= 1.8–2.0 GiB.
-/// Never touches the llama bridge directly so startup and tab switches stay completely lazy.
+/// Monitors live process RAM footprint (`task_vm_info.phys_footprint`) and `didReceiveMemoryWarningNotification`,
+/// delegating arbitration decisions to Rust `pinepocket_memory_arbitrate`.
+/// Enforces `num_ctx = 1024` and automatic Q4 -> Q3 fallback on <= 4 GB RAM devices (iPhone 11).
 @MainActor
 final class MemoryArbitrator: ObservableObject {
     @Published private(set) var currentRSSMiB: UInt32 = 0
-    @Published private(set) var warningThresholdMiB: UInt32 = 1350
-    @Published private(set) var ceilingMiB: UInt32 = 1950
+    @Published private(set) var warningThresholdMiB: UInt32 = MemoryArbitrator.isLowRAMDevice ? 1250 : 1450
+    @Published private(set) var ceilingMiB: UInt32 = MemoryArbitrator.isLowRAMDevice ? 1450 : 1950
     @Published private(set) var isAboveSafeWarningThreshold: Bool = false
     @Published private(set) var severity: String = "normal"
     @Published private(set) var lastReasons: [String] = []
@@ -17,14 +17,28 @@ final class MemoryArbitrator: ObservableObject {
     @Published private(set) var recommendedClayMode: Bool = false
     @Published private(set) var memoryWarningCount: Int = 0
 
+    nonisolated static var physicalMemoryGiB: Double {
+        Double(ProcessInfo.processInfo.physicalMemory) / (1024.0 * 1024.0 * 1024.0)
+    }
+
+    nonisolated static var isLowRAMDevice: Bool {
+        ProcessInfo.processInfo.physicalMemory <= 4_500_000_000
+    }
+
+    nonisolated static var safeContextLimit: Int {
+        isLowRAMDevice ? 1024 : 2048
+    }
+
     var isModelLoadedProvider: (() -> Bool)?
     var isKVCacheActiveProvider: (() -> Bool)?
+    var isQ4ModelActiveProvider: (() -> Bool)?
     var onSuspendBackgroundWebTabs: (() -> Void)?
     var onFlushLLMKVCache: (() -> Void)?
     var onUnloadLLMModel: (() -> Void)?
+    var onAutoFallbackFromQ4: (() -> Void)?
 
     private var warningObserver: NSObjectProtocol?
-    private var pollTimer: Timer?
+    private var pollTask: Task<Void, Never>?
     private var lastActiveTask: String = "browser"
     private var lastOpenWebTabs: Int = 1
     private var lastWarningLogAt: Date?
@@ -40,15 +54,20 @@ final class MemoryArbitrator: ObservableObject {
                 self?.handleMemoryWarning()
             }
         }
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.refreshFootprint()
+        pollTask = Task.detached(priority: .utility) { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                if Task.isCancelled { break }
+                let latest = Self.readProcessFootprintMiB()
+                await MainActor.run { [weak self] in
+                    self?.applySampledFootprint(latest)
+                }
             }
         }
     }
 
     deinit {
-        pollTimer?.invalidate()
+        pollTask?.cancel()
         if let observer = warningObserver {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -56,12 +75,25 @@ final class MemoryArbitrator: ObservableObject {
 
     func refreshFootprint() {
         let latest = Self.readProcessFootprintMiB()
+        applySampledFootprint(latest)
+    }
+
+    private func applySampledFootprint(_ latest: UInt32) {
         if latest != currentRSSMiB {
             currentRSSMiB = latest
         }
         let above = latest >= warningThresholdMiB
         if above != isAboveSafeWarningThreshold {
             isAboveSafeWarningThreshold = above
+        }
+        if Self.isLowRAMDevice && latest >= ceilingMiB {
+            if (isQ4ModelActiveProvider?() ?? false) {
+                onAutoFallbackFromQ4?()
+            } else if (isModelLoadedProvider?() ?? false) {
+                onUnloadLLMModel?()
+            } else if (isKVCacheActiveProvider?() ?? false) {
+                onFlushLLMKVCache?()
+            }
         }
     }
 
@@ -125,7 +157,11 @@ final class MemoryArbitrator: ObservableObject {
             onFlushLLMKVCache?()
         }
         if plan.unloadLlmModel && modelLoaded {
-            onUnloadLLMModel?()
+            if isQ4ModelActiveProvider?() ?? false {
+                onAutoFallbackFromQ4?()
+            } else {
+                onUnloadLLMModel?()
+            }
         }
     }
 

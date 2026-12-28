@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>vi</string>
 	<key>CFBundleDisplayName</key>
-	<string>PinePocket</string>
+	<string>PineRing</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -27,13 +27,21 @@
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
 	<key>NSFaceIDUsageDescription</key>
-	<string>PinePocket dùng Face ID để mở khóa các Kho Vault dữ liệu cục bộ riêng tư trên thiết bị này.</string>
+	<string>PineRing dùng Face ID để mở khóa Kho dữ liệu riêng tư trên thiết bị này.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>PinePocket đọc ảnh/video bạn chọn để xóa sạch siêu dữ liệu EXIF/GPS/Thiết bị và tạo bản sao an toàn.</string>
+	<string>PineRing đọc ảnh và video bạn chọn để đính kèm cho trợ lý AI hoặc làm sạch thông tin vị trí trước khi chia sẻ.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>PinePocket lưu ảnh/video sạch metadata hoặc video xuất từ Studio vào Thư viện ảnh khi bạn yêu cầu.</string>
+	<string>PineRing lưu video thành phẩm vào Thư viện ảnh khi bạn bấm tải về.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Chỉ sử dụng khi bạn tự bật Remote MCP LAN để kết nối PC cá nhân / Docker Lab trong mạng 192.168.x.x / 10.x.x.x / WireGuard.</string>
+	<string>PineRing kết nối trực tiếp tới máy tính PineDesk của bạn trong mạng nội bộ hoặc Tailscale (100.x.y.z).</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>PineRing dùng micro để ghi âm yêu cầu bằng giọng nói cho trợ lý AI.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>PineRing chuyển giọng nói thành văn bản ngay trên thiết bị khi bạn bấm nút micro.</string>
+	<key>LSApplicationQueriesSchemes</key>
+	<array>
+		<string>rustdesk</string>
+	</array>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsArbitraryLoads</key>

@@ -1,319 +1,247 @@
-import PhotosUI
 import SwiftUI
 
-/// Tab 4 — Central Vault & OPSEC hub:
-/// 1-tap 3-profile Threat Model switcher, Face ID isolated Vaults,
-/// 1-tap Photo/Video Metadata Scrubber with before/after tag comparison,
-/// and read-only OPSEC Hygiene Inspector (`utun*`, Proxy DNS leak, DoH guide).
+/// Simple, jargon-free Vault (`Kho`) tab with 4 natural Vietnamese sections:
+/// `Video đã làm`, `Mô hình 3D`, `Âm thanh & Phụ đề`, and `Kết nối máy tính`.
+/// Keychain storage, local persistence, and iCloud backup exclusion run silently in the background.
 struct VaultOpsecView: View {
     @EnvironmentObject private var appState: AppState
     @ObservedObject var vaultManager: VaultManager
+    @ObservedObject var studioStore: StudioStore
+    @ObservedObject var pineDeskClient: PineDeskClient
 
-    @State private var selectedPhotoItem: PhotosPickerItem?
-    @State private var selectedVideoItem: PhotosPickerItem?
-    @State private var lastScrubComparison: MetadataScrubComparison?
-    @State private var scrubBusy = false
-    @State private var scrubError: String?
-    @State private var hygieneReport: OpsecHygieneReportDTO?
-    @State private var showNewVaultAlert = false
-    @State private var newVaultName = ""
+    @State private var showPCConfigSheet = false
+    @State private var hostInput = ""
+    @State private var portInput = "8765"
+    @State private var rustDeskInput = ""
+    @State private var tokenInput = ""
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    threatProfileCard
-                    metadataScrubberCard
-                    vaultListCard
-                    hygieneInspectorCard
+            List {
+                Section("Video đã làm") {
+                    if studioStore.videos.isEmpty {
+                        Text("Chưa có video nào được lưu.")
+                            .font(.subheadline)
+                            .foregroundStyle(PinePocketTheme.secondaryText)
+                    } else {
+                        ForEach(studioStore.videos) { item in
+                            HStack(spacing: 12) {
+                                Button {
+                                    appState.openStudioVideo(item.url)
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        Image(systemName: "film")
+                                            .foregroundStyle(PinePocketTheme.geminiAccent)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(item.name)
+                                                .font(.subheadline)
+                                                .foregroundStyle(PinePocketTheme.primaryText)
+                                                .lineLimit(1)
+                                            Text(ByteCountFormatter.string(fromByteCount: item.sizeBytes, countStyle: .file))
+                                                .font(.caption2)
+                                                .foregroundStyle(PinePocketTheme.secondaryText)
+                                        }
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                Spacer()
+                                ShareLink(item: item.url) {
+                                    Image(systemName: "square.and.arrow.up")
+                                        .foregroundStyle(PinePocketTheme.secondaryText)
+                                }
+                            }
+                            .swipeActions {
+                                Button("Xóa", role: .destructive) {
+                                    studioStore.deleteItem(at: item.url)
+                                }
+                            }
+                        }
+                    }
                 }
-                .padding(12)
-            }
-            .background(PinePocketTheme.canvas)
-            .navigationTitle("Vault & OPSEC")
-            .navigationBarTitleDisplayMode(.inline)
-            .onAppear {
-                hygieneReport = OpsecInspector.evaluate(appState: appState)
-            }
-            .onChange(of: appState.threatProfile) { _, _ in
-                hygieneReport = OpsecInspector.evaluate(appState: appState)
-            }
-            .onChange(of: appState.dohOrDotConfirmed) { _, _ in
-                hygieneReport = OpsecInspector.evaluate(appState: appState)
-            }
-            .onChange(of: selectedPhotoItem) { _, item in
-                Task { await handleScrubPhoto(item) }
-            }
-            .onChange(of: selectedVideoItem) { _, item in
-                Task { await handleScrubVideo(item) }
-            }
-            .alert("Tạo Vault cục bộ mới", isPresented: $showNewVaultAlert) {
-                TextField("Tên Vault (vd: Tài liệu mật)", text: $newVaultName)
-                Button("Hủy", role: .cancel) { newVaultName = "" }
-                Button("Tạo") {
-                    vaultManager.createVault(name: newVaultName, lockWithBiometrics: true)
-                    appState.registerAsset(
-                        kind: "vault",
-                        name: newVaultName,
-                        pathOrURI: SandboxStorage.shared.vaultsRoot.path
-                    )
-                    newVaultName = ""
+                .listRowBackground(PinePocketTheme.geminiSurface)
+
+                Section("Mô hình 3D") {
+                    if studioStore.models3D.isEmpty {
+                        Text("Chưa có mô hình 3D nào được lưu.")
+                            .font(.subheadline)
+                            .foregroundStyle(PinePocketTheme.secondaryText)
+                    } else {
+                        ForEach(studioStore.models3D) { item in
+                            HStack(spacing: 12) {
+                                Button {
+                                    appState.openStudio3D(item.url)
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        Image(systemName: "cube")
+                                            .foregroundStyle(PinePocketTheme.geminiAccent)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(item.name)
+                                                .font(.subheadline)
+                                                .foregroundStyle(PinePocketTheme.primaryText)
+                                                .lineLimit(1)
+                                            Text(ByteCountFormatter.string(fromByteCount: item.sizeBytes, countStyle: .file))
+                                                .font(.caption2)
+                                                .foregroundStyle(PinePocketTheme.secondaryText)
+                                        }
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                Spacer()
+                                ShareLink(item: item.url) {
+                                    Image(systemName: "square.and.arrow.up")
+                                        .foregroundStyle(PinePocketTheme.secondaryText)
+                                }
+                            }
+                            .swipeActions {
+                                Button("Xóa", role: .destructive) {
+                                    studioStore.deleteItem(at: item.url)
+                                }
+                            }
+                        }
+                    }
                 }
-            }
-        }
-    }
+                .listRowBackground(PinePocketTheme.geminiSurface)
 
-    private var threatProfileCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Hồ sơ Threat Model (đồng bộ toàn app)")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(PinePocketTheme.primaryText)
+                Section("Âm thanh & Phụ đề") {
+                    if studioStore.audioSubtitles.isEmpty {
+                        Text("Chưa có tệp âm thanh hoặc phụ đề.")
+                            .font(.subheadline)
+                            .foregroundStyle(PinePocketTheme.secondaryText)
+                    } else {
+                        ForEach(studioStore.audioSubtitles) { item in
+                            HStack(spacing: 12) {
+                                Image(systemName: item.url.pathExtension.lowercased() == "srt" || item.url.pathExtension.lowercased() == "vtt" ? "captions.bubble" : "waveform")
+                                    .foregroundStyle(PinePocketTheme.geminiAccent)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.name)
+                                        .font(.subheadline)
+                                        .foregroundStyle(PinePocketTheme.primaryText)
+                                        .lineLimit(1)
+                                    Text(ByteCountFormatter.string(fromByteCount: item.sizeBytes, countStyle: .file))
+                                        .font(.caption2)
+                                        .foregroundStyle(PinePocketTheme.secondaryText)
+                                }
+                                Spacer()
+                                ShareLink(item: item.url) {
+                                    Image(systemName: "square.and.arrow.up")
+                                        .foregroundStyle(PinePocketTheme.secondaryText)
+                                }
+                            }
+                            .swipeActions {
+                                Button("Xóa", role: .destructive) {
+                                    studioStore.deleteItem(at: item.url)
+                                }
+                            }
+                        }
+                    }
+                }
+                .listRowBackground(PinePocketTheme.geminiSurface)
 
-            HStack(spacing: 8) {
-                ForEach(ThreatProfileID.allCases) { profile in
-                    let isSelected = appState.threatProfile == profile
+                Section("Kết nối máy tính") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Label(
+                                pineDeskClient.isConfigured ? "PineDesk PC (\(pineDeskClient.host):\(pineDeskClient.port))" : "Chưa thêm máy tính",
+                                systemImage: pineDeskClient.isConnected ? "desktopcomputer" : "desktopcomputer.trianglebadge.exclamationmark"
+                            )
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(PinePocketTheme.primaryText)
+                            Spacer()
+                            Circle()
+                                .fill(pineDeskClient.isConnected ? PinePocketTheme.statusOK : PinePocketTheme.tertiaryText)
+                                .frame(width: 8, height: 8)
+                        }
+                        Text(pineDeskClient.statusMessage)
+                            .font(.caption)
+                            .foregroundStyle(PinePocketTheme.secondaryText)
+                    }
+
                     Button {
-                        appState.setThreatProfile(profile)
+                        appState.selectedTab = .pc
                     } label: {
-                        VStack(spacing: 4) {
-                            Image(systemName: profile.iconName)
-                                .font(.subheadline)
-                            Text(profile.labelVI)
-                                .font(.caption2.weight(.semibold))
-                                .lineLimit(1)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
-                        .foregroundStyle(isSelected ? .white : PinePocketTheme.secondaryText)
-                        .background(
-                            isSelected
-                                ? (profile == .airGapped ? PinePocketTheme.statusWarn : PinePocketTheme.accent)
-                                : PinePocketTheme.surfaceElevated,
-                            in: RoundedRectangle(cornerRadius: 10)
-                        )
+                        Label("Mở màn hình máy tính", systemImage: "rectangle.landscape.rotate")
                     }
-                }
-            }
+                    .disabled(!pineDeskClient.isConfigured)
 
-            Text(appState.threatProfile.shortSummaryVI)
-                .font(.caption2)
-                .foregroundStyle(PinePocketTheme.secondaryText)
-        }
-        .technicalCard()
-    }
-
-    private var metadataScrubberCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Xóa Metadata 1 chạm (EXIF / GPS / Thiết bị)")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(PinePocketTheme.primaryText)
-
-            HStack(spacing: 10) {
-                PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
-                    Label("Chọn ảnh sạch hóa", systemImage: "photo.badge.minus")
-                        .font(.caption.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
-                        .background(PinePocketTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 9))
-                }
-                PhotosPicker(selection: $selectedVideoItem, matching: .videos) {
-                    Label("Chọn video sạch hóa", systemImage: "video.badge.minus")
-                        .font(.caption.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
-                        .background(PinePocketTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 9))
-                }
-            }
-            .disabled(scrubBusy)
-
-            if scrubBusy {
-                ProgressView("Đang xóa metadata và tính SHA-256...")
-                    .font(.caption2)
-            }
-
-            if let scrubError {
-                Text(scrubError).font(.caption2).foregroundStyle(PinePocketTheme.statusDanger)
-            }
-
-            if let comp = lastScrubComparison {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("So sánh Trước / Sau: \(comp.filename)")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(PinePocketTheme.statusOK)
-                    Text("Trước: \(comp.beforeTags.isEmpty ? "không thấy thẻ nhạy cảm" : comp.beforeTags.joined(separator: ", ")) (\(comp.bytesBefore) B)")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(PinePocketTheme.secondaryText)
-                    Text("Sau: \(comp.afterTags.isEmpty ? "SẠCH 0 thẻ" : comp.afterTags.joined(separator: ", ")) (\(comp.bytesAfter) B)")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(PinePocketTheme.statusOK)
-                    Text("SHA-256: \(comp.sha256After.prefix(24))…")
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(PinePocketTheme.tertiaryText)
-                }
-                .padding(8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(PinePocketTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 8))
-            }
-        }
-        .technicalCard()
-    }
-
-    private var vaultListCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Kho Vault tách biệt (chặn iCloud)")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(PinePocketTheme.primaryText)
-                Spacer()
-                Button {
-                    showNewVaultAlert = true
-                } label: {
-                    Image(systemName: "plus.circle")
-                }
-            }
-
-            if !vaultManager.isUnlocked {
-                HStack {
-                    Image(systemName: "faceid")
-                        .font(.title3)
-                        .foregroundStyle(PinePocketTheme.accent)
-                    Text("Vault đang khóa để bảo vệ dữ liệu cục bộ.")
-                        .font(.caption)
-                        .foregroundStyle(PinePocketTheme.secondaryText)
-                    Spacer()
-                    Button("Mở khóa") {
-                        Task { await vaultManager.authenticateToUnlock() }
+                    Button {
+                        hostInput = pineDeskClient.host
+                        portInput = String(pineDeskClient.port)
+                        rustDeskInput = pineDeskClient.rustDeskID
+                        tokenInput = ""
+                        showPCConfigSheet = true
+                    } label: {
+                        Label(pineDeskClient.isConfigured ? "Sửa kết nối máy tính" : "Thêm máy tính", systemImage: "slider.horizontal.3")
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                }
-                if let err = vaultManager.authError {
-                    Text(err).font(.caption2).foregroundStyle(PinePocketTheme.statusWarn)
-                }
-            } else {
-                ForEach(vaultManager.vaults) { v in
-                    HStack {
-                        Image(systemName: "folder.fill")
-                            .foregroundStyle(PinePocketTheme.accent)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(v.name).font(.subheadline)
-                            Text("isExcludedFromBackup = true")
-                                .font(.system(size: 10, design: .monospaced))
-                                .foregroundStyle(PinePocketTheme.tertiaryText)
-                        }
-                        Spacer()
-                        StatusBadge(text: "Đã mở", color: PinePocketTheme.statusOK)
-                    }
-                }
-                Button("Khóa ngay") {
-                    vaultManager.lockAll()
-                }
-                .font(.caption)
-                .buttonStyle(.bordered)
-            }
-        }
-        .technicalCard()
-    }
 
-    private var hygieneInspectorCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("OPSEC Hygiene Inspector (chỉ đọc)")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(PinePocketTheme.primaryText)
-                Spacer()
-                Button("Quét lại") {
-                    hygieneReport = OpsecInspector.evaluate(appState: appState)
-                }
-                .font(.caption)
-            }
-
-            if let report = hygieneReport {
-                ForEach(report.checks) { item in
-                    HStack(alignment: .top, spacing: 8) {
-                        Circle()
-                            .fill(colorForStatus(item.status))
-                            .frame(width: 8, height: 8)
-                            .padding(.top, 5)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(item.label).font(.caption.weight(.semibold))
-                            Text(item.detail).font(.caption2).foregroundStyle(PinePocketTheme.secondaryText)
+                    if pineDeskClient.isConfigured {
+                        Button("Gỡ kết nối máy tính", role: .destructive) {
+                            pineDeskClient.clearConfiguration()
                         }
                     }
                 }
-
-                Toggle("Tôi đã bật DoH/DoT trong Cài đặt iOS", isOn: Binding(
-                    get: { appState.dohOrDotConfirmed },
-                    set: { appState.setDohConfirmed($0) }
-                ))
-                .font(.caption)
-                .tint(PinePocketTheme.statusOK)
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Hướng dẫn bật DNS mã hóa (DoH/DoT):")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(PinePocketTheme.secondaryText)
-                    ForEach(report.dohSetupStepsVi, id: \.self) { step in
-                        Text(step).font(.caption2).foregroundStyle(PinePocketTheme.tertiaryText)
+                .listRowBackground(PinePocketTheme.geminiSurface)
+            }
+            .scrollContentBackground(.hidden)
+            .background(PinePocketTheme.geminiCanvas.ignoresSafeArea())
+            .navigationTitle("Kho")
+            .navigationBarTitleDisplayMode(.inline)
+            .refreshable {
+                studioStore.refreshMediaAsync()
+            }
+            .onAppear {
+                studioStore.refreshMediaAsync()
+            }
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        if vaultManager.isUnlocked {
+                            vaultManager.lockAll()
+                        } else {
+                            Task { await vaultManager.authenticateToUnlock() }
+                        }
+                    } label: {
+                        Image(systemName: vaultManager.isUnlocked ? "lock.open" : "lock")
                     }
                 }
-                .padding(.top, 4)
             }
-        }
-        .technicalCard()
-    }
-
-    private func colorForStatus(_ status: String) -> Color {
-        switch status {
-        case "ok": return PinePocketTheme.statusOK
-        case "warn": return PinePocketTheme.statusWarn
-        default: return PinePocketTheme.accent
-        }
-    }
-
-    private func handleScrubPhoto(_ item: PhotosPickerItem?) async {
-        guard let item else { return }
-        scrubBusy = true
-        scrubError = nil
-        defer { scrubBusy = false }
-        do {
-            guard let data = try await item.loadTransferable(type: Data.self) else { return }
-            let comp = try MetadataScrubberService.scrubImageData(data, originalFilename: "photo.jpg", core: appState.core)
-            lastScrubComparison = comp
-            appState.recordReceipt(
-                toolName: "metadata_scrub_image",
-                paramsJSON: "{\"removed_tags\":\(comp.beforeTags.count)}",
-                status: "success",
-                exitCode: 0,
-                artifactSha256: comp.sha256After,
-                summary: "Đã xóa sạch metadata ảnh \(comp.filename)."
-            )
-            appState.registerAsset(kind: "clean_image", name: comp.filename, pathOrURI: comp.outputURL.path, sha256: comp.sha256After)
-        } catch {
-            scrubError = error.localizedDescription
-        }
-    }
-
-    private func handleScrubVideo(_ item: PhotosPickerItem?) async {
-        guard let item else { return }
-        scrubBusy = true
-        scrubError = nil
-        defer { scrubBusy = false }
-        do {
-            guard let data = try await item.loadTransferable(type: Data.self) else { return }
-            let comp = try await MetadataScrubberService.scrubVideoData(data, originalFilename: "clip.mov", core: appState.core)
-            lastScrubComparison = comp
-            appState.recordReceipt(
-                toolName: "metadata_scrub_video",
-                paramsJSON: "{\"removed_tags\":\(comp.beforeTags.count)}",
-                status: "success",
-                exitCode: 0,
-                artifactSha256: comp.sha256After,
-                summary: "Đã xóa sạch QuickTime metadata cho \(comp.filename)."
-            )
-            appState.registerAsset(kind: "clean_video", name: comp.filename, pathOrURI: comp.outputURL.path, sha256: comp.sha256After)
-        } catch {
-            scrubError = error.localizedDescription
+            .sheet(isPresented: $showPCConfigSheet) {
+                NavigationStack {
+                    Form {
+                        Section("Địa chỉ máy tính") {
+                            TextField("IP Tailscale (vd: 100.64.x.y)", text: $hostInput)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                            TextField("Cổng (mặc định 8765)", text: $portInput)
+                                .keyboardType(.numberPad)
+                            TextField("ID RustDesk (tùy chọn)", text: $rustDeskInput)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                            SecureField(pineDeskClient.hasSavedToken ? "Để trống để giữ mã cũ" : "Mã kết nối", text: $tokenInput)
+                        }
+                    }
+                    .navigationTitle("Kết nối máy tính")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button("Hủy") { showPCConfigSheet = false }
+                        }
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("Lưu") {
+                                pineDeskClient.saveConfiguration(
+                                    host: hostInput,
+                                    port: Int(portInput) ?? 8765,
+                                    rustDeskID: rustDeskInput,
+                                    tokenInput: tokenInput
+                                )
+                                tokenInput = ""
+                                showPCConfigSheet = false
+                                Task { _ = await pineDeskClient.testConnection() }
+                            }
+                        }
+                    }
+                }
+                .preferredColorScheme(.dark)
+            }
         }
     }
 }

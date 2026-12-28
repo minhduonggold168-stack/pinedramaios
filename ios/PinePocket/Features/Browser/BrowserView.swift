@@ -1,347 +1,315 @@
 import SwiftUI
 import WebKit
 
-/// Tab 1 — Hardened one-handed browser (`PineBrowser`) with Identity Compartments,
-/// 1-tap Burn Session, per-tab JS toggle, Anti-Fingerprinting, per-Compartment Proxy,
-/// HTTPS-Only warning, safe metadata-scrubbed downloads, and untrusted AI handoff.
+/// Safari-style real `WKWebView` browser (`PineBrowser`) with JavaScript ON by default,
+/// floating bottom address/search bar, multi-tab management, bookmarks & history,
+/// optional ad-blocker toggle in menu, and `AIWebBridge` confirmation alerts.
 struct BrowserView: View {
     @EnvironmentObject private var appState: AppState
     @ObservedObject var store: BrowserStore
+    @ObservedObject var aiWebBridge: AIWebBridge
 
-    @State private var showCompartmentSheet = false
     @State private var showTabsSheet = false
-    @State private var showProxySheet = false
-    @State private var showBurnConfirm = false
+    @State private var showBookmarksSheet = false
+    @FocusState private var isAddressFocused: Bool
 
     private var activeTab: BrowserTabModel? { store.activeTab }
-    private var activeComp: BrowserCompartment? { store.activeCompartment }
 
     var body: some View {
-        VStack(spacing: 0) {
-            topStatusStrip
+        ZStack(alignment: .bottom) {
+            PinePocketTheme.geminiCanvas.ignoresSafeArea()
 
-            if let comp = activeComp, comp.proxy.isEnabled, !appState.dohOrDotConfirmed {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(PinePocketTheme.statusWarn)
-                        .font(.caption)
-                    Text("Proxy đang bật (\(comp.proxy.kind.rawValue.uppercased())). Hãy bật DoH/VPN hệ thống để tránh rò DNS.")
-                        .font(.caption2)
-                        .foregroundStyle(PinePocketTheme.primaryText)
-                    Spacer()
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(PinePocketTheme.statusWarn.opacity(0.14))
-            }
-
-            if let banner = store.statusBanner {
-                HStack {
-                    Text(banner)
-                        .font(.caption2)
-                        .foregroundStyle(PinePocketTheme.primaryText)
-                        .lineLimit(2)
-                    Spacer()
-                    Button {
-                        store.statusBanner = nil
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.caption2)
-                            .foregroundStyle(PinePocketTheme.secondaryText)
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(PinePocketTheme.surfaceElevated)
-            }
-
-            ZStack {
-                PinePocketTheme.canvas.ignoresSafeArea()
-
+            VStack(spacing: 0) {
                 if let tab = activeTab {
-                    if let blockedHost = tab.airGappedBlockedHost {
-                        airGappedBlockedCard(host: blockedHost)
-                    } else if let plainURL = tab.plainHTTPConfirmationURL {
-                        plainHTTPConfirmCard(httpURL: plainURL)
-                    } else if tab.urlString == "about:blank" {
-                        startPageCard
-                    } else {
-                        HardenedWebViewContainer(store: store, tab: tab)
+                    if tab.urlString != "about:blank" && tab.estimatedProgress > 0.02 && tab.estimatedProgress < 0.99 {
+                        ProgressView(value: tab.estimatedProgress)
+                            .progressViewStyle(.linear)
+                            .tint(PinePocketTheme.geminiAccent)
+                            .frame(height: 2)
                     }
+
+                    if tab.urlString == "about:blank" {
+                        startPage
+                    } else {
+                        PineWebViewContainer(store: store, tab: tab)
+                            .id(tab.id)
+                            .ignoresSafeArea(edges: .horizontal)
+                    }
+                } else {
+                    startPage
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(.bottom, 108)
 
-            bottomAddressDock
+            floatingBottomBar
         }
-        .background(PinePocketTheme.canvas)
+        .background(PinePocketTheme.geminiCanvas)
         .onAppear {
             store.bind(appState: appState)
+            aiWebBridge.bind(browserStore: store)
         }
         .onChange(of: appState.threatProfile) { _, newProfile in
             store.compileRules(for: newProfile)
         }
-        .sheet(isPresented: $showCompartmentSheet) {
-            CompartmentPickerSheet(store: store)
-                .presentationDetents([.medium, .large])
-        }
         .sheet(isPresented: $showTabsSheet) {
-            TabsSheet(store: store)
-                .presentationDetents([.medium])
+            BrowserTabsSheet(store: store)
+                .presentationDetents([.medium, .large])
+                .preferredColorScheme(.dark)
         }
-        .sheet(isPresented: $showProxySheet) {
-            if let comp = activeComp {
-                ProxyConfigSheet(store: store, compartment: comp)
-                    .presentationDetents([.medium])
-            }
+        .sheet(isPresented: $showBookmarksSheet) {
+            BookmarksHistorySheet(store: store)
+                .presentationDetents([.medium, .large])
+                .preferredColorScheme(.dark)
         }
-        .confirmationDialog(
-            "Đốt phiên '\(activeComp?.name ?? "")'?",
-            isPresented: $showBurnConfirm,
-            titleVisibility: .visible
-        ) {
-            Button("Đốt sạch ngay", role: .destructive) {
-                store.burnActiveCompartment()
+        .alert(
+            "Xác nhận thao tác nhạy cảm",
+            isPresented: Binding(
+                get: { aiWebBridge.pendingConfirmation != nil },
+                set: { if !$0 { aiWebBridge.resolveConfirmation(approved: false) } }
+            ),
+            presenting: aiWebBridge.pendingConfirmation
+        ) { _ in
+            Button("Hủy", role: .cancel) {
+                aiWebBridge.resolveConfirmation(approved: false)
             }
-            Button("Hủy", role: .cancel) {}
-        } message: {
-            Text("Xóa tức thì toàn bộ tab, cookie, cache, localStorage, IndexedDB và tệp tải về của Compartment này.")
+            Button("Cho phép", role: .destructive) {
+                aiWebBridge.resolveConfirmation(approved: true)
+            }
+        } message: { info in
+            Text("[\(info.riskCategory)]\n\(info.detail)\nTrang: \(info.urlString)")
         }
     }
 
-    private var topStatusStrip: some View {
-        HStack(spacing: 8) {
-            Button {
-                showCompartmentSheet = true
-            } label: {
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(activeComp?.badgeColor ?? PinePocketTheme.accent)
-                        .frame(width: 8, height: 8)
-                    Text(activeComp?.name ?? "Hàng ngày")
-                        .font(.caption.weight(.semibold))
+    private var startPage: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 22) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("PineRing")
+                        .font(.largeTitle.weight(.bold))
                         .foregroundStyle(PinePocketTheme.primaryText)
-                    if activeComp?.isEphemeral == true {
-                        Text("TẠM")
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundStyle(PinePocketTheme.statusWarn)
+                    Text("Duyệt web nhanh, mượt như Safari với trợ lý AI đi kèm.")
+                        .font(.subheadline)
+                        .foregroundStyle(PinePocketTheme.secondaryText)
+                }
+                .padding(.top, 28)
+
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Yêu thích")
+                        .font(.headline)
+                        .foregroundStyle(PinePocketTheme.primaryText)
+
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 74), spacing: 12)], spacing: 14) {
+                        ForEach(store.bookmarks.prefix(8)) { bm in
+                            Button {
+                                store.navigateActiveTab(to: bm.urlString)
+                            } label: {
+                                VStack(spacing: 8) {
+                                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                        .fill(PinePocketTheme.geminiSurface)
+                                        .frame(width: 62, height: 62)
+                                        .overlay(
+                                            Image(systemName: bm.iconName)
+                                                .font(.title3)
+                                                .foregroundStyle(PinePocketTheme.geminiAccent)
+                                        )
+                                    Text(bm.title)
+                                        .font(.caption)
+                                        .foregroundStyle(PinePocketTheme.primaryText)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(PinePocketTheme.surface, in: Capsule())
-                .overlay(Capsule().stroke(PinePocketTheme.hairline, lineWidth: 0.6))
+
+                if !store.history.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("Gần đây")
+                                .font(.headline)
+                                .foregroundStyle(PinePocketTheme.primaryText)
+                            Spacer()
+                            Button("Xem tất cả") {
+                                showBookmarksSheet = true
+                            }
+                            .font(.caption)
+                            .foregroundStyle(PinePocketTheme.geminiAccent)
+                        }
+
+                        ForEach(store.history.prefix(5)) { item in
+                            Button {
+                                store.navigateActiveTab(to: item.urlString)
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Image(systemName: "clock")
+                                        .font(.subheadline)
+                                        .foregroundStyle(PinePocketTheme.secondaryText)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.title)
+                                            .font(.subheadline)
+                                            .foregroundStyle(PinePocketTheme.primaryText)
+                                            .lineLimit(1)
+                                        Text(item.urlString)
+                                            .font(.caption2)
+                                            .foregroundStyle(PinePocketTheme.tertiaryText)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                }
+                                .padding(.vertical, 6)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
             }
-
-            StatusBadge(
-                text: "Chặn \(activeTab?.blockedTrackerCount ?? 0) · \(store.compiledRuleCount) luật",
-                color: PinePocketTheme.statusOK
-            )
-            .monospacedDigit()
-
-            Spacer()
-
-            Button {
-                showProxySheet = true
-            } label: {
-                Image(systemName: activeComp?.proxy.isEnabled == true ? "network.badge.shield.half.filled" : "network")
-                    .font(.subheadline)
-                    .foregroundStyle(activeComp?.proxy.isEnabled == true ? PinePocketTheme.accent : PinePocketTheme.secondaryText)
-            }
-            .accessibilityLabel("Cấu hình Proxy Compartment")
-
-            Button {
-                store.sendActivePageToAI()
-            } label: {
-                Image(systemName: "arrow.right.doc.on.clipboard")
-                    .font(.subheadline)
-                    .foregroundStyle(PinePocketTheme.primaryText)
-            }
-            .accessibilityLabel("Đưa trang vào AI an toàn")
-
-            Button {
-                showBurnConfirm = true
-            } label: {
-                Image(systemName: "flame.fill")
-                    .font(.subheadline)
-                    .foregroundStyle(PinePocketTheme.statusDanger)
-            }
-            .accessibilityLabel("Đốt phiên 1 chạm")
+            .padding(.horizontal, 18)
+            .padding(.bottom, 24)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(PinePocketTheme.canvas)
     }
 
-    private var startPageCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("PineBrowser")
-                .font(.title3.weight(.semibold))
-                .foregroundStyle(PinePocketTheme.primaryText)
-
-            Text("Hồ sơ bảo vệ: \(appState.threatProfile.labelVI). Mọi URL được lọc tham số truy vết và nâng HTTPS-Only bởi lõi Rust trước khi tải.")
-                .font(.footnote)
-                .foregroundStyle(PinePocketTheme.secondaryText)
-
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("JS mặc định")
-                        .font(.caption2)
-                        .foregroundStyle(PinePocketTheme.tertiaryText)
-                    Text(activeTab?.jsEnabled == true ? "BẬT" : "TẮT")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(activeTab?.jsEnabled == true ? PinePocketTheme.statusWarn : PinePocketTheme.statusOK)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .technicalCard()
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Anti-Fingerprint")
-                        .font(.caption2)
-                        .foregroundStyle(PinePocketTheme.tertiaryText)
-                    Text(activeTab?.antiFingerprintEnabled == true ? "BẬT" : "TẮT")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(activeTab?.antiFingerprintEnabled == true ? PinePocketTheme.statusOK : PinePocketTheme.secondaryText)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .technicalCard()
-            }
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Rule list SHA-256: \(store.compiledRuleSHA.prefix(16))")
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(PinePocketTheme.tertiaryText)
-                Text("Lưu trữ cô lập Compartment: isExcludedFromBackup = true")
-                    .font(.caption2)
-                    .foregroundStyle(PinePocketTheme.tertiaryText)
-            }
-
-            Button {
-                store.sendActivePageToAI()
-            } label: {
-                Label("Đưa trang vào AI (An toàn)", systemImage: "shield.lefthalf.filled")
-                    .font(.subheadline.weight(.medium))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
-                    .background(PinePocketTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 10))
-                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(PinePocketTheme.hairline, lineWidth: 0.6))
-            }
-            .foregroundStyle(PinePocketTheme.primaryText)
-
-            Spacer()
-        }
-        .padding(16)
-    }
-
-    private func airGappedBlockedCard(host: String) -> some View {
-        VStack(spacing: 12) {
-            Image(systemName: "airplane")
-                .font(.largeTitle)
-                .foregroundStyle(PinePocketTheme.statusWarn)
-            Text("Đã chặn bởi chế độ Air-Gapped")
-                .font(.headline)
-                .foregroundStyle(PinePocketTheme.primaryText)
-            Text("Không cho phép tải '\(host)'. Chỉ tệp/HTML cục bộ hoặc miền trong allowlist mới được mở.")
-                .font(.footnote)
-                .foregroundStyle(PinePocketTheme.secondaryText)
-                .multilineTextAlignment(.center)
-        }
-        .padding(24)
-        .technicalCard()
-        .padding(16)
-    }
-
-    private func plainHTTPConfirmCard(httpURL: String) -> some View {
-        VStack(spacing: 12) {
-            Image(systemName: "lock.slash")
-                .font(.largeTitle)
-                .foregroundStyle(PinePocketTheme.statusWarn)
-            Text("Kết nối HTTP không mã hóa")
-                .font(.headline)
-                .foregroundStyle(PinePocketTheme.primaryText)
-            Text("Máy chủ không hỗ trợ HTTPS cho:\n\(httpURL)")
-                .font(.caption.monospaced())
-                .foregroundStyle(PinePocketTheme.secondaryText)
-                .multilineTextAlignment(.center)
-            HStack(spacing: 12) {
-                Button("Quay lại an toàn") {
-                    store.addressInput = ""
-                    store.navigateActiveTab(to: "about:blank")
-                }
-                .buttonStyle(.borderedProminent)
-                Button("Vẫn mở HTTP") {
-                    store.navigateActiveTab(to: httpURL, allowHTTPOverride: true, httpsFailed: true)
-                }
-                .buttonStyle(.bordered)
-                .tint(PinePocketTheme.statusWarn)
-            }
-        }
-        .padding(20)
-        .technicalCard()
-        .padding(16)
-    }
-
-    private var bottomAddressDock: some View {
-        VStack(spacing: 6) {
+    private var floatingBottomBar: some View {
+        VStack(spacing: 8) {
             HStack(spacing: 8) {
-                Button {
-                    store.toggleJSForActiveTab()
-                } label: {
-                    Text(activeTab?.jsEnabled == true ? "JS" : "NO-JS")
-                        .font(.system(size: 10, weight: .bold).monospacedDigit())
-                        .foregroundStyle(activeTab?.jsEnabled == true ? PinePocketTheme.statusWarn : PinePocketTheme.statusOK)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 6)
-                        .background(PinePocketTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 7))
-                }
-                .accessibilityLabel("Bật tắt JavaScript cho tab")
+                Image(systemName: "magnifyingglass")
+                    .font(.subheadline)
+                    .foregroundStyle(PinePocketTheme.secondaryText)
 
-                TextField("Nhập URL (tự lọc tracker & HTTPS-Only)...", text: $store.addressInput)
+                TextField("Tìm kiếm hoặc nhập địa chỉ web", text: $store.addressInput)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .keyboardType(.URL)
                     .submitLabel(.go)
+                    .focused($isAddressFocused)
                     .font(.subheadline)
                     .foregroundStyle(PinePocketTheme.primaryText)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .background(PinePocketTheme.surface, in: RoundedRectangle(cornerRadius: 10))
-                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(PinePocketTheme.hairline, lineWidth: 0.6))
                     .onSubmit {
+                        isAddressFocused = false
                         store.navigateActiveTab(to: store.addressInput)
                     }
 
-                Button {
-                    store.toggleAntiFPForActiveTab()
-                } label: {
-                    Image(systemName: activeTab?.antiFingerprintEnabled == true ? "hand.raised.shield.fill" : "hand.raised.slash")
-                        .font(.subheadline)
-                        .foregroundStyle(activeTab?.antiFingerprintEnabled == true ? PinePocketTheme.statusOK : PinePocketTheme.tertiaryText)
+                if !store.addressInput.isEmpty && isAddressFocused {
+                    Button {
+                        store.addressInput = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(PinePocketTheme.tertiaryText)
+                    }
+                } else if activeTab?.urlString != "about:blank" {
+                    Button {
+                        store.reloadOrStop()
+                    } label: {
+                        Image(systemName: store.isLoading ? "xmark" : "arrow.clockwise")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(PinePocketTheme.primaryText)
+                    }
                 }
-                .accessibilityLabel("Bật tắt Anti-Fingerprinting")
-
-                Button {
-                    showTabsSheet = true
-                } label: {
-                    Text("\(store.tabsInActiveCompartment.count)")
-                        .font(.caption.weight(.bold).monospacedDigit())
-                        .foregroundStyle(PinePocketTheme.primaryText)
-                        .frame(width: 24, height: 24)
-                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(PinePocketTheme.secondaryText, lineWidth: 1.2))
-                }
-                .accessibilityLabel("Danh sách tab")
             }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(PinePocketTheme.geminiSurface, in: Capsule())
+            .overlay(Capsule().stroke(Color.white.opacity(0.12), lineWidth: 0.7))
+            .shadow(color: .black.opacity(0.42), radius: 10, y: 4)
+
+            HStack {
+                Button { store.goBack() } label: {
+                    Image(systemName: "chevron.left")
+                        .frame(width: 40, height: 32)
+                }
+                .disabled(!(activeTab?.canGoBack ?? false))
+
+                Spacer()
+
+                Button { store.goForward() } label: {
+                    Image(systemName: "chevron.right")
+                        .frame(width: 40, height: 32)
+                }
+                .disabled(!(activeTab?.canGoForward ?? false))
+
+                Spacer()
+
+                Button { showBookmarksSheet = true } label: {
+                    Image(systemName: "book")
+                        .frame(width: 40, height: 32)
+                }
+
+                Spacer()
+
+                Button { showTabsSheet = true } label: {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 5)
+                            .stroke(PinePocketTheme.primaryText, lineWidth: 1.5)
+                            .frame(width: 20, height: 20)
+                        Text("\(store.tabs.count)")
+                            .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                    }
+                    .frame(width: 40, height: 32)
+                }
+
+                Spacer()
+
+                Menu {
+                    Button {
+                        store.sendActivePageToAI()
+                    } label: {
+                        Label("Hỏi AI về trang này", systemImage: "sparkles")
+                    }
+                    .disabled(activeTab?.urlString == "about:blank")
+
+                    Button {
+                        store.toggleBookmarkForActiveTab()
+                    } label: {
+                        let saved = activeTab.map { store.isBookmarked($0.urlString) } ?? false
+                        Label(saved ? "Bỏ dấu trang" : "Thêm dấu trang", systemImage: saved ? "bookmark.slash" : "bookmark")
+                    }
+                    .disabled(activeTab?.urlString == "about:blank")
+
+                    Button {
+                        store.adBlockEnabled.toggle()
+                        if store.adBlockEnabled {
+                            store.compileRules(for: appState.threatProfile)
+                        }
+                    } label: {
+                        Label(
+                            store.adBlockEnabled ? "Chặn quảng cáo: Bật" : "Chặn quảng cáo: Tắt",
+                            systemImage: store.adBlockEnabled ? "shield.fill" : "shield"
+                        )
+                    }
+
+                    Button {
+                        store.createNewTab()
+                    } label: {
+                        Label("Tab mới", systemImage: "plus.square")
+                    }
+
+                    Divider()
+
+                    Button(role: .destructive) {
+                        store.clearHistory()
+                    } label: {
+                        Label("Xóa lịch sử", systemImage: "trash")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .frame(width: 40, height: 32)
+                }
+            }
+            .font(.system(size: 18, weight: .regular))
+            .foregroundStyle(PinePocketTheme.primaryText)
+            .padding(.horizontal, 8)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(PinePocketTheme.surface.opacity(0.96))
-        .overlay(alignment: .top) {
-            Divider().background(PinePocketTheme.hairline)
-        }
+        .padding(.horizontal, 12)
+        .padding(.top, 8)
+        .padding(.bottom, 6)
+        .background(
+            PinePocketTheme.geminiCanvas.opacity(0.95)
+                .ignoresSafeArea(edges: .bottom)
+        )
     }
 }
 
-private struct HardenedWebViewContainer: UIViewRepresentable {
+private struct PineWebViewContainer: UIViewRepresentable {
     @ObservedObject var store: BrowserStore
     let tab: BrowserTabModel
 
@@ -350,206 +318,189 @@ private struct HardenedWebViewContainer: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> WKWebView {
-        let wv = store.webView(for: tab, delegate: context.coordinator)
-        if wv.url == nil, let url = URL(string: tab.urlString), tab.urlString != "about:blank" {
+        if let existing = store.webView(for: tab.id) {
+            existing.navigationDelegate = context.coordinator
+            existing.uiDelegate = context.coordinator
+            context.coordinator.observe(existing)
+            return existing
+        }
+
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .default()
+        config.allowsInlineMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = []
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
+
+        let wv = WKWebView(frame: .zero, configuration: config)
+        wv.navigationDelegate = context.coordinator
+        wv.uiDelegate = context.coordinator
+        wv.allowsBackForwardNavigationGestures = true
+        wv.backgroundColor = UIColor(red: 0.055, green: 0.059, blue: 0.071, alpha: 1.0)
+        wv.isOpaque = false
+        wv.scrollView.keyboardDismissMode = .onDrag
+
+        store.registerWebView(wv, for: tab.id)
+        context.coordinator.observe(wv)
+
+        if let url = URL(string: tab.urlString), tab.urlString != "about:blank" {
             wv.load(URLRequest(url: url))
         }
         return wv
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
-        context.coordinator.tabID = tab.id
+        uiView.configuration.defaultWebpagePreferences.allowsContentJavaScript = true
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        coordinator.invalidateObservations()
+    }
+
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         let store: BrowserStore
-        var tabID: UUID
+        let tabID: UUID
+        private var progressObs: NSKeyValueObservation?
+        private var backObs: NSKeyValueObservation?
+        private var forwardObs: NSKeyValueObservation?
+        private var titleObs: NSKeyValueObservation?
 
         init(store: BrowserStore, tabID: UUID) {
             self.store = store
             self.tabID = tabID
         }
 
-        func webView(
-            _ webView: WKWebView,
-            decidePolicyFor navigationAction: WKNavigationAction,
-            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
-        ) {
-            if navigationAction.shouldPerformDownload {
-                decisionHandler(.download)
-                return
-            }
-            guard let url = navigationAction.request.url else {
-                decisionHandler(.cancel)
-                return
-            }
-            let raw = url.absoluteString
-            if raw == "about:blank" || raw.hasPrefix("file://") {
-                decisionHandler(.allow)
-                return
-            }
-            if navigationAction.targetFrame?.isMainFrame == true {
-                if let clean = try? PinePocketCoreBridge.shared.sanitizeURL(raw),
-                   clean.sanitizedUrl != raw,
-                   let nextURL = URL(string: clean.sanitizedUrl) {
-                    Task { @MainActor in
-                        self.store.incrementBlockedTracker(tabID: self.tabID, by: clean.removedParams.count)
-                        webView.load(URLRequest(url: nextURL))
-                    }
-                    decisionHandler(.cancel)
-                    return
+        func observe(_ webView: WKWebView) {
+            invalidateObservations()
+            progressObs = webView.observe(\.estimatedProgress, options: [.new]) { [weak self] wv, _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.store.updateNavigationState(
+                        tabID: self.tabID,
+                        canGoBack: wv.canGoBack,
+                        canGoForward: wv.canGoForward,
+                        progress: wv.estimatedProgress
+                    )
                 }
             }
-            decisionHandler(.allow)
+            backObs = webView.observe(\.canGoBack, options: [.new]) { [weak self] wv, _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.store.updateNavigationState(
+                        tabID: self.tabID,
+                        canGoBack: wv.canGoBack,
+                        canGoForward: wv.canGoForward,
+                        progress: wv.estimatedProgress
+                    )
+                }
+            }
+            forwardObs = webView.observe(\.canGoForward, options: [.new]) { [weak self] wv, _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.store.updateNavigationState(
+                        tabID: self.tabID,
+                        canGoBack: wv.canGoBack,
+                        canGoForward: wv.canGoForward,
+                        progress: wv.estimatedProgress
+                    )
+                }
+            }
+            titleObs = webView.observe(\.title, options: [.new]) { [weak self] wv, _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.store.updateTabMetadata(
+                        tabID: self.tabID,
+                        title: wv.title,
+                        urlString: wv.url?.absoluteString,
+                        recordHistory: false
+                    )
+                }
+            }
         }
 
-        func webView(
-            _ webView: WKWebView,
-            decidePolicyFor navigationResponse: WKNavigationResponse,
-            decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
-        ) {
-            if !navigationResponse.canShowMIMEType {
-                decisionHandler(.download)
-            } else {
-                decisionHandler(.allow)
+        func invalidateObservations() {
+            progressObs?.invalidate()
+            backObs?.invalidate()
+            forwardObs?.invalidate()
+            titleObs?.invalidate()
+            progressObs = nil
+            backObs = nil
+            forwardObs = nil
+            titleObs = nil
+        }
+
+        func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.store.setLoading(true, tabID: self.tabID)
             }
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            Task { @MainActor in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.store.setLoading(false, tabID: self.tabID)
+                self.store.updateNavigationState(
+                    tabID: self.tabID,
+                    canGoBack: webView.canGoBack,
+                    canGoForward: webView.canGoForward,
+                    progress: 1.0
+                )
                 self.store.updateTabMetadata(
                     tabID: self.tabID,
                     title: webView.title,
-                    urlString: webView.url?.absoluteString
+                    urlString: webView.url?.absoluteString,
+                    recordHistory: true
                 )
             }
         }
 
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.store.setLoading(false, tabID: self.tabID)
+            }
+        }
+
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-            let nsErr = error as NSError
-            if let failingURL = webView.url?.absoluteString,
-               failingURL.hasPrefix("https://"),
-               nsErr.code == NSURLErrorSecureConnectionFailed || nsErr.code == NSURLErrorCannotConnectToHost {
-                let httpCandidate = "http://" + failingURL.dropFirst("https://".count)
-                Task { @MainActor in
-                    self.store.navigateActiveTab(to: httpCandidate, allowHTTPOverride: false, httpsFailed: true)
-                }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.store.setLoading(false, tabID: self.tabID)
             }
         }
 
-        func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
-            download.delegate = self
-        }
-
-        func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
-            download.delegate = self
-        }
-
-        func download(
-            _ download: WKDownload,
-            decideDestinationUsing response: URLResponse,
-            suggestedFilename: String,
-            completionHandler: @escaping (URL?) -> Void
-        ) {
-            let tmp = FileManager.default.temporaryDirectory
-                .appendingPathComponent("pp_dl_\(UUID().uuidString)_\((suggestedFilename as NSString).lastPathComponent)")
-            completionHandler(tmp)
-        }
-
-        func downloadDidFinish(_ download: WKDownload) {
-            guard let url = download.originalRequest?.url else { return }
-            let guessedName = url.lastPathComponent.isEmpty ? "download.bin" : url.lastPathComponent
-            let fm = FileManager.default
-            if let latest = try? fm.contentsOfDirectory(
-                at: fm.temporaryDirectory,
-                includingPropertiesForKeys: [.creationDateKey]
-            )
-                .filter({ $0.lastPathComponent.hasPrefix("pp_dl_") })
-                .sorted(by: { $0.lastPathComponent > $1.lastPathComponent })
-                .first {
-                Task { @MainActor in
-                    self.store.handleDownloadedFile(at: latest, suggestedFilename: guessedName)
-                }
+        func webView(
+            _ webView: WKWebView,
+            createWebViewWith configuration: WKWebViewConfiguration,
+            for navigationAction: WKNavigationAction,
+            windowFeatures: WKWindowFeatures
+        ) -> WKWebView? {
+            if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
+                webView.load(URLRequest(url: url))
             }
+            return nil
         }
     }
 }
 
-private struct CompartmentPickerSheet: View {
-    @ObservedObject var store: BrowserStore
-    @Environment(\.dismiss) private var dismiss
-    @State private var newName = ""
-    @State private var colorHex = "blue"
-    @State private var isEphemeral = false
-
-    var body: some View {
-        NavigationStack {
-            List {
-                Section("Hồ sơ phân vùng danh tính") {
-                    ForEach(store.compartments) { comp in
-                        Button {
-                            store.selectCompartment(comp.id)
-                            dismiss()
-                        } label: {
-                            HStack {
-                                Circle().fill(comp.badgeColor).frame(width: 10, height: 10)
-                                VStack(alignment: .leading) {
-                                    Text(comp.name).foregroundStyle(PinePocketTheme.primaryText)
-                                    Text(comp.isEphemeral ? "nonPersistent() — không lưu đĩa" : "WKWebsiteDataStore cô lập riêng")
-                                        .font(.caption2)
-                                        .foregroundStyle(PinePocketTheme.secondaryText)
-                                }
-                                Spacer()
-                                if comp.id == store.activeCompartmentID {
-                                    Image(systemName: "checkmark").foregroundStyle(PinePocketTheme.accent)
-                                }
-                            }
-                        }
-                    }
-                }
-                Section("Tạo Compartment mới") {
-                    TextField("Tên hồ sơ (vd: Đọc tin, Công việc)", text: $newName)
-                    Picker("Màu phân biệt", selection: $colorHex) {
-                        Text("Xanh dương").tag("blue")
-                        Text("Xanh lá").tag("green")
-                        Text("Vàng hổ phách").tag("amber")
-                        Text("Đỏ").tag("red")
-                    }
-                    Toggle("Tạm thời / Đốt ngay (nonPersistent)", isOn: $isEphemeral)
-                    Button("Tạo hồ sơ tách biệt") {
-                        store.createCompartment(name: newName, colorHex: colorHex, isEphemeral: isEphemeral)
-                        newName = ""
-                        dismiss()
-                    }
-                    .disabled(newName.trimmingCharacters(in: .whitespaces).isEmpty)
-                }
-            }
-            .navigationTitle("Compartments")
-            .navigationBarTitleDisplayMode(.inline)
-        }
-    }
-}
-
-private struct TabsSheet: View {
+private struct BrowserTabsSheet: View {
     @ObservedObject var store: BrowserStore
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
             List {
-                ForEach(store.tabsInActiveCompartment) { tab in
-                    HStack {
+                ForEach(store.tabs) { tab in
+                    HStack(spacing: 12) {
                         Button {
-                            store.activeTabID = tab.id
-                            store.addressInput = tab.urlString
+                            store.selectTab(tab.id)
                             dismiss()
                         } label: {
-                            VStack(alignment: .leading, spacing: 2) {
+                            VStack(alignment: .leading, spacing: 3) {
                                 Text(tab.title)
-                                    .font(.subheadline)
+                                    .font(.subheadline.weight(tab.id == store.activeTabID ? .semibold : .regular))
                                     .foregroundStyle(PinePocketTheme.primaryText)
                                     .lineLimit(1)
-                                Text(tab.isSuspended ? "Đã ngủ (tiết kiệm RAM)" : tab.urlString)
+                                Text(tab.urlString == "about:blank" ? "Trang bắt đầu" : tab.urlString)
                                     .font(.caption2)
                                     .foregroundStyle(PinePocketTheme.secondaryText)
                                     .lineLimit(1)
@@ -564,11 +515,17 @@ private struct TabsSheet: View {
                         }
                         .buttonStyle(.plain)
                     }
+                    .listRowBackground(PinePocketTheme.geminiSurface)
                 }
             }
-            .navigationTitle("Tab (\(store.activeCompartment?.name ?? ""))")
+            .scrollContentBackground(.hidden)
+            .background(PinePocketTheme.geminiCanvas)
+            .navigationTitle("Các tab đang mở")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Xong") { dismiss() }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         _ = store.createNewTab()
@@ -582,60 +539,102 @@ private struct TabsSheet: View {
     }
 }
 
-private struct ProxyConfigSheet: View {
+private struct BookmarksHistorySheet: View {
     @ObservedObject var store: BrowserStore
-    let compartment: BrowserCompartment
     @Environment(\.dismiss) private var dismiss
 
-    @State private var kind: ProxyKind = .none
-    @State private var host: String = "127.0.0.1"
-    @State private var portText: String = "9050"
+    @State private var selectedSection = 0
+    @State private var newTitle = ""
+    @State private var newURL = ""
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section("Proxy riêng cho '\(compartment.name)' (iOS 17+)") {
-                    Picker("Giao thức", selection: $kind) {
-                        ForEach(ProxyKind.allCases) { k in
-                            Text(k.label).tag(k)
+            VStack(spacing: 0) {
+                Picker("", selection: $selectedSection) {
+                    Text("Dấu trang").tag(0)
+                    Text("Lịch sử").tag(1)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+
+                if selectedSection == 0 {
+                    List {
+                        Section("Thêm dấu trang") {
+                            TextField("Tên trang", text: $newTitle)
+                            TextField("https://...", text: $newURL)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                            Button("Lưu dấu trang") {
+                                store.addBookmark(title: newTitle, urlString: newURL)
+                                newTitle = ""
+                                newURL = ""
+                            }
+                            .disabled(newURL.trimmingCharacters(in: .whitespaces).isEmpty)
+                        }
+                        .listRowBackground(PinePocketTheme.geminiSurface)
+
+                        Section("Đã lưu") {
+                            ForEach(store.bookmarks) { bm in
+                                Button {
+                                    store.navigateActiveTab(to: bm.urlString)
+                                    dismiss()
+                                } label: {
+                                    HStack {
+                                        Image(systemName: bm.iconName)
+                                            .foregroundStyle(PinePocketTheme.geminiAccent)
+                                        VStack(alignment: .leading) {
+                                            Text(bm.title).foregroundStyle(PinePocketTheme.primaryText)
+                                            Text(bm.urlString).font(.caption2).foregroundStyle(PinePocketTheme.secondaryText).lineLimit(1)
+                                        }
+                                    }
+                                }
+                                .swipeActions {
+                                    Button("Xóa", role: .destructive) {
+                                        store.removeBookmark(bm.id)
+                                    }
+                                }
+                            }
+                        }
+                        .listRowBackground(PinePocketTheme.geminiSurface)
+                    }
+                    .scrollContentBackground(.hidden)
+                } else {
+                    List {
+                        if store.history.isEmpty {
+                            Text("Chưa có lịch sử duyệt web.")
+                                .foregroundStyle(PinePocketTheme.secondaryText)
+                                .listRowBackground(PinePocketTheme.geminiSurface)
+                        } else {
+                            ForEach(store.history) { item in
+                                Button {
+                                    store.navigateActiveTab(to: item.urlString)
+                                    dismiss()
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.title).foregroundStyle(PinePocketTheme.primaryText).lineLimit(1)
+                                        Text(item.urlString).font(.caption2).foregroundStyle(PinePocketTheme.secondaryText).lineLimit(1)
+                                    }
+                                }
+                                .listRowBackground(PinePocketTheme.geminiSurface)
+                            }
                         }
                     }
-                    if kind != .none {
-                        TextField("Host (vd: 127.0.0.1 hoặc 10.0.0.1)", text: $host)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                        TextField("Cổng", text: $portText)
-                            .keyboardType(.numberPad)
-                    }
-                }
-                Section {
-                    Text("Sử dụng WKWebsiteDataStore.proxyConfigurations. Nếu chưa bật VPN WireGuard hoặc DoH hệ thống, cảnh báo rò DNS sẽ hiển thị tự động.")
-                        .font(.caption)
-                        .foregroundStyle(PinePocketTheme.secondaryText)
+                    .scrollContentBackground(.hidden)
                 }
             }
-            .navigationTitle("Proxy Compartment")
+            .background(PinePocketTheme.geminiCanvas)
+            .navigationTitle(selectedSection == 0 ? "Dấu trang" : "Lịch sử")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("Hủy") { dismiss() }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Lưu") {
-                        let cfg = CompartmentProxyConfig(
-                            kind: kind,
-                            host: host.trimmingCharacters(in: .whitespaces),
-                            port: Int(portText) ?? 9050
-                        )
-                        store.updateProxy(for: compartment.id, config: cfg)
-                        dismiss()
+                    if selectedSection == 1 && !store.history.isEmpty {
+                        Button("Xóa hết", role: .destructive) { store.clearHistory() }
                     }
                 }
-            }
-            .onAppear {
-                kind = compartment.proxy.kind
-                host = compartment.proxy.host
-                portText = String(compartment.proxy.port)
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Xong") { dismiss() }
+                }
             }
         }
     }

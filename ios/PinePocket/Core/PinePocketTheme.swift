@@ -17,6 +17,13 @@ enum PinePocketTheme {
     static let statusWarn = Color(red: 0.92, green: 0.64, blue: 0.16)   // amber warning
     static let statusDanger = Color(red: 0.90, green: 0.30, blue: 0.28) // muted crimson
 
+    // Gemini-inspired dark surfaces for the unified PineRing AI experience.
+    static let geminiCanvas = Color(red: 0.055, green: 0.059, blue: 0.071)      // #0E0F12
+    static let geminiSurface = Color(red: 0.106, green: 0.110, blue: 0.125)     // #1B1C20
+    static let geminiPill = Color(red: 0.137, green: 0.145, blue: 0.165)        // #23252A
+    static let geminiUserBubble = Color(red: 0.157, green: 0.165, blue: 0.188)  // #282A30
+    static let geminiAccent = Color(red: 0.541, green: 0.706, blue: 0.973)      // #8AB4F8
+
     static func cardStyle() -> some ViewModifier {
         CardSurfaceModifier()
     }

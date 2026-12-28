@@ -1,9 +1,10 @@
-name: Build PinePocket v2 iOS (Unsigned IPA for ESign)
+name: Build PineRing v3 iOS (Unsigned IPA for ESign)
 
 on:
   push:
-    branches: [feat/ios-pinepocket-v2]
+    branches: [feat/pinering-v3, feat/ios-pinepocket-v2]
     tags:
+      - "pinering-v3.*"
       - "pinepocket-v2.*"
   workflow_dispatch:
     inputs:
@@ -13,10 +14,15 @@ on:
         type: boolean
         default: true
       release_tag:
-        description: "Release tag (e.g. pinepocket-v2.0.0)"
+        description: "Release tag (e.g. pinering-v3.0.0)"
         required: false
         type: string
-        default: "pinepocket-v2.0.0"
+        default: "pinering-v3.0.0"
+      llama_cpp_ref:
+        description: "llama.cpp git ref (default: latest master supporting v1.2.0+ / ggml v1.3.0+ / PTQ1_0 / Q2_0)"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: write
@@ -58,10 +64,20 @@ jobs:
           lipo -info ios/PinePocket/Vendor/lib/libpinepocket_core.a
 
       - name: Build llama.cpp static Metal library for iOS (arm64)
+        env:
+          LLAMA_CPP_REF: ${{ inputs.llama_cpp_ref }}
         run: |
           set -euo pipefail
           LLAMA_DIR="$RUNNER_TEMP/llama.cpp"
-          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git "$LLAMA_DIR"
+          if [ -n "${LLAMA_CPP_REF:-}" ]; then
+            git clone --depth 1 --branch "$LLAMA_CPP_REF" https://github.com/ggml-org/llama.cpp.git "$LLAMA_DIR"
+          else
+            git clone --depth 1 https://github.com/ggml-org/llama.cpp.git "$LLAMA_DIR"
+          fi
+          LLAMA_SHA="$(git -C "$LLAMA_DIR" rev-parse --short HEAD)"
+          echo "Cloned llama.cpp ref=${LLAMA_CPP_REF:-latest} sha=$LLAMA_SHA"
+          echo "PINE_LLAMA_SHA=$LLAMA_SHA" >> "$GITHUB_ENV"
+
           cmake -S "$LLAMA_DIR" -B "$LLAMA_DIR/build-ios" \
             -G Xcode \
             -DCMAKE_SYSTEM_NAME=iOS \
@@ -93,15 +109,23 @@ jobs:
             cp -R "$LLAMA_DIR/ggml/include/"* ios/PinePocket/Vendor/include/
           fi
 
-          # Detect exact llama.cpp memory clear API symbol exported by cloned header.
+          # Detect memory clear API & PTQ1_0 / Q2_0 quant support exported by cloned llama.cpp/ggml headers.
           MEM_FLAGS="-DPINE_LLAMA_HAS_MEMORY_CLEAR=0 -DPINE_LLAMA_HAS_KV_SELF_CLEAR=0"
           if grep -q "llama_memory_clear" "$LLAMA_DIR/include/llama.h"; then
             MEM_FLAGS="-DPINE_LLAMA_HAS_MEMORY_CLEAR=1 -DPINE_LLAMA_HAS_KV_SELF_CLEAR=0"
           elif grep -q "llama_kv_self_clear" "$LLAMA_DIR/include/llama.h"; then
             MEM_FLAGS="-DPINE_LLAMA_HAS_MEMORY_CLEAR=0 -DPINE_LLAMA_HAS_KV_SELF_CLEAR=1"
           fi
-          echo "PINE_LLAMA_CXX_FLAGS=$MEM_FLAGS" >> "$GITHUB_ENV"
-          echo "Detected llama.cpp flags: $MEM_FLAGS"
+          QUANT_FLAGS="-DPINE_LLAMA_SUPPORTS_Q2_0=0 -DPINE_LLAMA_SUPPORTS_PTQ1_0=0"
+          if grep -rqE "GGML_TYPE_Q2_0|LLAMA_FTYPE_MOSTLY_Q2_0" "$LLAMA_DIR/include" "$LLAMA_DIR/ggml/include"; then
+            QUANT_FLAGS="${QUANT_FLAGS/PINE_LLAMA_SUPPORTS_Q2_0=0/PINE_LLAMA_SUPPORTS_Q2_0=1}"
+          fi
+          if grep -rqE "GGML_TYPE_PTQ1_0|GGML_TYPE_TQ1_0|PTQ1_0" "$LLAMA_DIR/include" "$LLAMA_DIR/ggml/include"; then
+            QUANT_FLAGS="${QUANT_FLAGS/PINE_LLAMA_SUPPORTS_PTQ1_0=0/PINE_LLAMA_SUPPORTS_PTQ1_0=1}"
+          fi
+          COMBINED_FLAGS="$MEM_FLAGS $QUANT_FLAGS"
+          echo "PINE_LLAMA_CXX_FLAGS=$COMBINED_FLAGS" >> "$GITHUB_ENV"
+          echo "Detected llama.cpp flags: $COMBINED_FLAGS"
 
       - name: Generate Xcode project
         working-directory: ios/PinePocket
@@ -129,28 +153,28 @@ jobs:
             exit 65
           fi
 
-      - name: Package PinePocket-v2-unsigned.ipa and SHA256SUMS.txt
+      - name: Package PineRing-v3-unsigned.ipa and SHA256SUMS.txt
         run: |
           mkdir -p "$RUNNER_TEMP/ipa_stage/Payload" "$RUNNER_TEMP/output"
           cp -R "$RUNNER_TEMP/PinePocket.xcarchive/Products/Applications/PinePocket.app" \
                 "$RUNNER_TEMP/ipa_stage/Payload/"
-          (cd "$RUNNER_TEMP/ipa_stage" && zip -r -q "$RUNNER_TEMP/output/PinePocket-v2-unsigned.ipa" Payload)
-          (cd "$RUNNER_TEMP/output" && shasum -a 256 PinePocket-v2-unsigned.ipa > SHA256SUMS.txt)
+          (cd "$RUNNER_TEMP/ipa_stage" && zip -r -q "$RUNNER_TEMP/output/PineRing-v3-unsigned.ipa" Payload)
+          (cd "$RUNNER_TEMP/output" && shasum -a 256 PineRing-v3-unsigned.ipa > SHA256SUMS.txt)
           cat "$RUNNER_TEMP/output/SHA256SUMS.txt"
 
-      - name: Verify PinePocket-v2-unsigned.ipa payload
+      - name: Verify PineRing-v3-unsigned.ipa payload
         run: |
           python3 - << 'PY'
           import os, pathlib, plistlib, zipfile
 
-          ipa = pathlib.Path(os.environ["RUNNER_TEMP"]) / "output" / "PinePocket-v2-unsigned.ipa"
+          ipa = pathlib.Path(os.environ["RUNNER_TEMP"]) / "output" / "PineRing-v3-unsigned.ipa"
           assert ipa.is_file(), f"Missing {ipa}"
           with zipfile.ZipFile(ipa) as zf:
               names = zf.namelist()
               pl_name = "Payload/PinePocket.app/Info.plist"
               assert pl_name in names, f"Missing {pl_name}"
               pl = plistlib.loads(zf.read(pl_name))
-              assert pl.get("CFBundleDisplayName") == "PinePocket"
+              assert pl.get("CFBundleDisplayName") == "PineRing"
               assert pl.get("UIFileSharingEnabled") is True
               assert pl.get("LSSupportsOpeningDocumentsInPlace") is True
               for perm in (
@@ -158,8 +182,12 @@ jobs:
                   "NSPhotoLibraryUsageDescription",
                   "NSPhotoLibraryAddUsageDescription",
                   "NSLocalNetworkUsageDescription",
+                  "NSMicrophoneUsageDescription",
+                  "NSSpeechRecognitionUsageDescription",
               ):
                   assert pl.get(perm), f"Missing {perm}"
+              schemes = pl.get("LSApplicationQueriesSchemes", [])
+              assert "rustdesk" in schemes, f"Missing rustdesk in LSApplicationQueriesSchemes: {schemes}"
               ats = pl.get("NSAppTransportSecurity", {})
               assert ats.get("NSAllowsArbitraryLoads") is False
               assert ats.get("NSAllowsLocalNetworking") is True
@@ -171,13 +199,13 @@ jobs:
       - name: Upload unsigned IPA artifact for ESign
         uses: actions/upload-artifact@v4
         with:
-          name: pinepocket-v2-ios-ipa
+          name: pinering-v3-ios-ipa
           path: |
-            ${{ runner.temp }}/output/PinePocket-v2-unsigned.ipa
+            ${{ runner.temp }}/output/PineRing-v3-unsigned.ipa
             ${{ runner.temp }}/output/SHA256SUMS.txt
 
       - name: Publish GitHub Release (Unsigned IPA)
-        if: startsWith(github.ref, 'refs/tags/pinepocket-v2.') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+        if: startsWith(github.ref, 'refs/tags/pinering-v3.') || startsWith(github.ref, 'refs/tags/pinepocket-v2.') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
@@ -186,35 +214,35 @@ jobs:
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
             RELEASE_TAG="${GITHUB_REF#refs/tags/}"
           else
-            RELEASE_TAG="${INPUT_RELEASE_TAG:-pinepocket-v2.0.0}"
+            RELEASE_TAG="${INPUT_RELEASE_TAG:-pinering-v3.0.0}"
           fi
           SHORT_SHA="${GITHUB_SHA:0:7}"
           IPA_SHA="$(awk '{print $1}' "$RUNNER_TEMP/output/SHA256SUMS.txt" | head -n1)"
           NOTES_FILE="$RUNNER_TEMP/output/release_notes.md"
           cat > "$NOTES_FILE" << EOF
-          ## PinePocket v2 (${RELEASE_TAG})
+          ## PineRing v3 (${RELEASE_TAG})
 
-          - **Commit:** \`${SHORT_SHA}\` (\`feat/ios-pinepocket-v2\`)
-          - **PinePocket-v2-unsigned.ipa SHA-256:** \`${IPA_SHA}\`
-          - **Yêu cầu hệ điều hành:** iOS 17+ (tối ưu iPhone 11, Metal + \`pinepocket-core\` Rust \`aarch64-apple-ios\`)
-          - **Cài đặt:** Bản **unsigned** tương thích **Sideloadly (Free Apple ID)** và **ESign**.
-          - **Gói All-in-One kèm model offline:** chạy \`scripts/package_sideloadly_ipa.ps1\` trên Windows để nhúng \`pinepocket-v2-gemma3-1b-heretic-q4_k_m.gguf\` vào \`BundledModels/\` (mở bằng \`mmap\`, không cần chép tay qua Files).
+          - **Commit:** \`${SHORT_SHA}\` (\`${GITHUB_REF_NAME}\`)
+          - **llama.cpp ref/sha:** \`${PINE_LLAMA_SHA:-latest}\` (\`${PINE_LLAMA_CXX_FLAGS:-default}\`)
+          - **PineRing-v3-unsigned.ipa SHA-256:** \`${IPA_SHA}\`
+          - **Yêu cầu hệ điều hành:** iOS 17+ (tối ưu iPhone 11 4 GB RAM, mặc định \`Q3_K_M\`, \`num_ctx=1024\`, hỗ trợ thử nghiệm \`Bonsai 2.5 Q2_0\`, Metal + \`pinepocket-core\` Rust \`aarch64-apple-ios\`)
+          - **Cài đặt:** Bản **unsigned** tương thích **Sideloadly (Free Apple ID)** và **ESign**. Giữ Bundle ID \`com.pinepocket.app\` để tương thích dữ liệu cũ.
           EOF
 
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" \
-              "$RUNNER_TEMP/output/PinePocket-v2-unsigned.ipa" \
+              "$RUNNER_TEMP/output/PineRing-v3-unsigned.ipa" \
               "$RUNNER_TEMP/output/SHA256SUMS.txt" \
               --clobber
             gh release edit "$RELEASE_TAG" \
-              --title "PinePocket v2 (${RELEASE_TAG})" \
+              --title "PineRing v3 (${RELEASE_TAG})" \
               --notes-file "$NOTES_FILE"
           else
             gh release create "$RELEASE_TAG" \
-              "$RUNNER_TEMP/output/PinePocket-v2-unsigned.ipa" \
+              "$RUNNER_TEMP/output/PineRing-v3-unsigned.ipa" \
               "$RUNNER_TEMP/output/SHA256SUMS.txt" \
               --target "$GITHUB_SHA" \
               --latest=false \
-              --title "PinePocket v2 (${RELEASE_TAG})" \
+              --title "PineRing v3 (${RELEASE_TAG})" \
               --notes-file "$NOTES_FILE"
           fi

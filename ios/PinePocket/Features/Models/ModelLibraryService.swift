@@ -14,6 +14,25 @@ enum ModelSource: String, Codable, Equatable {
     }
 }
 
+enum ModelQuantProfile: String, Codable, Equatable {
+    case q3KM
+    case bonsai25Q20
+    case q4KM
+    case other
+
+    var displayName: String {
+        switch self {
+        case .q3KM: return "PineRing Q3 (Khuyên dùng)"
+        case .bonsai25Q20: return "Bonsai 2.5 (Q2_0 · Thử nghiệm)"
+        case .q4KM: return "Q4_K_M (RAM cao)"
+        case .other: return "Tùy chỉnh"
+        }
+    }
+
+    var isExperimental: Bool { self == .bonsai25Q20 }
+    var isQ4HighRAM: Bool { self == .q4KM }
+}
+
 struct LocalModelFile: Identifiable, Equatable {
     let id: String
     let url: URL
@@ -27,29 +46,48 @@ struct LocalModelFile: Identifiable, Equatable {
     var isRecognizedV2Name: Bool {
         ModelLibraryService.isRecognizedV2Filename(name)
     }
+
+    var quantProfile: ModelQuantProfile {
+        let lower = name.lowercased()
+        if lower.contains("bonsai") || lower.contains("q2_0") || lower.contains("ptq1_0") || lower.contains("tq1_0") {
+            return .bonsai25Q20
+        }
+        if lower.contains("q3_k") || lower.contains("q3_") {
+            return .q3KM
+        }
+        if lower.contains("q4_k") || lower.contains("q4_") {
+            return .q4KM
+        }
+        return .other
+    }
+
+    var requiresRAMWarningOn4GB: Bool {
+        MemoryArbitrator.isLowRAMDevice && quantProfile == .q4KM
+    }
 }
 
-/// Manages `.gguf` files from two sources:
-/// (a) Read-only `Bundle.main/BundledModels/` (`Built-in`, opened straight via `llama.cpp` `mmap`
-///     without copying to `Documents/` to save ~800 MB on iPhone 11), and
-/// (b) `Documents/Import_Models/` (the ONLY folder shared via Files/iTunes — Vaults, Graphs,
-///     and Receipts stay hidden in `Library/Application Support/`).
+/// Manages `.gguf` files from `Bundle.main/BundledModels/` and `Documents/Import_Models/`.
+/// Defaults to `Q3_K_M` on iPhone 11 (4 GB RAM), supports experimental `Bonsai 2.5 2B/4B (Q2_0)`,
+/// and runs 100% of disk scanning, file importing, and hashing off `@MainActor`.
 @MainActor
 final class ModelLibraryService: ObservableObject {
-    nonisolated static let expectedV2Filename = "pinepocket-v2-gemma3-1b-heretic-q4_k_m.gguf"
+    nonisolated static let expectedV2Filename = "pinering-v3-q3_k_m.gguf"
     nonisolated static let expectedV2Filenames = [
+        "pinering-v3-q3_k_m.gguf",
+        "pinering-v3-gemma3-1b-q3_k_m.gguf",
+        "bonsai-2.5-2b-q2_0.gguf",
+        "bonsai-2.5-4b-q2_0.gguf",
         "pinepocket-v2-gemma3-1b-heretic-q4_k_m.gguf",
         "pinepocket-v2-gemma3-1b-q4_k_m.gguf"
     ]
     nonisolated static let knownV2SHA256 = "a41c1c19a7301845c199ef62a1201d9c8e3e679e48440c405fbd931d962e5440"
-    private static let selectedModelKey = "pinepocket.v2.selected_model_id"
+    private static let selectedModelKey = "pinering.v3.selected_model_id"
+    private static let legacySelectedModelKey = "pinepocket.v2.selected_model_id"
 
     @Published var models: [LocalModelFile] = []
     @Published var selectedModelID: String?
     @Published var busyModelID: String?
     @Published var lastError: String?
-
-    private let fm = FileManager.default
 
     nonisolated static func isRecognizedV2Filename(_ name: String) -> Bool {
         let lower = name.lowercased()
@@ -59,6 +97,20 @@ final class ModelLibraryService: ObservableObject {
     var selectedModel: LocalModelFile? {
         guard let selectedModelID else { return nil }
         return models.first(where: { $0.id == selectedModelID })
+    }
+
+    func preferredModel(forProfile profile: ModelQuantProfile) -> LocalModelFile? {
+        models.first(where: { $0.quantProfile == profile && $0.isBuiltIn })
+            ?? models.first(where: { $0.quantProfile == profile })
+    }
+
+    func preferredFallbackModel(excludingQ4: Bool = true) -> LocalModelFile? {
+        if let q3 = preferredModel(forProfile: .q3KM) { return q3 }
+        if let bonsai = preferredModel(forProfile: .bonsai25Q20) { return bonsai }
+        if excludingQ4 {
+            return models.first(where: { $0.quantProfile != .q4KM })
+        }
+        return models.first
     }
 
     func refreshAsync() async {
@@ -72,10 +124,9 @@ final class ModelLibraryService: ObservableObject {
     }
 
     func refresh() {
-        let cachedHashes: [String: (String?, Bool)] = Dictionary(
-            uniqueKeysWithValues: models.map { ($0.id, ($0.sha256, $0.matchesKnownV2Hash)) }
-        )
-        applyScannedModels(Self.scanModelsOnDisk(cachedHashes: cachedHashes))
+        Task { [weak self] in
+            await self?.refreshAsync()
+        }
     }
 
     nonisolated private static func scanModelsOnDisk(
@@ -145,17 +196,36 @@ final class ModelLibraryService: ObservableObject {
 
     private func applyScannedModels(_ sorted: [LocalModelFile]) {
         models = sorted
+        let isLowRAM = MemoryArbitrator.isLowRAMDevice
 
-        // Restore saved selection if still present, otherwise auto-select best default.
-        let savedID = selectedModelID ?? UserDefaults.standard.string(forKey: Self.selectedModelKey)
-        if let savedID, models.contains(where: { $0.id == savedID }) {
-            selectedModelID = savedID
+        let savedID = selectedModelID
+            ?? UserDefaults.standard.string(forKey: Self.selectedModelKey)
+            ?? UserDefaults.standard.string(forKey: Self.legacySelectedModelKey)
+
+        if let savedID, let existing = models.first(where: { $0.id == savedID }) {
+            // Auto-prefer Q3_K_M on 4 GB RAM if user never manually picked Q4 under PineRing v3.
+            if isLowRAM && existing.quantProfile == .q4KM && UserDefaults.standard.string(forKey: Self.selectedModelKey) == nil,
+               let q3 = preferredFallbackModel(excludingQ4: true) {
+                selectedModelID = q3.id
+                UserDefaults.standard.set(q3.id, forKey: Self.selectedModelKey)
+            } else {
+                selectedModelID = existing.id
+            }
         } else {
-            let bestDefault =
-                models.first(where: { $0.isBuiltIn && $0.isRecognizedV2Name })
-                ?? models.first(where: { $0.isBuiltIn })
-                ?? models.first(where: { !$0.isBuiltIn && $0.isRecognizedV2Name })
-                ?? models.first
+            let bestDefault: LocalModelFile?
+            if isLowRAM {
+                bestDefault =
+                    models.first(where: { $0.quantProfile == .q3KM && $0.isBuiltIn })
+                    ?? models.first(where: { $0.quantProfile == .q3KM })
+                    ?? models.first(where: { $0.quantProfile == .bonsai25Q20 })
+                    ?? models.first(where: { $0.isBuiltIn })
+                    ?? models.first
+            } else {
+                bestDefault =
+                    models.first(where: { $0.isBuiltIn && $0.quantProfile == .q3KM })
+                    ?? models.first(where: { $0.isBuiltIn })
+                    ?? models.first
+            }
             selectedModelID = bestDefault?.id
             if let id = selectedModelID {
                 UserDefaults.standard.set(id, forKey: Self.selectedModelKey)
@@ -169,23 +239,35 @@ final class ModelLibraryService: ObservableObject {
     }
 
     func importModel(from sourceURL: URL) {
-        let accessed = sourceURL.startAccessingSecurityScopedResource()
-        defer { if accessed { sourceURL.stopAccessingSecurityScopedResource() } }
-        let dest = SandboxStorage.shared.importModelsRoot.appendingPathComponent(sourceURL.lastPathComponent)
-        do {
-            try? fm.removeItem(at: dest)
-            try fm.copyItem(at: sourceURL, to: dest)
-            SandboxStorage.shared.markExcludedFromBackup(dest)
-            lastError = nil
-            refresh()
-        } catch {
-            lastError = error.localizedDescription
+        Task { [weak self] in
+            let copyResult = await Task.detached(priority: .userInitiated) { () -> Result<URL, Error> in
+                let accessed = sourceURL.startAccessingSecurityScopedResource()
+                defer { if accessed { sourceURL.stopAccessingSecurityScopedResource() } }
+                let fm = FileManager.default
+                let dest = SandboxStorage.shared.importModelsRoot.appendingPathComponent(sourceURL.lastPathComponent)
+                do {
+                    try? fm.removeItem(at: dest)
+                    try fm.copyItem(at: sourceURL, to: dest)
+                    SandboxStorage.shared.markExcludedFromBackup(dest)
+                    return .success(dest)
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            guard let self else { return }
+            switch copyResult {
+            case .success:
+                self.lastError = nil
+                await self.refreshAsync()
+            case .failure(let error):
+                self.lastError = error.localizedDescription
+            }
         }
     }
 
     func renameModel(_ item: LocalModelFile, to newName: String) {
         guard !item.isBuiltIn else {
-            lastError = "Không thể đổi tên model Built-in nằm trong Bundle chỉ đọc."
+            lastError = "Không thể đổi tên mô hình có sẵn."
             return
         }
         var clean = newName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -194,35 +276,61 @@ final class ModelLibraryService: ObservableObject {
             clean += ".gguf"
         }
         let dest = SandboxStorage.shared.importModelsRoot.appendingPathComponent((clean as NSString).lastPathComponent)
-        do {
-            try fm.moveItem(at: item.url, to: dest)
-            SandboxStorage.shared.markExcludedFromBackup(dest)
-            if selectedModelID == item.id {
-                selectedModelID = dest.path
-                UserDefaults.standard.set(dest.path, forKey: Self.selectedModelKey)
+        let oldID = item.id
+        let oldURL = item.url
+        Task { [weak self] in
+            let result = await Task.detached(priority: .userInitiated) { () -> Result<Void, Error> in
+                do {
+                    try FileManager.default.moveItem(at: oldURL, to: dest)
+                    SandboxStorage.shared.markExcludedFromBackup(dest)
+                    return .success(())
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            guard let self else { return }
+            switch result {
+            case .success:
+                if self.selectedModelID == oldID {
+                    self.selectedModelID = dest.path
+                    UserDefaults.standard.set(dest.path, forKey: Self.selectedModelKey)
+                }
+                self.lastError = nil
+                await self.refreshAsync()
+            case .failure(let error):
+                self.lastError = error.localizedDescription
             }
-            lastError = nil
-            refresh()
-        } catch {
-            lastError = error.localizedDescription
         }
     }
 
     func deleteModel(_ item: LocalModelFile) {
         guard !item.isBuiltIn else {
-            lastError = "Không thể xóa model Built-in nằm trong Bundle chỉ đọc."
+            lastError = "Không thể xóa mô hình có sẵn."
             return
         }
-        do {
-            try fm.removeItem(at: item.url)
-            if selectedModelID == item.id {
-                selectedModelID = nil
-                UserDefaults.standard.removeObject(forKey: Self.selectedModelKey)
+        let oldID = item.id
+        let oldURL = item.url
+        Task { [weak self] in
+            let result = await Task.detached(priority: .userInitiated) { () -> Result<Void, Error> in
+                do {
+                    try FileManager.default.removeItem(at: oldURL)
+                    return .success(())
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            guard let self else { return }
+            switch result {
+            case .success:
+                if self.selectedModelID == oldID {
+                    self.selectedModelID = nil
+                    UserDefaults.standard.removeObject(forKey: Self.selectedModelKey)
+                }
+                self.lastError = nil
+                await self.refreshAsync()
+            case .failure(let error):
+                self.lastError = error.localizedDescription
             }
-            lastError = nil
-            refresh()
-        } catch {
-            lastError = error.localizedDescription
         }
     }
 
@@ -247,8 +355,8 @@ final class ModelLibraryService: ObservableObject {
             exitCode: 0,
             artifactSha256: digest,
             summary: models[idx].matchesKnownV2Hash
-                ? "SHA-256 khớp bản train PinePocket v2 chính thức."
-                : "Đã tính SHA-256 cho \(item.name)."
+                ? "Tệp mô hình khớp bản PineRing/PinePocket chính thức."
+                : "Đã kiểm tra tính toàn vẹn cho \(item.name)."
         )
     }
 }

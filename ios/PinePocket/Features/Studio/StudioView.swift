@@ -1,342 +1,379 @@
-import PhotosUI
+import AVKit
+import ModelIO
+import QuickLook
 import SceneKit
+import SceneKit.ModelIO
 import SwiftUI
 
-/// Tab 3 — Studio 3D (5 presets + Clay/Wireframe) & AVFoundation Video NLE
-/// with default-ON EXIF/GPS/Metadata scrubbing and SHA-256 Receipt after every export.
+/// Pure preview Studio tab with exactly 2 subtabs: `Video` and `3D`.
+/// All manual editing sliders/controls have been removed; AI + PineDesk PC handle editing & rendering.
 struct StudioView: View {
     @EnvironmentObject private var appState: AppState
+    @ObservedObject var studioStore: StudioStore
     var isActive: Bool = true
 
-    @State private var selectedPreset: Studio3DPreset = .voxelDay
-    @State private var clayMode = false
-    @State private var wireframe = false
-
-    @State private var selectedVideoItem: PhotosPickerItem?
-    @State private var sourceVideoURL: URL?
-    @State private var aspect: VideoExportAspect = .portrait
-    @State private var trimStart: Double = 0
-    @State private var trimEnd: Double = 10
-    @State private var targetLUFS: Double = -14
-    @State private var subtitleText: String = ""
-    @State private var exportResolution: String = "1080p"
-    @State private var stripMetadataOnExport: Bool = true
-    @State private var isExporting: Bool = false
-    @State private var exportStatusText: String?
-    @State private var lastReceiptID: String?
+    @State private var player: AVPlayer?
+    @State private var activeVideoURL: URL?
+    @State private var active3DURL: URL?
+    @State private var cameraResetToken = 0
+    @State private var quickLookURL: URL?
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    viewport3DCard
-                    presetPickerRow
-                    videoNLERow
+            VStack(spacing: 12) {
+                Picker("", selection: $appState.activeStudioSubtab) {
+                    Text("Video").tag(0)
+                    Text("3D").tag(1)
                 }
-                .padding(12)
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 14)
+                .padding(.top, 8)
+
+                if appState.activeStudioSubtab == 0 {
+                    videoPreviewTab
+                } else {
+                    model3DPreviewTab
+                }
             }
-            .background(PinePocketTheme.canvas)
-            .navigationTitle("Studio 3D & Video")
+            .background(PinePocketTheme.geminiCanvas.ignoresSafeArea())
+            .navigationTitle("Studio")
             .navigationBarTitleDisplayMode(.inline)
             .onAppear {
-                appState.memoryArbitrator.arbitrate(activeTask: "studio_3d", openWebTabs: 1)
-                if appState.memoryArbitrator.recommendedClayMode {
-                    clayMode = true
+                studioStore.refreshMediaAsync()
+                syncIncomingSelections()
+            }
+            .onChange(of: appState.selectedStudioVideoURL) { _, newURL in
+                if let newURL {
+                    loadVideo(newURL)
                 }
-                applyStudioCommandIfNeeded()
             }
-            .onChange(of: appState.studioCommand.revision) { _, _ in
-                applyStudioCommandIfNeeded()
+            .onChange(of: appState.selectedStudio3DURL) { _, newURL in
+                active3DURL = newURL
             }
-            .onChange(of: selectedVideoItem) { _, newItem in
-                Task { await loadPickedVideo(newItem) }
+            .onChange(of: isActive) { _, active in
+                if !active {
+                    player?.pause()
+                }
+            }
+            .sheet(item: Binding(
+                get: { quickLookURL.map { QuickLookWrapper(url: $0) } },
+                set: { quickLookURL = $0?.url }
+            )) { wrapper in
+                QuickLookPreviewController(url: wrapper.url)
+                    .ignoresSafeArea()
+            }
+            .alert("Studio", isPresented: Binding(
+                get: { studioStore.saveStatusMessage != nil },
+                set: { if !$0 { studioStore.saveStatusMessage = nil } }
+            )) {
+                Button("Đóng", role: .cancel) { studioStore.saveStatusMessage = nil }
+            } message: {
+                Text(studioStore.saveStatusMessage ?? "")
             }
         }
     }
 
-    private var viewport3DCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ZStack(alignment: .topLeading) {
-                SceneKitPreview(preset: selectedPreset, clayMode: clayMode, wireframe: wireframe, isActive: isActive)
-                    .frame(height: 240)
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
+    private var videoPreviewTab: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                if let player, let currentURL = activeVideoURL {
+                    VideoPlayer(player: player)
+                        .frame(height: 290)
+                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.white.opacity(0.08), lineWidth: 0.7))
 
-                if let mandatoryLabel = selectedPreset.mandatoryBanner {
-                    Text(mandatoryLabel)
-                        .font(.system(size: 11, weight: .bold).monospaced())
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(Color.black.opacity(0.76), in: RoundedRectangle(cornerRadius: 6))
-                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(PinePocketTheme.statusWarn, lineWidth: 0.9))
-                        .padding(10)
-                }
-            }
-
-            HStack(spacing: 12) {
-                Toggle("Clay nhẹ", isOn: $clayMode)
-                    .font(.caption)
-                    .toggleStyle(.button)
-                Toggle("Khung dây", isOn: $wireframe)
-                    .font(.caption)
-                    .toggleStyle(.button)
-                Spacer()
-                Button("Ghi Receipt 3D") {
-                    validateAndRecord3DReceipt()
-                }
-                .font(.caption.weight(.medium))
-                .buttonStyle(.bordered)
-            }
-        }
-        .technicalCard()
-    }
-
-    private var presetPickerRow: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("5 Preset 3D")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(PinePocketTheme.secondaryText)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(Studio3DPreset.allCases) { preset in
+                    HStack(spacing: 10) {
                         Button {
-                            selectedPreset = preset
+                            studioStore.saveVideoToPhotos(url: currentURL)
                         } label: {
-                            Text(preset.titleVI)
-                                .font(.caption.weight(.medium))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 7)
-                                .foregroundStyle(selectedPreset == preset ? .white : PinePocketTheme.secondaryText)
-                                .background(
-                                    selectedPreset == preset ? PinePocketTheme.accent : PinePocketTheme.surfaceElevated,
-                                    in: RoundedRectangle(cornerRadius: 8)
-                                )
+                            Label("Tải về", systemImage: "arrow.down.circle.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(PinePocketTheme.geminiAccent)
+
+                        ShareLink(item: currentURL) {
+                            Label("Chia sẻ", systemImage: "square.and.arrow.up")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                } else {
+                    VStack(spacing: 10) {
+                        Image(systemName: "play.rectangle")
+                            .font(.system(size: 40))
+                            .foregroundStyle(PinePocketTheme.secondaryText)
+                        Text("Chưa có video thành phẩm")
+                            .font(.headline)
+                            .foregroundStyle(PinePocketTheme.primaryText)
+                        Text("Giao nhiệm vụ trong Tab AI để PineDesk PC dựng và trả video về đây.")
+                            .font(.caption)
+                            .foregroundStyle(PinePocketTheme.secondaryText)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 220)
+                    .background(PinePocketTheme.geminiSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                }
+
+                let videoJobs = studioStore.jobs.filter { $0.jobType == "video_edit_job" }
+                if !videoJobs.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Trạng thái xử lý nền")
+                            .font(.headline)
+                            .foregroundStyle(PinePocketTheme.primaryText)
+
+                        ForEach(videoJobs) { job in
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text(job.title)
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(PinePocketTheme.primaryText)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text(job.status == .completed ? "100%" : "\(job.percentInt)%")
+                                        .font(.caption.weight(.semibold).monospacedDigit())
+                                        .foregroundStyle(job.status == .completed ? PinePocketTheme.statusOK : PinePocketTheme.geminiAccent)
+                                }
+                                ProgressView(value: job.progress)
+                                    .tint(job.status == .completed ? PinePocketTheme.statusOK : PinePocketTheme.geminiAccent)
+                                if let note = job.note {
+                                    Text(note).font(.caption2).foregroundStyle(PinePocketTheme.secondaryText)
+                                }
+                            }
+                            .padding(12)
+                            .background(PinePocketTheme.geminiSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                    }
+                }
+
+                if !studioStore.videos.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Video đã xuất")
+                            .font(.headline)
+                            .foregroundStyle(PinePocketTheme.primaryText)
+
+                        ForEach(studioStore.videos) { item in
+                            Button {
+                                loadVideo(item.url)
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Image(systemName: activeVideoURL == item.url ? "play.circle.fill" : "film")
+                                        .font(.title3)
+                                        .foregroundStyle(PinePocketTheme.geminiAccent)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.name)
+                                            .font(.subheadline)
+                                            .foregroundStyle(PinePocketTheme.primaryText)
+                                            .lineLimit(1)
+                                        Text(ByteCountFormatter.string(fromByteCount: item.sizeBytes, countStyle: .file))
+                                            .font(.caption2)
+                                            .foregroundStyle(PinePocketTheme.secondaryText)
+                                    }
+                                    Spacer()
+                                    ShareLink(item: item.url) {
+                                        Image(systemName: "square.and.arrow.up")
+                                            .foregroundStyle(PinePocketTheme.secondaryText)
+                                    }
+                                }
+                                .padding(12)
+                                .background(PinePocketTheme.geminiSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
                 }
             }
+            .padding(.horizontal, 14)
+            .padding(.bottom, 20)
         }
-        .technicalCard()
     }
 
-    private var videoNLERow: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Cắt ghép & Xuất video (AVFoundation)")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(PinePocketTheme.primaryText)
-                Spacer()
-                PhotosPicker(selection: $selectedVideoItem, matching: .videos) {
-                    Label(sourceVideoURL == nil ? "Chọn video" : "Đổi video", systemImage: "video.badge.plus")
-                        .font(.caption)
+    private var model3DPreviewTab: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Studio3DPreviewSurface(
+                    fileURL: active3DURL,
+                    presetName: appState.selectedStudioScenePreset,
+                    isActive: isActive && appState.activeStudioSubtab == 1,
+                    cameraResetToken: cameraResetToken
+                )
+                .frame(height: 360)
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.white.opacity(0.08), lineWidth: 0.7))
+
+                HStack(spacing: 10) {
+                    Button {
+                        cameraResetToken += 1
+                    } label: {
+                        Label("Đặt lại góc nhìn", systemImage: "arrow.counterclockwise")
+                            .font(.subheadline.weight(.medium))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+
+                    if let fileURL = active3DURL {
+                        if fileURL.pathExtension.lowercased() == "glb" || fileURL.pathExtension.lowercased() == "usdz" {
+                            Button {
+                                quickLookURL = fileURL
+                            } label: {
+                                Label("Xem lớn", systemImage: "arkit")
+                                    .font(.subheadline.weight(.medium))
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                        ShareLink(item: fileURL) {
+                            Image(systemName: "square.and.arrow.up")
+                                .frame(width: 40, height: 34)
+                        }
+                        .buttonStyle(.bordered)
+                    }
                 }
-            }
 
-            if let src = sourceVideoURL {
-                Text("Nguồn: \(src.lastPathComponent)")
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(PinePocketTheme.statusOK)
-            }
-
-            Picker("Khung hình", selection: $aspect) {
-                ForEach(VideoExportAspect.allCases) { a in
-                    Text(a.rawValue).tag(a)
-                }
-            }
-            .pickerStyle(.segmented)
-
-            Picker("Độ phân giải", selection: $exportResolution) {
-                Text("720p").tag("720p")
-                Text("1080p").tag("1080p")
-                Text("4K").tag("4k")
-            }
-            .pickerStyle(.segmented)
-
-            HStack(spacing: 12) {
-                VStack(alignment: .leading) {
-                    Text("Bắt đầu: \(trimStart, specifier: "%.1f")s").font(.caption2.monospacedDigit())
-                    Slider(value: $trimStart, in: 0...60, step: 0.5)
-                }
-                VStack(alignment: .leading) {
-                    Text("Kết thúc: \(trimEnd, specifier: "%.1f")s").font(.caption2.monospacedDigit())
-                    Slider(value: $trimEnd, in: 1...120, step: 0.5)
-                }
-            }
-
-            VStack(alignment: .leading) {
-                Text("Chuẩn hóa âm thanh: \(targetLUFS, specifier: "%.0f") LUFS").font(.caption2.monospacedDigit())
-                Slider(value: $targetLUFS, in: -24...(-10), step: 1)
-            }
-
-            TextField("Phụ đề ngắn (tùy chọn)...", text: $subtitleText)
-                .font(.caption)
-                .padding(8)
-                .background(PinePocketTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 8))
-
-            Toggle("Xóa sạch EXIF/GPS/Metadata khi xuất", isOn: $stripMetadataOnExport)
-                .font(.caption.weight(.medium))
-                .tint(PinePocketTheme.statusOK)
-
-            Button {
-                Task { await runExport() }
-            } label: {
-                if isExporting {
-                    ProgressView().frame(maxWidth: .infinity).padding(.vertical, 6)
-                } else {
-                    Label("Xuất video sạch & Sinh Receipt SHA-256", systemImage: "square.and.arrow.up")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                }
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(sourceVideoURL == nil || isExporting)
-
-            if let status = exportStatusText {
-                Text(status)
-                    .font(.caption2)
+                Text("Dùng 1 ngón để xoay, 2 ngón để phóng to hoặc thu nhỏ mô hình 3D.")
+                    .font(.caption)
                     .foregroundStyle(PinePocketTheme.secondaryText)
-            }
-            if let rcptID = lastReceiptID {
-                Text("Receipt xác thực: \(rcptID)")
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(PinePocketTheme.statusOK)
-            }
-        }
-        .technicalCard()
-    }
 
-    private func applyStudioCommandIfNeeded() {
-        let cmd = appState.studioCommand
-        if let preset = Studio3DPreset(rawValue: cmd.preset) {
-            selectedPreset = preset
-        }
-        if let a = VideoExportAspect(rawValue: cmd.aspect) {
-            aspect = a
-        }
-        trimStart = cmd.trimStart
-        trimEnd = cmd.trimEnd
-        targetLUFS = cmd.targetLUFS
-        clayMode = cmd.clayMode
-    }
+                if !studioStore.models3D.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Mô hình 3D đã tạo")
+                            .font(.headline)
+                            .foregroundStyle(PinePocketTheme.primaryText)
 
-    private func validateAndRecord3DReceipt() {
-        let labelField = selectedPreset == .bodycamDiagramNavy
-            ? ",\"label\":\"ILLUSTRATION — NOT ACTUAL FOOTAGE\""
-            : ""
-        let sceneJSON = "{\"pass\":\"final\",\"preset\":\"\(selectedPreset.rawValue)\"\(labelField),\"camera\":{\"distance\":8,\"elevation_deg\":24},\"objects\":[{\"asset\":\"scene_subject\",\"pos\":[0,0,0]}],\"motion\":{\"duration_s\":6}}"
-        let validation = try? appState.core.validateModelJSON(taskType: "3d_scene_json", content: sceneJSON)
-        let ok = validation?.valid == true
-        let rcpt = appState.recordReceipt(
-            toolName: "studio_3d_validate",
-            paramsJSON: sceneJSON,
-            status: ok ? "success" : "failed",
-            exitCode: ok ? 0 : 1,
-            artifactSha256: nil,
-            summary: ok ? "Đã kiểm định cảnh 3D \(selectedPreset.rawValue)." : "Lỗi schema 3D: \(validation?.reason ?? "")"
-        )
-        lastReceiptID = rcpt?.receiptId
-        appState.showToast(ok ? "Đã lưu Receipt 3D." : "Cảnh 3D chưa hợp lệ.")
-    }
-
-    private func loadPickedVideo(_ item: PhotosPickerItem?) async {
-        guard let item else { return }
-        if let data = try? await item.loadTransferable(type: Data.self) {
-            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("pp_pick_\(UUID().uuidString).mp4")
-            try? data.write(to: tmp)
-            sourceVideoURL = tmp
-            exportStatusText = "Đã nạp video nguồn (\(ByteCountFormatter.string(fromByteCount: Int64(data.count), countStyle: .file)))."
-        }
-    }
-
-    private func runExport() async {
-        guard let sourceVideoURL else { return }
-        isExporting = true
-        appState.memoryArbitrator.arbitrate(activeTask: "video_export", openWebTabs: 1)
-        exportStatusText = "Đang xuất video \(exportResolution)..."
-        defer { isExporting = false }
-
-        do {
-            let res = try await VideoExportEngine.exportWithSelfHealing(
-                request: VideoExportRequest(
-                    sourceURL: sourceVideoURL,
-                    aspect: aspect,
-                    trimStart: trimStart,
-                    trimEnd: max(trimStart + 1, trimEnd),
-                    targetLUFS: targetLUFS,
-                    subtitleText: subtitleText,
-                    resolution: exportResolution,
-                    stripMetadata: stripMetadataOnExport
-                ),
-                core: appState.core,
-                onStatus: { msg in
-                    Task { @MainActor in self.exportStatusText = msg }
+                        ForEach(studioStore.models3D) { item in
+                            Button {
+                                active3DURL = item.url
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Image(systemName: active3DURL == item.url ? "cube.fill" : "cube")
+                                        .foregroundStyle(PinePocketTheme.geminiAccent)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.name)
+                                            .font(.subheadline)
+                                            .foregroundStyle(PinePocketTheme.primaryText)
+                                            .lineLimit(1)
+                                        Text(ByteCountFormatter.string(fromByteCount: item.sizeBytes, countStyle: .file))
+                                            .font(.caption2)
+                                            .foregroundStyle(PinePocketTheme.secondaryText)
+                                    }
+                                    Spacer()
+                                }
+                                .padding(12)
+                                .background(PinePocketTheme.geminiSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
                 }
-            )
-            let rcpt = appState.recordReceipt(
-                toolName: "studio_video_export",
-                paramsJSON: "{\"aspect\":\"\(aspect.rawValue)\",\"resolution\":\"\(res.usedResolution)\",\"strip_metadata\":\(res.metadataStripped)}",
-                status: "success",
-                exitCode: 0,
-                artifactSha256: res.sha256,
-                summary: "Xuất video \(res.usedResolution) sạch metadata tại \(res.outputURL.lastPathComponent)."
-            )
-            appState.registerAsset(
-                kind: "video_export",
-                name: res.outputURL.lastPathComponent,
-                pathOrURI: res.outputURL.path,
-                sha256: res.sha256
-            )
-            lastReceiptID = rcpt?.receiptId
-            exportStatusText = "Hoàn tất \(res.usedResolution) · Đã xóa metadata: \(res.metadataStripped ? "Có" : "Không")."
-        } catch {
-            exportStatusText = "Xuất thất bại: \(error.localizedDescription)"
+            }
+            .padding(.horizontal, 14)
+            .padding(.bottom, 20)
         }
+    }
+
+    private func syncIncomingSelections() {
+        if let incomingVideo = appState.selectedStudioVideoURL {
+            loadVideo(incomingVideo)
+        } else if activeVideoURL == nil, let first = studioStore.videos.first {
+            loadVideo(first.url)
+        }
+        if let incoming3D = appState.selectedStudio3DURL {
+            active3DURL = incoming3D
+        }
+    }
+
+    private func loadVideo(_ url: URL) {
+        if activeVideoURL == url, player != nil { return }
+        activeVideoURL = url
+        player?.pause()
+        player = AVPlayer(url: url)
     }
 }
 
-private struct SceneKitPreview: UIViewRepresentable {
-    let preset: Studio3DPreset
-    let clayMode: Bool
-    let wireframe: Bool
+private struct Studio3DPreviewSurface: UIViewRepresentable {
+    let fileURL: URL?
+    let presetName: String
     let isActive: Bool
+    let cameraResetToken: Int
 
-    final class Coordinator {
-        var lastPreset: Studio3DPreset?
-        var lastClayMode: Bool?
-        var lastWireframe: Bool?
-    }
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator()
-    }
+    func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIView(context: Context) -> SCNView {
         let view = SCNView()
+        view.backgroundColor = UIColor(red: 0.055, green: 0.059, blue: 0.071, alpha: 1.0)
         view.allowsCameraControl = true
-        view.autoenablesDefaultLighting = false
+        view.autoenablesDefaultLighting = true
         view.antialiasingMode = .multisampling2X
-        view.preferredFramesPerSecond = 24
-        view.rendersContinuously = false
-        view.scene = Studio3DSceneBuilder.buildScene(preset: preset, clayMode: clayMode, wireframe: wireframe)
-        view.isPlaying = isActive
-        view.scene?.isPaused = !isActive
-        context.coordinator.lastPreset = preset
-        context.coordinator.lastClayMode = clayMode
-        context.coordinator.lastWireframe = wireframe
+        view.preferredFramesPerSecond = 30
+        loadScene(into: view, coordinator: context.coordinator)
         return view
     }
 
     func updateUIView(_ uiView: SCNView, context: Context) {
-        let coord = context.coordinator
-        if coord.lastPreset != preset || coord.lastClayMode != clayMode || coord.lastWireframe != wireframe {
-            uiView.scene = Studio3DSceneBuilder.buildScene(preset: preset, clayMode: clayMode, wireframe: wireframe)
-            coord.lastPreset = preset
-            coord.lastClayMode = clayMode
-            coord.lastWireframe = wireframe
-        }
-        uiView.rendersContinuously = false
         uiView.isPlaying = isActive
-        uiView.scene?.isPaused = !isActive
+        let key = "\(fileURL?.path ?? "preset:\(presetName)")#\(cameraResetToken)"
+        if context.coordinator.lastKey != key {
+            loadScene(into: uiView, coordinator: context.coordinator)
+        }
+    }
+
+    private func loadScene(into view: SCNView, coordinator: Coordinator) {
+        let key = "\(fileURL?.path ?? "preset:\(presetName)")#\(cameraResetToken)"
+        coordinator.lastKey = key
+
+        if let url = fileURL {
+            let ext = url.pathExtension.lowercased()
+            if ext == "usdz" || ext == "scn" {
+                if let loaded = try? SCNScene(url: url, options: nil) {
+                    view.scene = loaded
+                    return
+                }
+            }
+            if ext == "obj" || ext == "usdz" {
+                let asset = MDLAsset(url: url)
+                let loaded = SCNScene(mdlAsset: asset)
+                view.scene = loaded
+                return
+            }
+        }
+
+        let preset = Studio3DPreset(rawValue: presetName) ?? .voxelDay
+        view.scene = Studio3DSceneBuilder.buildScene(preset: preset, clayMode: false, wireframe: false)
+    }
+
+    final class Coordinator {
+        var lastKey: String = ""
+    }
+}
+
+private struct QuickLookWrapper: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+private struct QuickLookPreviewController: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeCoordinator() -> Coordinator { Coordinator(url: url) }
+
+    func makeUIViewController(context: Context) -> QLPreviewController {
+        let controller = QLPreviewController()
+        controller.dataSource = context.coordinator
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: QLPreviewController, context: Context) {}
+
+    final class Coordinator: NSObject, QLPreviewControllerDataSource {
+        let url: URL
+        init(url: URL) { self.url = url }
+
+        func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }
+        func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem {
+            url as NSURL
+        }
     }
 }

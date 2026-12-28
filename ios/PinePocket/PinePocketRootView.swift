@@ -1,101 +1,120 @@
 import SwiftUI
 import UIKit
 
-/// Root 5-tab navigation shell tailored for one-handed iPhone 11 use.
-/// Mounts heavy tabs lazily and dismisses the keyboard cleanly on tab switch.
+/// Root 5-tab PineRing shell: `Trình duyệt`, `AI`, `Studio`, `PC`, `Kho`.
+/// Locks landscape fullscreen when entering `PC` and lazily mounts heavy tabs.
 struct PinePocketRootView: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.scenePhase) private var scenePhase
 
     @StateObject private var browserStore = BrowserStore()
+    @StateObject private var aiWebBridge = AIWebBridge()
     @StateObject private var brainEngine = LocalBrainEngine()
+    @StateObject private var chatStore = ChatSessionStore()
+    @StateObject private var studioStore = StudioStore()
+    @StateObject private var pineDeskClient = PineDeskClient()
     @StateObject private var vaultManager = VaultManager()
     @StateObject private var modelService = ModelLibraryService()
     @StateObject private var mcpService = MCPClientService()
+    @StateObject private var orientationManager = OrientationManager.shared
 
-    @State private var mountedTabs: Set<PinePocketTab> = [.browser]
+    @State private var mountedTabs: Set<PinePocketTab> = [.browser, .brain]
 
     var body: some View {
         ZStack(alignment: .top) {
-            TabView(selection: $appState.selectedTab) {
-                BrowserView(store: browserStore)
+            if appState.selectedTab == .pc {
+                PineDeskRemoteView(
+                    pineDeskClient: pineDeskClient,
+                    orientationManager: orientationManager
+                )
+            } else {
+                TabView(selection: $appState.selectedTab) {
+                    BrowserView(store: browserStore, aiWebBridge: aiWebBridge)
+                        .tabItem {
+                            Label("Trình duyệt", systemImage: "safari")
+                        }
+                        .tag(PinePocketTab.browser)
+
+                    BrainView(
+                        engine: brainEngine,
+                        chatStore: chatStore,
+                        modelService: modelService,
+                        pineDeskClient: pineDeskClient,
+                        mcpService: mcpService,
+                        browserStore: browserStore
+                    )
                     .tabItem {
-                        Label("Trình duyệt", systemImage: "safari")
+                        Label("AI", systemImage: "sparkles")
                     }
-                    .tag(PinePocketTab.browser)
+                    .tag(PinePocketTab.brain)
 
-                Group {
-                    if mountedTabs.contains(.brain) {
-                        BrainView(engine: brainEngine, modelService: modelService)
-                    } else {
-                        PinePocketTheme.canvas
+                    Group {
+                        if mountedTabs.contains(.studio) {
+                            StudioView(
+                                studioStore: studioStore,
+                                isActive: appState.selectedTab == .studio
+                            )
+                        } else {
+                            PinePocketTheme.geminiCanvas
+                        }
                     }
-                }
-                .tabItem {
-                    Label("AI Cục bộ", systemImage: "cpu")
-                }
-                .tag(PinePocketTab.brain)
+                    .tabItem {
+                        Label("Studio", systemImage: "play.square.stack")
+                    }
+                    .tag(PinePocketTab.studio)
 
-                Group {
-                    if mountedTabs.contains(.studio) {
-                        StudioView(isActive: appState.selectedTab == .studio)
-                    } else {
-                        PinePocketTheme.canvas
-                    }
-                }
-                .tabItem {
-                    Label("Studio", systemImage: "cube.transparent")
-                }
-                .tag(PinePocketTab.studio)
+                    Color.black
+                        .tabItem {
+                            Label("PC", systemImage: "desktopcomputer")
+                        }
+                        .tag(PinePocketTab.pc)
 
-                Group {
-                    if mountedTabs.contains(.vault) {
-                        VaultOpsecView(vaultManager: vaultManager)
-                    } else {
-                        PinePocketTheme.canvas
+                    Group {
+                        if mountedTabs.contains(.vault) {
+                            VaultOpsecView(
+                                vaultManager: vaultManager,
+                                studioStore: studioStore,
+                                pineDeskClient: pineDeskClient
+                            )
+                        } else {
+                            PinePocketTheme.geminiCanvas
+                        }
                     }
-                }
-                .tabItem {
-                    Label("Vault", systemImage: "lock.shield")
-                }
-                .tag(PinePocketTab.vault)
-
-                Group {
-                    if mountedTabs.contains(.models) {
-                        ModelsResourcesView(
-                            brainEngine: brainEngine,
-                            modelService: modelService,
-                            mcpService: mcpService
-                        )
-                    } else {
-                        PinePocketTheme.canvas
+                    .tabItem {
+                        Label("Kho", systemImage: "folder.fill")
                     }
+                    .tag(PinePocketTab.vault)
                 }
-                .tabItem {
-                    Label("Mô hình", systemImage: "slider.horizontal.3")
-                }
-                .tag(PinePocketTab.models)
+                .tint(PinePocketTheme.geminiAccent)
             }
-            .tint(PinePocketTheme.accent)
 
-            if let toast = appState.toastMessage {
+            if let toast = appState.toastMessage, appState.selectedTab != .pc {
                 Text(toast)
                     .font(.caption.weight(.medium))
                     .foregroundStyle(PinePocketTheme.primaryText)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
-                    .background(PinePocketTheme.surfaceElevated, in: Capsule())
-                    .overlay(Capsule().stroke(PinePocketTheme.hairline, lineWidth: 0.7))
+                    .background(PinePocketTheme.geminiSurface, in: Capsule())
+                    .overlay(Capsule().stroke(Color.white.opacity(0.12), lineWidth: 0.7))
                     .padding(.top, 8)
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
         .animation(.easeOut(duration: 0.18), value: appState.toastMessage)
         .onAppear {
-            brainEngine.bind(appState: appState)
+            aiWebBridge.bind(browserStore: browserStore)
+            brainEngine.bind(
+                appState: appState,
+                modelService: modelService,
+                chatStore: chatStore,
+                pineDeskClient: pineDeskClient,
+                aiWebBridge: aiWebBridge,
+                studioStore: studioStore
+            )
             Task {
                 await modelService.refreshAsync()
                 brainEngine.syncDefaultModel(from: modelService, autoLoad: false)
+                studioStore.refreshMediaAsync()
             }
         }
         .onChange(of: scenePhase) { _, phase in
@@ -107,13 +126,16 @@ struct PinePocketRootView: View {
         .onChange(of: appState.selectedTab) { _, tab in
             mountedTabs.insert(tab)
             UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+            if tab != .pc && orientationManager.isLandscapeLocked {
+                orientationManager.unlockPortrait()
+            }
             let taskName: String
             switch tab {
             case .browser: taskName = "browser"
             case .brain: taskName = "local_ai"
             case .studio: taskName = "studio_3d"
+            case .pc: taskName = "idle"
             case .vault: taskName = "vault"
-            case .models: taskName = "models"
             }
             appState.memoryArbitrator.arbitrate(
                 activeTask: taskName,

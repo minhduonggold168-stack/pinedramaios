@@ -54,24 +54,58 @@ struct BrowserCompartment: Identifiable, Codable, Equatable {
         [
             BrowserCompartment(
                 id: UUID(uuidString: "11111111-2222-3333-4444-555555555501") ?? UUID(),
-                name: "Hàng ngày",
+                name: "Mặc định",
                 colorHex: "blue",
                 isEphemeral: false
-            ),
-            BrowserCompartment(
-                id: UUID(uuidString: "11111111-2222-3333-4444-555555555502") ?? UUID(),
-                name: "Nghiên cứu",
-                colorHex: "green",
-                isEphemeral: false
-            ),
-            BrowserCompartment(
-                id: UUID(uuidString: "11111111-2222-3333-4444-555555555503") ?? UUID(),
-                name: "Đốt ngay",
-                colorHex: "amber",
-                isEphemeral: true
             )
         ]
     }
+}
+
+struct BrowserBookmark: Identifiable, Codable, Equatable {
+    let id: UUID
+    var title: String
+    var urlString: String
+    var iconName: String
+
+    init(id: UUID = UUID(), title: String, urlString: String, iconName: String = "globe") {
+        self.id = id
+        self.title = title
+        self.urlString = urlString
+        self.iconName = iconName
+    }
+
+    static func defaults() -> [BrowserBookmark] {
+        [
+            BrowserBookmark(title: "Google", urlString: "https://www.google.com", iconName: "magnifyingglass"),
+            BrowserBookmark(title: "YouTube", urlString: "https://m.youtube.com", iconName: "play.rectangle.fill"),
+            BrowserBookmark(title: "Wikipedia", urlString: "https://vi.wikipedia.org", iconName: "book.fill"),
+            BrowserBookmark(title: "GitHub", urlString: "https://github.com", iconName: "chevron.left.forwardslash.chevron.right")
+        ]
+    }
+}
+
+struct BrowserHistoryEntry: Identifiable, Codable, Equatable {
+    let id: UUID
+    var title: String
+    var urlString: String
+    var visitedAt: Date
+
+    init(id: UUID = UUID(), title: String, urlString: String, visitedAt: Date = Date()) {
+        self.id = id
+        self.title = title
+        self.urlString = urlString
+        self.visitedAt = visitedAt
+    }
+}
+
+struct PendingWebConfirmation: Identifiable, Equatable {
+    let id = UUID()
+    let action: String
+    let targetLabel: String
+    let urlString: String
+    let riskCategory: String
+    let detail: String
 }
 
 struct BrowserTabModel: Identifiable, Equatable {
@@ -79,8 +113,11 @@ struct BrowserTabModel: Identifiable, Equatable {
     let compartmentID: UUID
     var title: String
     var urlString: String
-    var jsEnabled: Bool
-    var antiFingerprintEnabled: Bool
+    var jsEnabled: Bool = true
+    var antiFingerprintEnabled: Bool = false
+    var canGoBack: Bool = false
+    var canGoForward: Bool = false
+    var estimatedProgress: Double = 0
     var isSuspended: Bool = false
     var blockedTrackerCount: Int = 0
     var strippedQueryParamCount: Int = 0

@@ -66,7 +66,7 @@ final class VaultManager: ObservableObject {
         do {
             let ok = try await context.evaluatePolicy(
                 .deviceOwnerAuthentication,
-                localizedReason: "Mở khóa Kho Vault cục bộ PinePocket"
+                localizedReason: "Mở khóa Kho dữ liệu riêng tư PineRing"
             )
             isUnlocked = ok
             authError = ok ? nil : "Xác thực không thành công."

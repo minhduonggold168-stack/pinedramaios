@@ -5,8 +5,8 @@ enum PinePocketTab: Int, Hashable {
     case browser = 0
     case brain = 1
     case studio = 2
-    case vault = 3
-    case models = 4
+    case pc = 3
+    case vault = 4
 }
 
 struct PendingAIHandoff: Identifiable {
@@ -33,7 +33,18 @@ struct StudioPresetCommand: Equatable {
 final class AppState: ObservableObject {
     private static let threatProfileKey = "pinepocket.v2.threat_profile"
 
-    @Published var selectedTab: PinePocketTab = .browser
+    @Published var selectedTab: PinePocketTab = .browser {
+        didSet {
+            if selectedTab != .pc {
+                previousNonPCTab = selectedTab
+            }
+        }
+    }
+    @Published var previousNonPCTab: PinePocketTab = .brain
+    @Published var activeStudioSubtab: Int = 0 // 0 = Video, 1 = 3D
+    @Published var selectedStudioVideoURL: URL?
+    @Published var selectedStudio3DURL: URL?
+    @Published var selectedStudioScenePreset: String = "voxel_day"
     @Published var threatProfile: ThreatProfileID {
         didSet {
             UserDefaults.standard.set(threatProfile.rawValue, forKey: Self.threatProfileKey)
@@ -133,11 +144,14 @@ final class AppState: ObservableObject {
             artifactSha256: artifactSha256,
             summary: summary
         )
-        let saved = try? core.recordReceipt(dbPath: storage.graphDBURL.path, input: input)
-        if saved != nil {
-            reloadGraphSnapshot()
+        let dbPath = storage.graphDBURL.path
+        Task.detached(priority: .utility) { [weak self] in
+            let saved = try? PinePocketCoreBridge.shared.recordReceipt(dbPath: dbPath, input: input)
+            if saved != nil {
+                await self?.reloadGraphSnapshotAsync()
+            }
         }
-        return saved
+        return nil
     }
 
     func registerAsset(
@@ -161,8 +175,11 @@ final class AppState: ObservableObject {
             createdAt: "",
             updatedAt: ""
         )
-        _ = try? core.upsertAsset(dbPath: storage.graphDBURL.path, asset: node)
-        reloadGraphSnapshot()
+        let dbPath = storage.graphDBURL.path
+        Task.detached(priority: .utility) { [weak self] in
+            _ = try? PinePocketCoreBridge.shared.upsertAsset(dbPath: dbPath, asset: node)
+            await self?.reloadGraphSnapshotAsync()
+        }
     }
 
     func recordExecutionStep(
@@ -188,14 +205,17 @@ final class AppState: ObservableObject {
             createdAt: "",
             updatedAt: ""
         )
-        _ = try? core.recordStep(dbPath: storage.graphDBURL.path, step: step)
-        reloadGraphSnapshot()
+        let dbPath = storage.graphDBURL.path
+        Task.detached(priority: .utility) { [weak self] in
+            _ = try? PinePocketCoreBridge.shared.recordStep(dbPath: dbPath, step: step)
+            await self?.reloadGraphSnapshotAsync()
+        }
     }
 
     func sendBrowserContentToBrain(sourceURL: String, rawHTMLOrText: String) {
         let result = try? core.frameBrowserContent(sourceURL: sourceURL, rawHTMLOrText: rawHTMLOrText, maxChars: 3200)
         guard let result else {
-            showToast("Không thể lọc nội dung trang web.")
+            showToast("Không thể đọc nội dung trang web.")
             return
         }
         pendingBrowserHandoff = PendingAIHandoff(
@@ -204,7 +224,19 @@ final class AppState: ObservableObject {
             escapedTags: result.escapedSpoofedTags
         )
         selectedTab = .brain
-        showToast("Đã lọc & bọc an toàn trang web sang Tab AI.")
+        showToast("Đã đính kèm trang web vào Tab AI.")
+    }
+
+    func openStudioVideo(_ url: URL) {
+        selectedStudioVideoURL = url
+        activeStudioSubtab = 0
+        selectedTab = .studio
+    }
+
+    func openStudio3D(_ url: URL?) {
+        selectedStudio3DURL = url
+        activeStudioSubtab = 1
+        selectedTab = .studio
     }
 
     /// Routes validated JSON emitted by Gemma 3 1B directly to Studio 3D/Video, OPSEC, or Self-Healing.
@@ -229,8 +261,10 @@ final class AppState: ObservableObject {
                 studioCommand.preset = preset
                 studioCommand.label = preset == "bodycam_diagram_navy" ? "ILLUSTRATION — NOT ACTUAL FOOTAGE" : (obj["label"] as? String)
                 studioCommand.revision += 1
+                selectedStudioScenePreset = preset
+                activeStudioSubtab = 1
                 selectedTab = .studio
-                return "Đã áp preset 3D '\(preset)' sang Tab Studio."
+                return "Đã tạo mô hình 3D '\(preset)' trong Studio."
             }
         }
 

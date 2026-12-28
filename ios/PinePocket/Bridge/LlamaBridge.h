@@ -12,6 +12,9 @@ typedef void (^PineLlamaTokenCallback)(NSString *token);
 @property (nonatomic, readonly, copy, nullable) NSString *loadedModelPath;
 @property (nonatomic, readonly) NSInteger activeContextSize;
 @property (nonatomic, readonly) BOOL backendCompiledWithLlamaCpp;
+@property (nonatomic, readonly, copy) NSString *runtimeVersionLabel;
+@property (nonatomic, readonly) BOOL supportsExperimentalQ20;
+@property (nonatomic, readonly) uint64_t currentFootprintMiB;
 
 + (instancetype)shared;
 
