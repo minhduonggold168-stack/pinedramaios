@@ -208,15 +208,45 @@ struct VaultOpsecView: View {
                 NavigationStack {
                     Form {
                         Section("Địa chỉ máy tính") {
-                            TextField("IP Tailscale (vd: 100.64.x.y)", text: $hostInput)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                            TextField("Cổng (mặc định 8765)", text: $portInput)
-                                .keyboardType(.numberPad)
-                            TextField("ID RustDesk (tùy chọn)", text: $rustDeskInput)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                            SecureField(pineDeskClient.hasSavedToken ? "Để trống để giữ mã cũ" : "Mã kết nối", text: $tokenInput)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("IP / Tailscale")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(PinePocketTheme.secondaryText)
+                                TextField("VD: 100.109.154.96 hoặc 192.168.1.140", text: $hostInput)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                if PineDeskClient.looksLikePairingToken(hostInput) {
+                                    Text("Bạn đang dán Mã kết nối vào ô IP. Hãy dán xuống ô \"Mã kết nối\" bên dưới.")
+                                        .font(.caption2)
+                                        .foregroundStyle(PinePocketTheme.statusWarn)
+                                }
+                            }
+
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Cổng")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(PinePocketTheme.secondaryText)
+                                TextField("8765", text: $portInput)
+                                    .keyboardType(.numberPad)
+                            }
+
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("ID RustDesk (tùy chọn)")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(PinePocketTheme.secondaryText)
+                                TextField("VD: 123 456 789", text: $rustDeskInput)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                            }
+
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Mã kết nối")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(PinePocketTheme.secondaryText)
+                                SecureField(pineDeskClient.hasSavedToken ? "Để trống để giữ mã cũ" : "PD-XXXX-XXXX-XXXX", text: $tokenInput)
+                                    .textInputAutocapitalization(.characters)
+                                    .autocorrectionDisabled()
+                            }
                         }
                     }
                     .navigationTitle("Kết nối máy tính")
@@ -237,6 +267,7 @@ struct VaultOpsecView: View {
                                 showPCConfigSheet = false
                                 Task { _ = await pineDeskClient.testConnection() }
                             }
+                            .disabled(PineDeskClient.looksLikePairingToken(hostInput))
                         }
                     }
                 }

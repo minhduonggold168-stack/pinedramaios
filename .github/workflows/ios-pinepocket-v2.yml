@@ -23,13 +23,21 @@ on:
         required: false
         type: string
         default: ""
+      runner:
+        description: "macOS runner label (default: macos-15 arm64; fallback: macos-15-intel)"
+        required: false
+        type: choice
+        options:
+          - macos-15
+          - macos-15-intel
+        default: macos-15
 
 permissions:
   contents: write
 
 jobs:
   build-pinepocket-v2-ios:
-    runs-on: macos-15-intel
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     env:
       IPHONEOS_DEPLOYMENT_TARGET: "17.0"
 
@@ -44,6 +52,18 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios
+
+      - name: Cache Cargo registry and pinepocket-core target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            crates/pinepocket-core/target
+          key: cargo-ios-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/pinepocket-core/Cargo.lock') }}
+          restore-keys: |
+            cargo-ios-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Run pinepocket-core test suite
         run: cargo test --manifest-path crates/pinepocket-core/Cargo.toml -- --nocapture
@@ -63,7 +83,36 @@ jobs:
              ios/PinePocket/Vendor/include/pinepocket_core.h
           lipo -info ios/PinePocket/Vendor/lib/libpinepocket_core.a
 
+      - name: Resolve llama.cpp commit SHA
+        id: llama_ref
+        env:
+          LLAMA_CPP_REF: ${{ inputs.llama_cpp_ref }}
+        run: |
+          set -euo pipefail
+          if [ -n "${LLAMA_CPP_REF:-}" ]; then
+            SHA="$(git ls-remote https://github.com/ggml-org/llama.cpp.git "refs/heads/${LLAMA_CPP_REF}" "refs/tags/${LLAMA_CPP_REF}" | head -n1 | awk '{print $1}')"
+          else
+            SHA="$(git ls-remote https://github.com/ggml-org/llama.cpp.git HEAD | head -n1 | awk '{print $1}')"
+          fi
+          SHORT="${SHA:0:10}"
+          echo "sha=${SHORT:-unknown}" >> "$GITHUB_OUTPUT"
+          echo "Resolved llama.cpp sha=$SHORT"
+
+      - name: Cache llama.cpp static iOS Metal library
+        id: cache_llama
+        uses: actions/cache@v4
+        with:
+          path: |
+            ios/PinePocket/Vendor/lib/libllama_ios.a
+            ios/PinePocket/Vendor/include/llama.h
+            ios/PinePocket/Vendor/include/ggml*.h
+            ios/PinePocket/Vendor/.llama_env
+          key: llama-ios-${{ runner.os }}-${{ runner.arch }}-${{ steps.llama_ref.outputs.sha }}
+          restore-keys: |
+            llama-ios-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Build llama.cpp static Metal library for iOS (arm64)
+        if: steps.cache_llama.outputs.cache-hit != 'true'
         env:
           LLAMA_CPP_REF: ${{ inputs.llama_cpp_ref }}
         run: |
@@ -76,7 +125,6 @@ jobs:
           fi
           LLAMA_SHA="$(git -C "$LLAMA_DIR" rev-parse --short HEAD)"
           echo "Cloned llama.cpp ref=${LLAMA_CPP_REF:-latest} sha=$LLAMA_SHA"
-          echo "PINE_LLAMA_SHA=$LLAMA_SHA" >> "$GITHUB_ENV"
 
           cmake -S "$LLAMA_DIR" -B "$LLAMA_DIR/build-ios" \
             -G Xcode \
@@ -103,6 +151,7 @@ jobs:
             echo "::error::No llama.cpp static libraries found!"
             exit 1
           fi
+          mkdir -p ios/PinePocket/Vendor/lib ios/PinePocket/Vendor/include
           libtool -static -o ios/PinePocket/Vendor/lib/libllama_ios.a "${LIBS[@]}"
           cp "$LLAMA_DIR/include/llama.h" ios/PinePocket/Vendor/include/
           if [ -d "$LLAMA_DIR/ggml/include" ]; then
@@ -124,8 +173,20 @@ jobs:
             QUANT_FLAGS="${QUANT_FLAGS/PINE_LLAMA_SUPPORTS_PTQ1_0=0/PINE_LLAMA_SUPPORTS_PTQ1_0=1}"
           fi
           COMBINED_FLAGS="$MEM_FLAGS $QUANT_FLAGS"
-          echo "PINE_LLAMA_CXX_FLAGS=$COMBINED_FLAGS" >> "$GITHUB_ENV"
+          {
+            echo "PINE_LLAMA_SHA=$LLAMA_SHA"
+            echo "PINE_LLAMA_CXX_FLAGS=$COMBINED_FLAGS"
+          } > ios/PinePocket/Vendor/.llama_env
           echo "Detected llama.cpp flags: $COMBINED_FLAGS"
+
+      - name: Load llama.cpp build flags
+        run: |
+          if [ -f ios/PinePocket/Vendor/.llama_env ]; then
+            cat ios/PinePocket/Vendor/.llama_env >> "$GITHUB_ENV"
+            cat ios/PinePocket/Vendor/.llama_env
+          else
+            echo "PINE_LLAMA_CXX_FLAGS=-DPINE_LLAMA_HAS_MEMORY_CLEAR=1 -DPINE_LLAMA_HAS_KV_SELF_CLEAR=0" >> "$GITHUB_ENV"
+          fi
 
       - name: Generate Xcode project
         working-directory: ios/PinePocket

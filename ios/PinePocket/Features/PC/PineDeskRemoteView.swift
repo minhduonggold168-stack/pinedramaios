@@ -30,20 +30,22 @@ struct PineDeskRemoteView: View {
                 quickConnectPanel
             }
 
-            // Top floating control bar (exit landscape, mode switch, RustDesk fallback).
+            // Top & bottom floating control bars strictly inside landscape safe area (no notch overlap/clipping).
             VStack {
                 if showToolbar {
-                    HStack(spacing: 10) {
+                    HStack(spacing: 8) {
                         Button {
                             stream.disconnect()
                             orientationManager.unlockPortrait()
                             appState.selectedTab = appState.previousNonPCTab
                         } label: {
-                            Label("Thoát / Về dọc", systemImage: "arrow.down.right.and.arrow.up.left")
+                            Label("Thoát", systemImage: "chevron.left")
                                 .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                                .fixedSize()
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
-                                .background(Color.black.opacity(0.68), in: Capsule())
+                                .background(Color.black.opacity(0.72), in: Capsule())
                         }
                         .foregroundStyle(.white)
 
@@ -54,22 +56,25 @@ struct PineDeskRemoteView: View {
                                 }
                             }
                             .pickerStyle(.segmented)
-                            .frame(width: 210)
+                            .frame(width: 132)
+                            .fixedSize()
                             .onChange(of: stream.streamMode) { _, _ in
                                 stream.connect(client: pineDeskClient)
                             }
                         }
 
-                        Spacer()
+                        Spacer(minLength: 8)
 
                         Button {
                             openInRustDesk()
                         } label: {
-                            Label("Mở bằng RustDesk", systemImage: "arrow.up.forward.app")
+                            Label("RustDesk", systemImage: "arrow.up.forward.app")
                                 .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                                .fixedSize()
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
-                                .background(PinePocketTheme.accent.opacity(0.9), in: Capsule())
+                                .background(PinePocketTheme.accent.opacity(0.92), in: Capsule())
                         }
                         .foregroundStyle(.white)
 
@@ -79,12 +84,12 @@ struct PineDeskRemoteView: View {
                             Image(systemName: "eye.slash")
                                 .font(.caption)
                                 .padding(7)
-                                .background(Color.black.opacity(0.68), in: Circle())
+                                .background(Color.black.opacity(0.72), in: Circle())
                                 .foregroundStyle(.white)
                         }
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.top, 10)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 8)
                 } else {
                     HStack {
                         Spacer()
@@ -115,6 +120,7 @@ struct PineDeskRemoteView: View {
                         } label: {
                             Text("Chuột phải")
                                 .font(.caption.weight(.semibold))
+                                .lineLimit(1)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 7)
                                 .background(Color.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 8))
@@ -126,6 +132,7 @@ struct PineDeskRemoteView: View {
                         } label: {
                             Label("Bàn phím", systemImage: "keyboard")
                                 .font(.caption.weight(.semibold))
+                                .lineLimit(1)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 7)
                                 .background(PinePocketTheme.geminiAccent.opacity(0.26), in: RoundedRectangle(cornerRadius: 8))
@@ -134,10 +141,12 @@ struct PineDeskRemoteView: View {
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
-                    .background(Color.black.opacity(0.7), in: Capsule())
-                    .padding(.bottom, 10)
+                    .background(Color.black.opacity(0.72), in: Capsule())
+                    .padding(.bottom, 8)
                 }
             }
+            .safeAreaPadding(.horizontal)
+            .safeAreaPadding(.vertical, 4)
         }
         .statusBarHidden(true)
         .onAppear {
@@ -250,33 +259,53 @@ struct PineDeskRemoteView: View {
                 .multilineTextAlignment(.center)
 
             HStack(spacing: 10) {
-                TextField("100.x.y.z", text: $quickHost)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .padding(10)
-                    .background(PinePocketTheme.geminiSurface, in: RoundedRectangle(cornerRadius: 10))
-                    .foregroundStyle(.white)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("IP / Tailscale")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.75))
+                    TextField("100.x.y.z hoặc IP LAN", text: $quickHost)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .padding(10)
+                        .background(PinePocketTheme.geminiSurface, in: RoundedRectangle(cornerRadius: 10))
+                        .foregroundStyle(.white)
+                }
 
-                TextField("Cổng", text: $quickPort)
-                    .keyboardType(.numberPad)
-                    .frame(width: 84)
-                    .padding(10)
-                    .background(PinePocketTheme.geminiSurface, in: RoundedRectangle(cornerRadius: 10))
-                    .foregroundStyle(.white)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Cổng")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.75))
+                    TextField("8765", text: $quickPort)
+                        .keyboardType(.numberPad)
+                        .frame(width: 84)
+                        .padding(10)
+                        .background(PinePocketTheme.geminiSurface, in: RoundedRectangle(cornerRadius: 10))
+                        .foregroundStyle(.white)
+                }
             }
 
             HStack(spacing: 10) {
-                TextField("ID RustDesk (tùy chọn)", text: $quickRustDeskID)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .padding(10)
-                    .background(PinePocketTheme.geminiSurface, in: RoundedRectangle(cornerRadius: 10))
-                    .foregroundStyle(.white)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("ID RustDesk (tùy chọn)")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.75))
+                    TextField("VD: 123 456 789", text: $quickRustDeskID)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .padding(10)
+                        .background(PinePocketTheme.geminiSurface, in: RoundedRectangle(cornerRadius: 10))
+                        .foregroundStyle(.white)
+                }
 
-                SecureField("Mã kết nối", text: $quickToken)
-                    .padding(10)
-                    .background(PinePocketTheme.geminiSurface, in: RoundedRectangle(cornerRadius: 10))
-                    .foregroundStyle(.white)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Mã kết nối")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.75))
+                    SecureField("PD-XXXX-XXXX-XXXX", text: $quickToken)
+                        .padding(10)
+                        .background(PinePocketTheme.geminiSurface, in: RoundedRectangle(cornerRadius: 10))
+                        .foregroundStyle(.white)
+                }
             }
 
             Button("Kết nối ngay") {

@@ -108,16 +108,43 @@ struct AISettingsSheet: View {
                 .listRowBackground(PinePocketTheme.geminiSurface)
 
                 Section("Kết nối PineDesk PC (Tailscale / LAN)") {
-                    TextField("IP Tailscale (vd: 100.64.x.y)", text: $pcHostInput)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .keyboardType(.URL)
-                    TextField("Cổng (mặc định 8765)", text: $pcPortInput)
-                        .keyboardType(.numberPad)
-                    TextField("ID RustDesk (tùy chọn)", text: $pcRustDeskInput)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    SecureField(pineDeskClient.hasSavedToken ? "Đã lưu mã kết nối (để trống nếu giữ nguyên)" : "Mã kết nối (lưu an toàn trong Keychain)", text: $pcTokenInput)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("IP / Tailscale")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(PinePocketTheme.secondaryText)
+                        TextField("VD: 100.109.154.96 hoặc 192.168.1.140", text: $pcHostInput)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                        if PineDeskClient.looksLikePairingToken(pcHostInput) {
+                            Text("Bạn đang dán Mã kết nối vào ô IP. Hãy dán xuống ô \"Mã kết nối\" bên dưới.")
+                                .font(.caption2)
+                                .foregroundStyle(PinePocketTheme.statusWarn)
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Cổng")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(PinePocketTheme.secondaryText)
+                        TextField("8765", text: $pcPortInput)
+                            .keyboardType(.numberPad)
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("ID RustDesk (tùy chọn)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(PinePocketTheme.secondaryText)
+                        TextField("VD: 123 456 789", text: $pcRustDeskInput)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Mã kết nối")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(PinePocketTheme.secondaryText)
+                        SecureField(pineDeskClient.hasSavedToken ? "Để trống nếu giữ mã cũ" : "PD-XXXX-XXXX-XXXX", text: $pcTokenInput)
+                            .textInputAutocapitalization(.characters)
+                            .autocorrectionDisabled()
+                    }
 
                     HStack {
                         Button("Lưu & Kiểm tra") {
@@ -134,6 +161,7 @@ struct AISettingsSheet: View {
                                 isTestingPC = false
                             }
                         }
+                        .disabled(PineDeskClient.looksLikePairingToken(pcHostInput))
                         Spacer()
                         if isTestingPC {
                             ProgressView()

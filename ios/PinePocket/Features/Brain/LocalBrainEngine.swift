@@ -76,6 +76,7 @@ struct BrainMessage: Identifiable, Equatable {
     var verifiedByReceipt: Bool = false
     var attachments: [ChatAttachment] = []
     var job: TaskJobProgress?
+    var actionKind: String? = nil
 
     init(
         id: UUID = UUID(),
@@ -86,7 +87,8 @@ struct BrainMessage: Identifiable, Equatable {
         receiptIDs: [String] = [],
         verifiedByReceipt: Bool = false,
         attachments: [ChatAttachment] = [],
-        job: TaskJobProgress? = nil
+        job: TaskJobProgress? = nil,
+        actionKind: String? = nil
     ) {
         self.id = id
         self.role = role
@@ -97,6 +99,7 @@ struct BrainMessage: Identifiable, Equatable {
         self.verifiedByReceipt = verifiedByReceipt
         self.attachments = attachments
         self.job = job
+        self.actionKind = actionKind
     }
 }
 
@@ -454,10 +457,12 @@ final class LocalBrainEngine: ObservableObject {
 
         let effectivePrompt = buildPromptWithAttachments(userText: displayText, attachments: attachments)
 
-        // 1. Unified intent routing: detect task intent even inside Chat mode.
-        let routedMode: BrainMode = (brainMode == .task || looksLikeActionIntent(displayText)) ? .task : .chat
+        // 1. Unified intent routing: only trigger Task recipe/PC dispatch on explicit task intent
+        //    (never turn casual greetings like "Hello" / "Alô" into a video job card).
+        let explicitTask = hasExplicitTaskIntent(displayText, attachments: attachments)
+        let routedMode: BrainMode = explicitTask ? .task : .chat
 
-        // 2. If user explicitly selected PineDesk PC for chat, route over Tailscale/LAN.
+        // 2. Explicit PineDesk PC mode always routes chat directly to PC with real errors.
         if selectedModelChoice == .pineDeskPC && routedMode == .chat {
             sendViaPineDeskPC(prompt: effectivePrompt)
             return
@@ -469,17 +474,27 @@ final class LocalBrainEngine: ObservableObject {
             return
         }
 
-        // 4. Local Chat mode via llama.cpp off-main-thread.
+        // 4. Local Chat mode (`PineRing Q3` / `Bonsai 2.5`): NEVER silently redirect to PineDesk PC.
         if !modelLoaded || !bridgeInitialized {
-            if pineDeskClient?.isConfigured == true {
-                sendViaPineDeskPC(prompt: effectivePrompt)
+            let matchingModel: LocalModelFile? = (selectedModelChoice == .bonsai25)
+                ? modelService?.preferredModel(forProfile: .bonsai25Q20)
+                : (modelService?.preferredModel(forProfile: .q3KM) ?? modelService?.preferredFallbackModel(excludingQ4: true))
+
+            if let matchingModel {
+                messages.append(BrainMessage(
+                    role: "assistant",
+                    text: "Đang nạp mô hình cục bộ \(matchingModel.name). Bạn chờ giây lát rồi gửi lại nhé.",
+                    actionKind: "missing_local_model"
+                ))
+                loadModelAsync(at: matchingModel.url, isBuiltIn: matchingModel.isBuiltIn)
             } else {
                 messages.append(BrainMessage(
                     role: "assistant",
-                    text: "Mô hình cục bộ chưa được nạp. Bạn hãy mở ngăn kéo trái → Cài đặt để nạp PineRing Q3, hoặc kết nối PineDesk PC."
+                    text: "Chưa tìm thấy tệp mô hình \(selectedModelChoice.label) (.gguf) trên iPhone. Hãy nhập tệp mô hình trong Cài đặt hoặc mở mục chọn phía trên chuyển sang PineDesk PC để chat bằng máy tính.",
+                    actionKind: "missing_local_model"
                 ))
-                persistSession()
             }
+            persistSession()
             return
         }
 
@@ -504,14 +519,15 @@ final class LocalBrainEngine: ObservableObject {
         guard let client = pineDeskClient, client.isConfigured else {
             messages.append(BrainMessage(
                 role: "assistant",
-                text: "Bạn chưa kết nối máy tính PineDesk. Hãy vào Cài đặt hoặc Tab PC để nhập IP Tailscale (100.x.y.z)."
+                text: "Bạn chưa kết nối máy tính PineDesk. Hãy vào Kho → Kết nối máy tính để nhập IP Tailscale (100.x.y.z) và Mã kết nối.",
+                actionKind: "missing_local_model"
             ))
             persistSession()
             return
         }
 
         let assistantIdx = messages.count
-        messages.append(BrainMessage(role: "assistant", text: "Đang hỏi PineDesk PC..."))
+        messages.append(BrainMessage(role: "assistant", text: "Đang hỏi PineDesk PC (có thể mất 30–120s nếu Ollama đang nạp model)..."))
         isGenerating = true
 
         Task { [weak self] in
@@ -520,12 +536,12 @@ final class LocalBrainEngine: ObservableObject {
                 let reply = try await client.sendRemoteChat(prompt: prompt, systemPrompt: Self.chatSystemPrompt)
                 self.isGenerating = false
                 if self.messages.indices.contains(assistantIdx) {
-                    self.messages[assistantIdx].text = reply.isEmpty ? "Không nhận được phản hồi." : reply
+                    self.messages[assistantIdx].text = reply.isEmpty ? "PineDesk PC trả về phản hồi rỗng." : reply
                 }
             } catch {
                 self.isGenerating = false
                 if self.messages.indices.contains(assistantIdx) {
-                    self.messages[assistantIdx].text = "Không kết nối được PineDesk PC. Kiểm tra Tailscale hoặc chuyển sang PineRing Q3."
+                    self.messages[assistantIdx].text = error.localizedDescription
                 }
             }
             self.persistSession()
@@ -692,7 +708,7 @@ final class LocalBrainEngine: ObservableObject {
             case .running:
                 messages[idx].text = "Đã giao nhiệm vụ sang PineDesk PC chạy nền 100%. Bạn sẽ nhận thông báo khi xong."
             case .needsPC:
-                messages[idx].text = "iOS không hỗ trợ render nền kéo dài 10 phút–1 tiếng. Hãy kết nối PineDesk PC qua Tailscale/LAN để chạy nền 100%."
+                messages[idx].text = initialJob.note ?? "Chưa kết nối được PineDesk PC qua Tailscale/LAN để chạy nền 100%."
             case .failed:
                 messages[idx].text = initialJob.note ?? "Không gửi được nhiệm vụ sang PineDesk PC."
             default:
@@ -712,14 +728,28 @@ final class LocalBrainEngine: ObservableObject {
         }
     }
 
-    private func looksLikeActionIntent(_ text: String) -> Bool {
-        let lower = text.lowercased()
-        let cues = [
-            "mở trang", "vào web", "đọc trang", "bấm nút", "cuộn xuống", "trích xuất",
-            "cắt video", "dựng video", "xuất video", "thêm phụ đề", "render",
-            "tạo 3d", "mô hình 3d", "dựng cảnh 3d", "scene 3d"
+    private func hasExplicitTaskIntent(_ text: String, attachments: [ChatAttachment]) -> Bool {
+        if attachments.contains(where: { $0.kind == .video || $0.kind == .file }) {
+            return true
+        }
+        let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.isEmpty { return false }
+
+        let casualGreetings: Set<String> = [
+            "hello", "hi", "hey", "alo", "alô", "chào", "xin chào", "chao",
+            "test", "ping", "ok", "okay", "cảm ơn", "cam on", "thanks", "thank you"
         ]
-        return cues.contains { lower.contains($0) }
+        if casualGreetings.contains(lower) {
+            return false
+        }
+
+        let explicitTaskCues = [
+            "mở trang", "mở web", "vào web", "đọc trang", "tóm tắt trang", "bấm nút", "cuộn xuống", "trích xuất",
+            "cắt video", "dựng video", "xuất video", "tạo video", "thêm phụ đề", "làm video", "render",
+            "tạo 3d", "mô hình 3d", "dựng cảnh 3d", "scene 3d", "dựng 3d",
+            ".mp4", ".mov", ".glb", ".usdz", "9:16", "16:9", "1:1"
+        ]
+        return explicitTaskCues.contains { lower.contains($0) }
     }
 
     private func buildPromptWithAttachments(userText: String, attachments: [ChatAttachment]) -> String {

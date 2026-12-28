@@ -320,6 +320,25 @@ struct BrainView: View {
                     jobProgressCard(job)
                         .padding(.leading, 26)
                 }
+
+                if msg.actionKind == "missing_local_model" {
+                    HStack(spacing: 8) {
+                        Button("Mở Cài đặt") {
+                            showSettings = true
+                        }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+
+                        Button("Mở Kho") {
+                            appState.selectedTab = .vault
+                        }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    .padding(.leading, 26)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }

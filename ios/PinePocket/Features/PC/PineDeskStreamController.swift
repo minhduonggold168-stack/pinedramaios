@@ -9,8 +9,8 @@ enum PineDeskStreamMode: String, CaseIterable, Identifiable {
 
     var label: String {
         switch self {
-        case .webRTC: return "H.264 / WebRTC"
-        case .mjpeg: return "MJPEG (Nhẹ)"
+        case .webRTC: return "H.264"
+        case .mjpeg: return "MJPEG"
         }
     }
 }
@@ -28,11 +28,14 @@ final class PineDeskStreamController: ObservableObject {
     private var screenSocket: URLSessionWebSocketTask?
     private var inputSocket: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
+    private weak var boundClient: PineDeskClient?
 
     func connect(client: PineDeskClient) {
         disconnect()
+        boundClient = client
         guard client.isConfigured else {
             statusText = "Chưa nhập IP Tailscale/LAN của PineDesk PC."
+            client.updateConnectionState(connected: false, message: statusText)
             return
         }
 
@@ -52,12 +55,22 @@ final class PineDeskStreamController: ObservableObject {
 
         switch streamMode {
         case .webRTC:
-            webRTCURL = client.baseURL?.appendingPathComponent("remote/viewer")
+            if let base = client.baseURL,
+               var comps = URLComponents(url: base.appendingPathComponent("remote/viewer"), resolvingAgainstBaseURL: false) {
+                if let token, !token.isEmpty {
+                    comps.queryItems = [URLQueryItem(name: "token", value: token)]
+                }
+                webRTCURL = comps.url
+            } else {
+                webRTCURL = client.baseURL?.appendingPathComponent("remote/viewer")
+            }
             isConnected = true
-            statusText = "WebRTC / H.264 · \(client.host)"
+            statusText = "H.264 · \(client.host)"
+            client.updateConnectionState(connected: true, message: "Đang kết nối PineDesk (\(client.host):\(client.port))")
         case .mjpeg:
             guard let screenURL = client.webSocketURL(path: "/ws/screen") else {
                 statusText = "Địa chỉ máy tính không hợp lệ."
+                client.updateConnectionState(connected: false, message: statusText)
                 return
             }
             var req = URLRequest(url: screenURL)
@@ -98,6 +111,15 @@ final class PineDeskStreamController: ObservableObject {
                         }.value
                         if let decoded {
                             self.latestFrame = decoded
+                            if !self.isConnected {
+                                self.isConnected = true
+                            }
+                            if let client = self.boundClient, !client.isConnected {
+                                client.updateConnectionState(
+                                    connected: true,
+                                    message: "Đã kết nối PineDesk (\(client.host):\(client.port))"
+                                )
+                            }
                         }
                     case .string(let text):
                         if text.hasPrefix("data:image"),
@@ -105,6 +127,12 @@ final class PineDeskStreamController: ObservableObject {
                            let data = Data(base64Encoded: String(text[text.index(after: comma)...])),
                            let img = UIImage(data: data) {
                             self.latestFrame = img
+                            if let client = self.boundClient, !client.isConnected {
+                                client.updateConnectionState(
+                                    connected: true,
+                                    message: "Đã kết nối PineDesk (\(client.host):\(client.port))"
+                                )
+                            }
                         }
                     @unknown default:
                         break
@@ -112,7 +140,9 @@ final class PineDeskStreamController: ObservableObject {
                 } catch {
                     if !Task.isCancelled {
                         self?.isConnected = false
-                        self?.statusText = "Mất kết nối luồng màn hình."
+                        let msg = "Mất kết nối luồng màn hình: \(error.localizedDescription)"
+                        self?.statusText = msg
+                        self?.boundClient?.updateConnectionState(connected: false, message: msg, errorDetail: msg)
                     }
                     break
                 }
