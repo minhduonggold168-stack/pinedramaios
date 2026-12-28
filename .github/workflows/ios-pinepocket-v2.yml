@@ -24,12 +24,13 @@ on:
         type: string
         default: ""
       runner:
-        description: "macOS runner label (default: macos-15 arm64; fallback: macos-15-intel)"
+        description: "macOS runner label (default: macos-15 arm64; fallback: macos-15-intel or macos-26)"
         required: false
         type: choice
         options:
           - macos-15
           - macos-15-intel
+          - macos-26
         default: macos-15
 
 permissions:
@@ -140,8 +141,9 @@ jobs:
             -DLLAMA_BUILD_TESTS=OFF \
             -DLLAMA_BUILD_EXAMPLES=OFF \
             -DLLAMA_BUILD_TOOLS=OFF \
+            -DLLAMA_BUILD_SERVER=OFF \
             -DLLAMA_CURL=OFF
-          cmake --build "$LLAMA_DIR/build-ios" --config Release --target llama -- -sdk iphoneos CODE_SIGNING_ALLOWED=NO
+          cmake --build "$LLAMA_DIR/build-ios" --config Release --target llama --parallel "$(sysctl -n hw.ncpu)" -- -sdk iphoneos CODE_SIGNING_ALLOWED=NO
 
           LIBS=()
           while IFS= read -r lib; do
@@ -203,6 +205,7 @@ jobs:
             -sdk iphoneos \
             -archivePath "$RUNNER_TEMP/PinePocket.xcarchive" \
             archive \
+            -jobs "$(sysctl -n hw.ncpu)" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_IDENTITY="" \
