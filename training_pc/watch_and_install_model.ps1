@@ -142,7 +142,7 @@ for ($tick = 1; $tick -le $MaxTicks; $tick++) {
     }
 
     if ($KernelTerminalError -or ($statusText -match "(?i)complete")) {
-        Write-WatchLog "Kernel terminal state at tick $tick: $statusText"
+        Write-WatchLog "Kernel terminal state at tick ${tick}: $statusText"
         if ($AuthDatasetId -and -not $AuthDeleted) {
             Remove-TempKaggleDataset -DatasetId $AuthDatasetId
             $AuthDeleted = $true
