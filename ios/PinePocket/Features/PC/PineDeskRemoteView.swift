@@ -196,8 +196,13 @@ struct PineDeskRemoteView: View {
         GeometryReader { geo in
             ZStack {
                 if stream.streamMode == .webRTC, let url = stream.webRTCURL {
-                    RemoteWebRTCPlayer(url: url, token: pineDeskClient.currentToken())
-                        .ignoresSafeArea()
+                    RemoteWebRTCPlayer(
+                        url: url,
+                        token: pineDeskClient.currentToken(),
+                        onLoaded: { stream.markWebRTCConnected() },
+                        onFailed: { detail in stream.markWebRTCFailed(detail) }
+                    )
+                    .ignoresSafeArea()
                 } else if let frame = stream.latestFrame {
                     Image(uiImage: frame)
                         .resizable()
@@ -382,12 +387,19 @@ struct PineDeskRemoteView: View {
 private struct RemoteWebRTCPlayer: UIViewRepresentable {
     let url: URL
     let token: String?
+    let onLoaded: () -> Void
+    let onFailed: (String) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onLoaded: onLoaded, onFailed: onFailed)
+    }
 
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
         let wv = WKWebView(frame: .zero, configuration: config)
+        wv.navigationDelegate = context.coordinator
         wv.backgroundColor = .black
         wv.isOpaque = false
         wv.scrollView.isScrollEnabled = false
@@ -400,4 +412,40 @@ private struct RemoteWebRTCPlayer: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {}
+
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        let onLoaded: () -> Void
+        let onFailed: (String) -> Void
+
+        init(onLoaded: @escaping () -> Void, onFailed: @escaping (String) -> Void) {
+            self.onLoaded = onLoaded
+            self.onFailed = onFailed
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            Task { @MainActor in onLoaded() }
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            Task { @MainActor in onFailed(error.localizedDescription) }
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            Task { @MainActor in onFailed(error.localizedDescription) }
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationResponse: WKNavigationResponse,
+            decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
+        ) {
+            if let http = navigationResponse.response as? HTTPURLResponse, http.statusCode >= 400 {
+                let code = http.statusCode
+                Task { @MainActor in onFailed("HTTP \(code)") }
+                decisionHandler(.cancel)
+                return
+            }
+            decisionHandler(.allow)
+        }
+    }
 }

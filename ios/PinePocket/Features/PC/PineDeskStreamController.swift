@@ -73,10 +73,10 @@ final class PineDeskStreamController: ObservableObject {
             } else {
                 webRTCURL = client.baseURL?.appendingPathComponent("remote/viewer")
             }
-            isConnecting = false
-            isConnected = true
-            statusText = "H.264 · \(hostPort)"
-            client.updateConnectionState(connected: true, message: "Đang kết nối PineDesk (\(hostPort))")
+            isConnecting = true
+            isConnected = false
+            statusText = "Đang tải luồng H.264 · \(hostPort)..."
+            client.updateConnectionState(connected: false, message: statusText)
         case .mjpeg:
             targetEndpoint = "ws://\(hostPort)/ws/screen"
             guard let screenURL = client.webSocketURL(path: "/ws/screen") else {
@@ -111,6 +111,26 @@ final class PineDeskStreamController: ObservableObject {
         isConnecting = false
         errorSummary = nil
         statusText = "Đã ngắt kết nối"
+    }
+
+    func markWebRTCConnected() {
+        guard streamMode == .webRTC, webRTCURL != nil else { return }
+        isConnecting = false
+        isConnected = true
+        errorSummary = nil
+        let hostPort = boundClient.map { "\($0.host):\($0.port)" } ?? targetEndpoint
+        statusText = "H.264 · \(hostPort)"
+        boundClient?.updateConnectionState(connected: true, message: "Đã kết nối luồng H.264 (\(hostPort))")
+    }
+
+    func markWebRTCFailed(_ detail: String) {
+        guard streamMode == .webRTC else { return }
+        isConnecting = false
+        isConnected = false
+        let msg = "Không tải được luồng H.264: \(detail)"
+        errorSummary = msg
+        statusText = msg
+        boundClient?.updateConnectionState(connected: false, message: msg, errorDetail: msg)
     }
 
     private func receiveFrames(from socket: URLSessionWebSocketTask, client: PineDeskClient) {

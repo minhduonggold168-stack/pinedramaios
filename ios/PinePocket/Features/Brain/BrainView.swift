@@ -177,26 +177,45 @@ struct BrainView: View {
     }
 
     private var modePillSwitcher: some View {
-        HStack(spacing: 4) {
-            ForEach(BrainMode.allCases) { mode in
+        HStack(spacing: 8) {
+            HStack(spacing: 4) {
+                ForEach(BrainMode.allCases) { mode in
+                    Button {
+                        engine.brainMode = mode
+                    } label: {
+                        Text(mode.labelVI)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(engine.brainMode == mode ? Color.black : PinePocketTheme.secondaryText)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 7)
+                            .background(
+                                engine.brainMode == mode ? PinePocketTheme.primaryText : Color.clear,
+                                in: Capsule()
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(4)
+            .background(PinePocketTheme.geminiPill, in: Capsule())
+
+            if engine.brainMode == .task || engine.pendingAttachments.contains(where: { $0.kind == .video }) {
                 Button {
-                    engine.brainMode = mode
+                    engine.beatSyncEnabled.toggle()
                 } label: {
-                    Text(mode.labelVI)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(engine.brainMode == mode ? Color.black : PinePocketTheme.secondaryText)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 7)
+                    Label("Beat-Sync", systemImage: engine.beatSyncEnabled ? "waveform.badge.checkmark" : "waveform")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(engine.beatSyncEnabled ? Color.black : PinePocketTheme.secondaryText)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 8)
                         .background(
-                            engine.brainMode == mode ? PinePocketTheme.primaryText : Color.clear,
+                            engine.beatSyncEnabled ? PinePocketTheme.geminiAccent : PinePocketTheme.geminiPill,
                             in: Capsule()
                         )
                 }
                 .buttonStyle(.plain)
             }
         }
-        .padding(4)
-        .background(PinePocketTheme.geminiPill, in: Capsule())
         .padding(.bottom, 8)
     }
 
@@ -247,7 +266,15 @@ struct BrainView: View {
             VStack(spacing: 8) {
                 quickSuggestion("Tóm tắt trang web đang mở")
                 quickSuggestion("Cắt video dọc 9:16 gửi sang PineDesk PC")
-                quickSuggestion("Tạo mô hình 3D cảnh thành phố hoàng hôn")
+                quickSuggestion("Dựng cảnh 3D thành phố hoàng hôn trên PineDesk PC")
+                quickSuggestion("Dựng phim 3D Minecraft 4 cảnh trên PineDesk PC")
+                quickSuggestion("Dựng video Style-Morph 5 chiều trên PineDesk PC")
+                quickSuggestion("Dựng phim 3D Minecraft Cổng Nether trên PineDesk PC")
+                quickSuggestion("Biến video đính kèm thành Style-Morph Noir vs Neon trên PC")
+                quickSuggestion("Dựng Lâu đài Hoàng Hôn 3D trên PineDesk PC")
+                quickSuggestion("Biến video thành 4 phong cách (Manga/Van Gogh/Cyber/Matrix)")
+                quickSuggestion("Dựng phim 3D Element Animation 4 cảnh Cycles OptiX 720p trên PC")
+                quickSuggestion("Dựng cảnh đêm làng Minecraft có Skeleton lồng ngực 3D trên PC")
             }
             .padding(.top, 8)
         }
@@ -257,7 +284,7 @@ struct BrainView: View {
     private func quickSuggestion(_ text: String) -> some View {
         Button {
             engine.promptInput = text
-            if text.contains("video") || text.contains("3D") {
+            if text.contains("video") || text.contains("3D") || text.contains("phim") || text.contains("Minecraft") || text.contains("Style-Morph") || text.contains("Nether") || text.contains("Noir") || text.contains("Lâu đài") || text.contains("phong cách") || text.contains("Cycles") || text.contains("Element") || text.contains("Skeleton") || text.contains("720p") {
                 engine.brainMode = .task
             }
         } label: {
@@ -368,14 +395,18 @@ struct BrainView: View {
             }
 
             HStack {
-                if job.jobType == "3d_scene_job" && job.status == .completed {
+                if job.jobType == "3d_scene_job" && job.status == .completed,
+                   let out = job.outputURL,
+                   FileManager.default.fileExists(atPath: out.path) {
                     Button("Mở trong Studio") {
-                        appState.openStudio3D(job.outputURL)
+                        appState.openStudio3D(out)
                     }
                     .font(.caption.weight(.semibold))
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-                } else if job.jobType == "video_edit_job" && job.status == .completed, let out = job.outputURL {
+                } else if job.jobType == "video_edit_job" && job.status == .completed,
+                          let out = job.outputURL,
+                          FileManager.default.fileExists(atPath: out.path) {
                     Button("Xem video") {
                         appState.openStudioVideo(out)
                     }
@@ -391,6 +422,51 @@ struct BrainView: View {
                     .controlSize(.small)
                 }
                 Spacer()
+                if job.target == "pinedesk_pc" && !job.id.hasPrefix("err_") && !job.id.hasPrefix("off_") && !job.id.hasPrefix("local_") {
+                    Button {
+                        engine.verifyJobArtifacts(job)
+                    } label: {
+                        Label("Kiểm tệp", systemImage: "checkmark.shield")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+            }
+
+            if job.target == "pinedesk_pc" && job.status == .completed && job.jobType == "3d_scene_job" {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        Button("+1.0s chuyển làn") {
+                            engine.tweakJob(job, paramsPatch: ["lane_change_start_s": 1.8], label: "+1.0s")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        Button("Hoàng hôn") {
+                            engine.tweakJob(job, topLevelFields: ["lighting_mood": "dusk"], label: "Dusk")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        Button("Ban đêm") {
+                            engine.tweakJob(job, topLevelFields: ["lighting_mood": "night"], label: "Night")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                }
+            } else if job.target == "pinedesk_pc" && job.status == .completed && job.jobType == "video_edit_job" {
+                HStack(spacing: 6) {
+                    Button("Cắt 2 beat") {
+                        engine.tweakJob(job, topLevelFields: ["cut_every_n_beats": 2, "aspect": "9:16"], label: "2-beat")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    Button("Cắt 4 beat") {
+                        engine.tweakJob(job, topLevelFields: ["cut_every_n_beats": 4, "aspect": "9:16"], label: "4-beat")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
             }
         }
         .padding(12)
@@ -666,7 +742,14 @@ struct BrainView: View {
         switch job.status {
         case .queued: return "Đang chờ"
         case .running: return "\(job.percentInt)%"
-        case .completed: return "100%"
+        case .completed:
+            if (job.jobType == "3d_scene_job" || job.jobType == "video_edit_job") {
+                if let out = job.outputURL, FileManager.default.fileExists(atPath: out.path) {
+                    return "100%"
+                }
+                return "Thiếu tệp"
+            }
+            return "100%"
         case .failed: return "Lỗi"
         case .needsPC: return "Cần PC"
         }

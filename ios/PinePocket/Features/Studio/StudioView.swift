@@ -38,6 +38,17 @@ struct StudioView: View {
             .background(PinePocketTheme.geminiCanvas.ignoresSafeArea())
             .navigationTitle("Studio")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        studioStore.refreshMediaAsync()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .foregroundStyle(PinePocketTheme.primaryText)
+                    }
+                    .accessibilityLabel("Tải lại tệp thật")
+                }
+            }
             .onAppear {
                 studioStore.refreshMediaAsync()
                 syncIncomingSelections()
@@ -194,48 +205,89 @@ struct StudioView: View {
     private var model3DPreviewTab: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                Studio3DPreviewSurface(
-                    fileURL: active3DURL,
-                    presetName: appState.selectedStudioScenePreset,
-                    isActive: isActive && appState.activeStudioSubtab == 1,
-                    cameraResetToken: cameraResetToken
-                )
-                .frame(height: 360)
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.white.opacity(0.08), lineWidth: 0.7))
+                if let fileURL = active3DURL {
+                    let status = Self.inspect3DFile(fileURL)
+                    if status.canRenderInSceneKit {
+                        Studio3DPreviewSurface(
+                            fileURL: fileURL,
+                            isActive: isActive && appState.activeStudioSubtab == 1,
+                            cameraResetToken: cameraResetToken
+                        )
+                        .frame(height: 360)
+                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.white.opacity(0.08), lineWidth: 0.7))
 
-                HStack(spacing: 10) {
-                    Button {
-                        cameraResetToken += 1
-                    } label: {
-                        Label("Đặt lại góc nhìn", systemImage: "arrow.counterclockwise")
-                            .font(.subheadline.weight(.medium))
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-
-                    if let fileURL = active3DURL {
-                        if fileURL.pathExtension.lowercased() == "glb" || fileURL.pathExtension.lowercased() == "usdz" {
+                        HStack(spacing: 10) {
                             Button {
-                                quickLookURL = fileURL
+                                cameraResetToken += 1
                             } label: {
-                                Label("Xem lớn", systemImage: "arkit")
+                                Label("Đặt lại góc nhìn", systemImage: "arrow.counterclockwise")
                                     .font(.subheadline.weight(.medium))
                                     .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.bordered)
-                        }
-                        ShareLink(item: fileURL) {
-                            Image(systemName: "square.and.arrow.up")
-                                .frame(width: 40, height: 34)
-                        }
-                        .buttonStyle(.bordered)
-                    }
-                }
 
-                Text("Dùng 1 ngón để xoay, 2 ngón để phóng to hoặc thu nhỏ mô hình 3D.")
-                    .font(.caption)
-                    .foregroundStyle(PinePocketTheme.secondaryText)
+                            if fileURL.pathExtension.lowercased() == "usdz" {
+                                Button {
+                                    quickLookURL = fileURL
+                                } label: {
+                                    Label("Xem lớn", systemImage: "arkit")
+                                        .font(.subheadline.weight(.medium))
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                            ShareLink(item: fileURL) {
+                                Image(systemName: "square.and.arrow.up")
+                                    .frame(width: 40, height: 34)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+
+                        Text("Dùng 1 ngón để xoay, 2 ngón để phóng to hoặc thu nhỏ mô hình 3D thật.")
+                            .font(.caption)
+                            .foregroundStyle(PinePocketTheme.secondaryText)
+                    } else {
+                        VStack(spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle")
+                                .font(.system(size: 36))
+                                .foregroundStyle(PinePocketTheme.statusWarn)
+                            Text(status.title)
+                                .font(.headline)
+                                .foregroundStyle(PinePocketTheme.primaryText)
+                            Text(status.message)
+                                .font(.caption)
+                                .foregroundStyle(PinePocketTheme.secondaryText)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 16)
+                            ShareLink(item: fileURL) {
+                                Label("Chia sẻ tệp gốc", systemImage: "square.and.arrow.up")
+                                    .font(.subheadline.weight(.medium))
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 240)
+                        .background(PinePocketTheme.geminiSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    }
+                } else {
+                    VStack(spacing: 10) {
+                        Image(systemName: "cube.transparent")
+                            .font(.system(size: 40))
+                            .foregroundStyle(PinePocketTheme.secondaryText)
+                        Text("Chưa có mô hình 3D thật")
+                            .font(.headline)
+                            .foregroundStyle(PinePocketTheme.primaryText)
+                        Text("Giao nhiệm vụ dựng 3D trong Tab AI để PineDesk PC dựng bằng Blender/Sculta và gửi tệp .usdz về đây.")
+                            .font(.caption)
+                            .foregroundStyle(PinePocketTheme.secondaryText)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 20)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 260)
+                    .background(PinePocketTheme.geminiSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                }
 
                 if !studioStore.models3D.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
@@ -285,6 +337,29 @@ struct StudioView: View {
         }
     }
 
+    private static func inspect3DFile(_ url: URL) -> (canRenderInSceneKit: Bool, title: String, message: String) {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else {
+            return (false, "Không tìm thấy tệp 3D", "Tệp \(url.lastPathComponent) không còn tồn tại trên máy.")
+        }
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        guard size > 0 else {
+            return (false, "Tệp 3D rỗng (0 byte)", "Tệp \(url.lastPathComponent) không có dữ liệu hợp lệ.")
+        }
+        let ext = url.pathExtension.lowercased()
+        if ext == "glb" || ext == "gltf" {
+            return (
+                false,
+                "Cần chuyển đổi sang .usdz",
+                "Tệp .\(ext) chưa được chuyển sang .usdz trên PineDesk PC — iOS SceneKit cần tệp .usdz để xem 3D thật."
+            )
+        }
+        if ext == "usdz" || ext == "scn" || ext == "obj" {
+            return (true, "", "")
+        }
+        return (false, "Định dạng chưa hỗ trợ", "SceneKit chưa hỗ trợ xem trực tiếp tệp .\(ext).")
+    }
+
     private func loadVideo(_ url: URL) {
         if activeVideoURL == url, player != nil { return }
         activeVideoURL = url
@@ -294,8 +369,7 @@ struct StudioView: View {
 }
 
 private struct Studio3DPreviewSurface: UIViewRepresentable {
-    let fileURL: URL?
-    let presetName: String
+    let fileURL: URL
     let isActive: Bool
     let cameraResetToken: Int
 
@@ -314,34 +388,33 @@ private struct Studio3DPreviewSurface: UIViewRepresentable {
 
     func updateUIView(_ uiView: SCNView, context: Context) {
         uiView.isPlaying = isActive
-        let key = "\(fileURL?.path ?? "preset:\(presetName)")#\(cameraResetToken)"
+        let key = "\(fileURL.path)#\(cameraResetToken)"
         if context.coordinator.lastKey != key {
             loadScene(into: uiView, coordinator: context.coordinator)
         }
     }
 
     private func loadScene(into view: SCNView, coordinator: Coordinator) {
-        let key = "\(fileURL?.path ?? "preset:\(presetName)")#\(cameraResetToken)"
+        let key = "\(fileURL.path)#\(cameraResetToken)"
         coordinator.lastKey = key
 
-        if let url = fileURL {
-            let ext = url.pathExtension.lowercased()
-            if ext == "usdz" || ext == "scn" {
-                if let loaded = try? SCNScene(url: url, options: nil) {
-                    view.scene = loaded
-                    return
-                }
-            }
-            if ext == "obj" || ext == "usdz" {
-                let asset = MDLAsset(url: url)
-                let loaded = SCNScene(mdlAsset: asset)
+        let ext = fileURL.pathExtension.lowercased()
+        if ext == "usdz" || ext == "scn" {
+            if let loaded = try? SCNScene(url: fileURL, options: nil) {
                 view.scene = loaded
                 return
             }
         }
+        if ext == "obj" || ext == "usdz" {
+            let asset = MDLAsset(url: fileURL)
+            if asset.count > 0 {
+                view.scene = SCNScene(mdlAsset: asset)
+                return
+            }
+        }
 
-        let preset = Studio3DPreset(rawValue: presetName) ?? .voxelDay
-        view.scene = Studio3DSceneBuilder.buildScene(preset: preset, clayMode: false, wireframe: false)
+        // Anti-Stub Law: never fallback to hardcoded placeholder boxes/spheres.
+        view.scene = nil
     }
 
     final class Coordinator {

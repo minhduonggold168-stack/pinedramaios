@@ -45,6 +45,10 @@ struct VideoExportResult {
     let usedResolution: String
     let metadataStripped: Bool
     let selfHealAttempts: UInt32
+    /// `false` on local iOS AVFoundation exports (uses linear gain approximation, not true EBU R128/LUFS).
+    /// Route to PineDesk PC FFmpeg 2-pass `loudnorm` for true `-14 LUFS`.
+    let loudnessNormalized: Bool
+    let loudnessNote: String
 }
 
 /// AVFoundation video trim/reframe/audio-level/subtitle export engine with mandatory
@@ -159,8 +163,10 @@ enum VideoExportEngine {
             videoComp.animationTool = AVVideoCompositionCoreAnimationTool(postProcessingAsVideoLayer: videoLayer, in: parentLayer)
         }
 
-        // Audio track with normalized gain approximation toward target LUFS.
+        // Local AVFoundation fallback applies a fixed linear gain estimate (NOT true EBU R128 LUFS metering).
+        // True 2-pass loudnorm (-14 LUFS) runs on PineDesk PC via FFmpeg.
         var audioMix: AVMutableAudioMix?
+        var appliedGainApprox = false
         let audioTracks = try await asset.loadTracks(withMediaType: .audio)
         if let srcAudio = audioTracks.first,
            let compAudio = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
@@ -171,6 +177,7 @@ enum VideoExportEngine {
             let mix = AVMutableAudioMix()
             mix.inputParameters = [params]
             audioMix = mix
+            appliedGainApprox = true
         }
 
         let presetName: String
@@ -206,15 +213,25 @@ enum VideoExportEngine {
             throw session.error ?? NSError(domain: "com.pinepocket.studio", code: 4, userInfo: [NSLocalizedDescriptionKey: "Xuất video thất bại."])
         }
 
+        let fileSize = (try? outURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        guard FileManager.default.fileExists(atPath: outURL.path), fileSize > 0 else {
+            throw NSError(domain: "com.pinepocket.studio", code: 5, userInfo: [NSLocalizedDescriptionKey: "Tệp video xuất ra không tồn tại hoặc rỗng (0 byte)."])
+        }
+
         SandboxStorage.shared.markExcludedFromBackup(outURL)
         let sha = (try? core.sha256File(path: outURL.path)) ?? ""
+        let loudnessNote = appliedGainApprox
+            ? "Xuất cục bộ chỉ ước lượng gain tuyến tính (chưa đo LUFS thật). Gửi sang PineDesk PC để chuẩn hóa -14 LUFS."
+            : "Tệp không có luồng âm thanh."
 
         return VideoExportResult(
             outputURL: outURL,
             sha256: sha,
             usedResolution: resolution,
             metadataStripped: request.stripMetadata,
-            selfHealAttempts: 0
+            selfHealAttempts: 0,
+            loudnessNormalized: false,
+            loudnessNote: loudnessNote
         )
     }
 }

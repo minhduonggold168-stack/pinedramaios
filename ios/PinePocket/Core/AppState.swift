@@ -262,9 +262,8 @@ final class AppState: ObservableObject {
                 studioCommand.label = preset == "bodycam_diagram_navy" ? "ILLUSTRATION — NOT ACTUAL FOOTAGE" : (obj["label"] as? String)
                 studioCommand.revision += 1
                 selectedStudioScenePreset = preset
-                activeStudioSubtab = 1
-                selectedTab = .studio
-                return "Đã tạo mô hình 3D '\(preset)' trong Studio."
+                // Anti-Stub Law: never claim a 3D model was created until PineDesk PC returns a verified file.
+                return nil
             }
         }
 
@@ -280,8 +279,8 @@ final class AppState: ObservableObject {
                     studioCommand.targetLUFS = lufs
                 }
                 studioCommand.revision += 1
-                selectedTab = .studio
-                return "Đã nạp preset dựng video \(aspect) sang Tab Studio."
+                // Anti-Stub Law: Studio has no manual editing UI; real edits execute on PineDesk PC.
+                return nil
             }
         }
 

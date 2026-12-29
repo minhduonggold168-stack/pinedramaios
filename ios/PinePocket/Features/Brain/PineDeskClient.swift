@@ -1,5 +1,19 @@
 import Foundation
 
+struct PineDeskUploadResult: Equatable {
+    let uploadID: String
+    let filename: String
+    let sizeBytes: Int64
+}
+
+struct PineDeskJobArtifact: Identifiable, Equatable {
+    var id: String { filename }
+    let filename: String
+    let kind: String
+    let sizeBytes: Int64
+    let downloadURL: String
+}
+
 enum PineDeskClientError: LocalizedError {
     case notConfigured
     case httpError(status: Int, serverMessage: String?)
@@ -230,7 +244,7 @@ final class PineDeskClient: ObservableObject {
         }
     }
 
-    func sendRemoteChat(prompt: String, systemPrompt: String = "") async throws -> String {
+    func sendRemoteChat(prompt: String, systemPrompt: String = "", mode: String = "director") async throws -> String {
         guard let base = baseURL else {
             throw PineDeskClientError.notConfigured
         }
@@ -239,7 +253,8 @@ final class PineDeskClient: ObservableObject {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let body: [String: Any] = [
             "prompt": prompt,
-            "system": systemPrompt
+            "system": systemPrompt,
+            "mode": mode
         ]
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
@@ -267,6 +282,202 @@ final class PineDeskClient: ObservableObject {
             updateConnectionState(connected: false, message: mapped.localizedDescription, errorDetail: mapped.localizedDescription)
             throw mapped
         }
+    }
+
+    /// Streams a real local video/audio file directly from disk to `POST /api/uploads` (up to 250 MiB).
+    /// Avoids loading large footage into iPhone 11 RAM.
+    func uploadFootage(fileURL: URL) async throws -> PineDeskUploadResult {
+        guard let base = baseURL else {
+            throw PineDeskClientError.notConfigured
+        }
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: fileURL.path) else {
+            throw PineDeskClientError.invalidResponse(detail: "Tệp nguồn không tồn tại trên iPhone: \(fileURL.lastPathComponent)")
+        }
+        let fileSize = Int64((try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        guard fileSize > 0 else {
+            throw PineDeskClientError.invalidResponse(detail: "Tệp nguồn rỗng (0 byte): \(fileURL.lastPathComponent)")
+        }
+        guard fileSize <= 250 * 1024 * 1024 else {
+            throw PineDeskClientError.invalidResponse(detail: "Tệp vượt quá giới hạn upload 250 MiB của PineDesk PC.")
+        }
+
+        let safeName = Self.sanitizeUploadFilename(fileURL.lastPathComponent)
+        let url = base.appendingPathComponent("api/uploads")
+        var req = authorizedRequest(url: url, method: "POST", timeout: 300)
+        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        req.setValue(safeName, forHTTPHeaderField: "X-Filename")
+        req.setValue(String(fileSize), forHTTPHeaderField: "Content-Length")
+
+        do {
+            let (data, response) = try await aiURLSession.upload(for: req, fromFile: fileURL)
+            guard let http = response as? HTTPURLResponse else {
+                throw PineDeskClientError.invalidResponse(detail: "Thiếu phản hồi HTTP khi upload.")
+            }
+            guard (200...299).contains(http.statusCode) else {
+                throw PineDeskClientError.httpError(status: http.statusCode, serverMessage: extractServerError(from: data))
+            }
+            guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (obj["ok"] as? Bool) == true,
+                  let savedFilename = obj["filename"] as? String,
+                  !savedFilename.isEmpty else {
+                throw PineDeskClientError.invalidResponse(detail: "PineDesk PC không xác nhận tệp đã upload.")
+            }
+            let uploadID = (obj["upload_id"] as? String) ?? ""
+            let serverBytes = (obj["size_bytes"] as? NSNumber)?.int64Value ?? fileSize
+            return PineDeskUploadResult(uploadID: uploadID, filename: savedFilename, sizeBytes: serverBytes)
+        } catch {
+            throw mapNetworkError(error, timeoutSecs: 300)
+        }
+    }
+
+    func fetchJobPreview(jobID: String) async throws -> [PineDeskJobArtifact] {
+        guard let base = baseURL else {
+            throw PineDeskClientError.notConfigured
+        }
+        let url = base.appendingPathComponent("api/jobs/\(jobID)/preview")
+        let req = authorizedRequest(url: url, method: "GET", timeout: 15)
+        do {
+            let (data, response) = try await URLSession.shared.data(for: req)
+            guard let http = response as? HTTPURLResponse else {
+                throw PineDeskClientError.invalidResponse(detail: "Thiếu phản hồi HTTP")
+            }
+            guard (200...299).contains(http.statusCode) else {
+                throw PineDeskClientError.httpError(status: http.statusCode, serverMessage: extractServerError(from: data))
+            }
+            guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let rawArts = obj["artifacts"] as? [[String: Any]] else {
+                return []
+            }
+            return rawArts.compactMap { item in
+                guard let name = item["filename"] as? String,
+                      let dl = item["download_url"] as? String else { return nil }
+                let size = (item["size_bytes"] as? NSNumber)?.int64Value ?? 0
+                guard size > 0 else { return nil }
+                return PineDeskJobArtifact(
+                    filename: name,
+                    kind: (item["kind"] as? String) ?? "",
+                    sizeBytes: size,
+                    downloadURL: dl
+                )
+            }
+        } catch {
+            throw mapNetworkError(error, timeoutSecs: 15)
+        }
+    }
+
+    func tweakJob(
+        jobID: String,
+        title: String,
+        jobType: String,
+        paramsPatch: [String: Any] = [:],
+        topLevelFields: [String: Any] = [:],
+        onUpdate: @escaping (TaskJobProgress) -> Void,
+        onCompleted: @escaping (TaskJobProgress) -> Void
+    ) async -> TaskJobProgress {
+        LocalNotificationService.requestPermissionIfNeeded()
+        guard let base = baseURL else {
+            return TaskJobProgress(
+                id: "err_\(UUID().uuidString.prefix(8))",
+                title: title,
+                jobType: jobType,
+                status: .needsPC,
+                progress: 0,
+                recipeJSON: "{}",
+                target: "pinedesk_pc",
+                outputPath: nil,
+                note: PineDeskClientError.notConfigured.localizedDescription,
+                updatedAt: Date()
+            )
+        }
+        var payload: [String: Any] = topLevelFields
+        if !paramsPatch.isEmpty {
+            payload["params_patch"] = paramsPatch
+        }
+        let bodyData = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
+        let url = base.appendingPathComponent("api/jobs/\(jobID)/tweak")
+        var req = authorizedRequest(url: url, method: "POST", timeout: 20)
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = bodyData
+
+        do {
+            let (data, response) = try await URLSession.shared.data(for: req)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                let err = PineDeskClientError.httpError(status: status, serverMessage: extractServerError(from: data))
+                return TaskJobProgress(
+                    id: "err_\(UUID().uuidString.prefix(8))",
+                    title: title,
+                    jobType: jobType,
+                    status: .failed,
+                    progress: 0,
+                    recipeJSON: String(data: bodyData, encoding: .utf8) ?? "{}",
+                    target: "pinedesk_pc",
+                    outputPath: nil,
+                    note: err.localizedDescription,
+                    updatedAt: Date()
+                )
+            }
+            guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let newJobID = obj["job_id"] as? String else {
+                return TaskJobProgress(
+                    id: "err_\(UUID().uuidString.prefix(8))",
+                    title: title,
+                    jobType: jobType,
+                    status: .failed,
+                    progress: 0,
+                    recipeJSON: String(data: bodyData, encoding: .utf8) ?? "{}",
+                    target: "pinedesk_pc",
+                    outputPath: nil,
+                    note: "PineDesk PC trả về thiếu job_id mới sau khi tweak.",
+                    updatedAt: Date()
+                )
+            }
+            let mergedStr: String
+            if let merged = obj["merged_recipe"],
+               let mdata = try? JSONSerialization.data(withJSONObject: merged),
+               let mstr = String(data: mdata, encoding: .utf8) {
+                mergedStr = mstr
+            } else {
+                mergedStr = String(data: bodyData, encoding: .utf8) ?? "{}"
+            }
+            let job = TaskJobProgress(
+                id: newJobID,
+                title: title,
+                jobType: jobType,
+                status: .running,
+                progress: 0.05,
+                recipeJSON: mergedStr,
+                target: "pinedesk_pc",
+                outputPath: nil,
+                note: "Đang render bản chỉnh tham số A/B trên PineDesk PC...",
+                updatedAt: Date()
+            )
+            upsertJob(job)
+            startPolling(job: job, baseURL: base, onUpdate: onUpdate, onCompleted: onCompleted)
+            return job
+        } catch {
+            let mapped = mapNetworkError(error, timeoutSecs: 20)
+            return TaskJobProgress(
+                id: "err_\(UUID().uuidString.prefix(8))",
+                title: title,
+                jobType: jobType,
+                status: .failed,
+                progress: 0,
+                recipeJSON: String(data: bodyData, encoding: .utf8) ?? "{}",
+                target: "pinedesk_pc",
+                outputPath: nil,
+                note: mapped.localizedDescription,
+                updatedAt: Date()
+            )
+        }
+    }
+
+    private static func sanitizeUploadFilename(_ raw: String) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
+        let cleaned = raw.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }
+        let s = String(cleaned).trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        return s.isEmpty ? "upload.mp4" : String(s.prefix(96))
     }
 
     func dispatchBackgroundJob(
@@ -425,13 +636,33 @@ final class PineDeskClient: ObservableObject {
                 current.note = (obj["message"] as? String) ?? current.note
                 current.updatedAt = Date()
 
-                if rawStatus == "completed" || rawStatus == "done" || current.progress >= 1.0 {
-                    current.progress = 1.0
-                    current.status = .completed
-                    if let dlPath = obj["output_url"] as? String {
+                if rawStatus == "completed" || rawStatus == "done" {
+                    let requiresArtifact = (current.jobType == "video_edit_job" || current.jobType == "3d_scene_job")
+                    if requiresArtifact {
+                        guard let dlPath = obj["output_url"] as? String,
+                              let downloaded = await self.downloadOutput(pathOrURL: dlPath, baseURL: baseURL, jobType: current.jobType, jobID: current.id),
+                              FileManager.default.fileExists(atPath: downloaded.path),
+                              ((try? downloaded.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) > 0 else {
+                            current.status = .failed
+                            current.progress = 0.0
+                            current.note = "PC báo xong nhưng chưa tải được tệp đầu ra thật hợp lệ."
+                            self.upsertJob(current)
+                            onUpdate(current)
+                            LocalNotificationService.notifyJobCompleted(
+                                title: "Thiếu tệp đầu ra",
+                                body: current.note ?? current.title,
+                                identifier: current.id
+                            )
+                            self.pollTasks[current.id] = nil
+                            break
+                        }
+                        current.outputPath = downloaded.path
+                    } else if let dlPath = obj["output_url"] as? String {
                         let downloaded = await self.downloadOutput(pathOrURL: dlPath, baseURL: baseURL, jobType: current.jobType, jobID: current.id)
                         current.outputPath = downloaded?.path
                     }
+                    current.progress = 1.0
+                    current.status = .completed
                     self.upsertJob(current)
                     onUpdate(current)
                     onCompleted(current)
